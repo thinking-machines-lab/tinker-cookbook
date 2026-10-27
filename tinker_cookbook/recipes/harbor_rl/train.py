@@ -33,6 +33,7 @@ from tinker_cookbook.recipes.harbor_rl.harbor_env import (
     SandboxFactory,
     hold_out_eval_tasks,
     resolve_harbor_tasks,
+    sandbox_factory_for,
     shuffled_tasks,
 )
 from tinker_cookbook.recipes.harbor_rl.hub import HARBOR_HUB_URL, HarborHub, hub_api_key
@@ -50,6 +51,7 @@ from tinker_cookbook.rl.types import (
     Trajectory,
     TrajectoryGroup,
 )
+from tinker_cookbook.sandbox import CloudSandboxBackend
 
 if TYPE_CHECKING:
     from harbor import AsyncHarbor  # pyright: ignore[reportMissingImports]
@@ -105,6 +107,7 @@ class CLIConfig(HarborOptions):
     sandbox_timeout: int = 3600
     command_timeout: int = 120
     grader_timeout: int = 60
+    sandbox_backend: CloudSandboxBackend = "modal"
     max_trajectory_tokens: int = 32 * 1024
     max_generation_tokens: int | None = None
     context_overflow_reward: float = -0.1
@@ -158,6 +161,7 @@ class DatasetCLIConfig(CLIConfig):
 # With harbor_server_url or harbor_hub, Harbor runs the sandboxes, the agent's tools
 # and context, and the grader, so the training loop has nowhere to apply these options.
 _DIRECT_MODE_OPTIONS = (
+    "sandbox_backend",
     "sandbox_timeout",
     "command_timeout",
     "grader_timeout",
@@ -215,7 +219,8 @@ async def _resolve_harbor(
     if options.harbor_environment != defaults.harbor_environment:
         raise ValueError(
             "harbor_environment only applies together with harbor_server_url. Without a "
-            "Harbor server, pass a sandbox_factory to change the sandbox backend."
+            "Harbor server, set sandbox_backend or pass a sandbox_factory to change the "
+            "sandbox backend."
         )
     if options.harbor_agent != defaults.harbor_agent:
         raise ValueError(
@@ -281,6 +286,8 @@ async def cli_main(
             )
         dataset_builder = relay_dataset_builder
     else:
+        if sandbox_factory is None:
+            sandbox_factory = sandbox_factory_for(cli_config.sandbox_backend)
         dataset_builder = HarborDatasetBuilder(
             tasks=tasks,
             eval_tasks=eval_tasks,
