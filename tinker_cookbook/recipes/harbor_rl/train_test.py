@@ -738,6 +738,46 @@ async def test_direct_mode_options_apply_without_a_harbor_server_and_relay_defau
     assert isinstance(relay_call.args[0].dataset_builder, HarborRelayDatasetBuilder)
 
 
+@pytest.mark.asyncio
+async def test_sandbox_backend_picks_the_factory_without_a_harbor_server(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    main = AsyncMock()
+    monkeypatch.setattr(harbor_train, "main", main)
+    task = HarborTask(task_name="task-0", instruction="Solve it", task_dir=tmp_path)
+    direct_config = chz.replace(_relay_cli_config(tmp_path), harbor_server_url=None)
+
+    await cli_main(direct_config, tasks=[task])
+    await cli_main(chz.replace(direct_config, sandbox_backend="sail"), tasks=[task])
+
+    (modal_call, sail_call) = main.await_args_list
+    assert modal_call.args[0].dataset_builder.sandbox_factory is default_sandbox_factory
+    assert sail_call.args[0].dataset_builder.sandbox_factory is harbor_env.sail_sandbox_factory
+
+
+def test_sandbox_factory_for_rejects_unknown_backend() -> None:
+    with pytest.raises(ValueError, match="Unknown sandbox_backend 'daytona'"):
+        harbor_env.sandbox_factory_for("daytona")  # pyright: ignore[reportArgumentType]
+
+
+@pytest.mark.asyncio
+async def test_relay_mode_rejects_sandbox_backend(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    main = AsyncMock()
+    monkeypatch.setattr(harbor_train, "main", main)
+    task = HarborTask(task_name="task-0", instruction="Solve it", task_dir=tmp_path)
+
+    with pytest.raises(
+        ValueError, match=r"^sandbox_backend cannot be set together with harbor_server_url"
+    ):
+        await cli_main(
+            chz.replace(_relay_cli_config(tmp_path), sandbox_backend="sail"), tasks=[task]
+        )
+
+    main.assert_not_awaited()
+
+
 async def _submitted_jobs(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, cli_overrides: dict[str, str]
 ) -> list[dict[str, Any]]:
