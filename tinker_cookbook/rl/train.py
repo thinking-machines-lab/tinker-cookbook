@@ -1169,11 +1169,13 @@ async def do_sync_training_with_stream_minibatch(
 
                 @trace.scope
                 async def trajectory_group_worker_task(
-                    builder: RolloutLoop, enable_logging: bool
+                    builder: RolloutLoop, enable_logging: bool, group_idx: int
                 ) -> None:
                     worker_metrics: dict[str, Any] = {}
                     t_start = time.time()
-                    async with trace.scope_span("trajectory_group_worker"):
+                    async with trace.scope_span(
+                        "trajectory_group_worker", attributes={"group_idx": group_idx}
+                    ):
                         trajectory_group = await do_group_rollout_and_filter_constant_reward(
                             sampling_client,
                             builder,
@@ -1182,6 +1184,7 @@ async def do_sync_training_with_stream_minibatch(
                             do_remove_constant_reward_groups=False,
                             enable_logging=enable_logging,
                             catch_group_errors=catch_group_errors,
+                            group_idx=group_idx,
                         )
                     # Ingest error info (safe: same event loop thread). This comes
                     # before the constant-reward filter, so a filtered group is
@@ -1211,7 +1214,7 @@ async def do_sync_training_with_stream_minibatch(
                 for i, builder in enumerate(rollout_loops_P):
                     asyncio.create_task(
                         trajectory_group_worker_task(
-                            builder, enable_logging=i < config.num_groups_to_log
+                            builder, enable_logging=i < config.num_groups_to_log, group_idx=i
                         ),
                         name=f"trajectory_group_worker_task_{i}",
                     )
@@ -2654,6 +2657,7 @@ async def do_sync_training(
                                 do_remove_constant_reward_groups=False,
                                 enable_logging=i < config.num_groups_to_log,
                                 catch_group_errors=catch_group_errors,
+                                group_idx=i,
                             )
                             for i, builder in enumerate(rollout_loops_P)
                         ),
