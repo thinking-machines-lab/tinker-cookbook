@@ -149,10 +149,12 @@ class ModalSandbox:
         image = image or modal.Image.debian_slim()
         app = await modal.App.lookup.aio(app_name, create_if_missing=True)
         # Only forward the policy when requested, so the default Modal call is unchanged.
-        policy_kwargs: dict[str, bool] = {"block_network": True} if block_network else {}
-        sandbox = await modal.Sandbox.create.aio(
-            app=app, image=image, timeout=timeout, **policy_kwargs
-        )
+        if block_network:
+            sandbox = await modal.Sandbox.create.aio(
+                app=app, image=image, timeout=timeout, block_network=True
+            )
+        else:
+            sandbox = await modal.Sandbox.create.aio(app=app, image=image, timeout=timeout)
         return cls(
             timeout=timeout,
             image=image,

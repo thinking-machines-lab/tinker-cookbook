@@ -17,6 +17,7 @@ from datasets import Dataset
 import tinker_cookbook.eval.benchmarks._livecodebench as lcb_mod
 import tinker_cookbook.eval.benchmarks.mbpp as mbpp_mod
 from tinker_cookbook.eval.benchmarks._common import get_sandbox_factory
+from tinker_cookbook.rl.message_env import EnvFromMessageEnv
 from tinker_cookbook.sandbox import modal_sandbox
 
 
@@ -33,7 +34,9 @@ class _FakeModal:
 
     def create_kwargs(self) -> dict[str, Any]:
         assert self.create_aio.await_count == 1
-        return dict(self.create_aio.await_args.kwargs)
+        call = self.create_aio.await_args
+        assert call is not None
+        return dict(call.kwargs)
 
 
 def _config(sandbox_factory: Any = None) -> Any:
@@ -47,7 +50,10 @@ def _make_mbpp_sandbox(monkeypatch: pytest.MonkeyPatch, config: Any) -> Any:
     monkeypatch.setattr(mbpp_mod, "load_benchmark_dataset", lambda *a, **k: ds)
     envs = mbpp_mod.MBPPBenchmarkBuilder().make_envs(MagicMock(), config)
     # EnvFromMessageEnv wraps the MBPPMessageEnv, which holds the factory.
-    return envs[0].message_env.sandbox_factory
+    env = envs[0]
+    assert isinstance(env, EnvFromMessageEnv)
+    assert isinstance(env.message_env, mbpp_mod.MBPPMessageEnv)
+    return env.message_env.sandbox_factory
 
 
 def _make_lcb_sandbox(monkeypatch: pytest.MonkeyPatch, config: Any) -> Any:
@@ -60,7 +66,9 @@ def _make_lcb_sandbox(monkeypatch: pytest.MonkeyPatch, config: Any) -> Any:
     ds = Dataset.from_list([row])
     monkeypatch.setattr(lcb_mod, "load_benchmark_dataset", lambda *a, **k: ds)
     envs = lcb_mod.LiveCodeBenchBenchmarkBuilder().make_envs(MagicMock(), config)
-    return envs[0].sandbox_factory
+    env = envs[0]
+    assert isinstance(env, lcb_mod.LiveCodeBenchEnv)
+    return env.sandbox_factory
 
 
 @pytest.mark.parametrize("make", [_make_mbpp_sandbox, _make_lcb_sandbox])
@@ -81,8 +89,8 @@ def test_custom_factory_is_passed_through_unchanged(
         return "custom"
 
     factory = make(monkeypatch, _config(sandbox_factory=custom))
-    assert factory is custom
     assert asyncio.run(factory()) == "custom"
+    assert factory is custom
     assert fake.create_aio.await_count == 0
 
 
@@ -90,7 +98,10 @@ def test_default_factory_without_opt_in_is_unchanged(monkeypatch: pytest.MonkeyP
     """SWE-bench / Terminal-Bench use the default; they must keep the old Modal call."""
     fake = _FakeModal(monkeypatch)
     factory = get_sandbox_factory(_config())
-    asyncio.run(factory())
+    assert callable(factory)
+    invocation = factory()
+    assert inspect.iscoroutine(invocation)
+    asyncio.run(invocation)
     kwargs = fake.create_kwargs()
     assert "block_network" not in kwargs
     assert kwargs["timeout"] == 1800
@@ -116,5 +127,4 @@ def test_block_network_failure_is_not_retried_without_policy(
     factory = _make_mbpp_sandbox(monkeypatch, _config())
     with pytest.raises(TypeError):
         asyncio.run(factory())
-    assert fake.create_aio.await_count == 1
-    assert fake.create_aio.await_args.kwargs["block_network"] is True
+    assert fake.create_kwargs()["block_network"] is True
