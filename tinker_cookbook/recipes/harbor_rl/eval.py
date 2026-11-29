@@ -27,9 +27,10 @@ from tinker_cookbook.recipes.harbor_rl.harbor_env import (
     HarborTask,
     SandboxFactory,
     _initial_messages,
+    create_task_sandbox,
     default_sandbox_factory,
 )
-from tinker_cookbook.recipes.harbor_rl.harbor_tools import HarborBashTool, HarborReward
+from tinker_cookbook.recipes.harbor_rl.harbor_tools import HarborBashTool
 from tinker_cookbook.renderers import get_renderer
 from tinker_cookbook.renderers.base import Renderer
 from tinker_cookbook.rl.rollouts import do_single_rollout
@@ -84,20 +85,16 @@ async def evaluate_task(
     Writes results to files in results_dir as soon as the task completes.
     """
     start = time.monotonic()
-    env_dir = task.task_dir / "environment"
 
     # NB: sandbox_factory is inside the try/except. If sandbox creation
     # raises (image build OOM, fishbowl timeout, etc.) the exception would
     # otherwise escape to asyncio.gather and cancel every in-flight task.
     sandbox = None
     try:
-        sandbox = await sandbox_factory(env_dir, config.sandbox_timeout)
-        bash_tool = HarborBashTool(sandbox, command_timeout=config.command_timeout)
-        reward_fn = HarborReward(
-            tests_dir=task.task_dir / "tests",
-            sandbox=sandbox,
-            grader_timeout=config.grader_timeout,
+        sandbox, reward_fn = await create_task_sandbox(
+            task, sandbox_factory, config.sandbox_timeout, config.grader_timeout
         )
+        bash_tool = HarborBashTool(sandbox, command_timeout=config.command_timeout)
 
         env = build_agent_tool_env(
             renderer=renderer,
