@@ -493,9 +493,14 @@ def grade_answer(given_answer: str, ground_truth: str) -> bool:
     return is_correct
 
 
-def grade_answer_math_verify(given_answer: str, ground_truth: str) -> bool:
+def grade_answer_math_verify(
+    given_answer: str, ground_truth: str, timeout_seconds: int = 5
+) -> bool:
     """
     Use the math_verify package to verify the answer.
+
+    math_verify enforces ``timeout_seconds`` with ``signal.alarm``, which only works in the
+    main thread. Pass ``timeout_seconds=0`` to disable it when calling from another thread.
     """
     from math_verify import parse, verify
 
@@ -505,10 +510,10 @@ def grade_answer_math_verify(given_answer: str, ground_truth: str) -> bool:
     if not ground_truth.startswith("$") and not ground_truth.endswith("$"):
         ground_truth = f"${ground_truth}$"
 
-    given_answer_parsed = parse(given_answer)
-    ground_truth_parsed = parse(ground_truth)
+    given_answer_parsed = parse(given_answer, parsing_timeout=timeout_seconds)
+    ground_truth_parsed = parse(ground_truth, parsing_timeout=timeout_seconds)
 
-    is_correct = verify(given_answer_parsed, ground_truth_parsed)
+    is_correct = verify(given_answer_parsed, ground_truth_parsed, timeout_seconds=timeout_seconds)
 
     return is_correct
 

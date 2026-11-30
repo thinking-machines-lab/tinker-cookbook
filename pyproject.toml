@@ -54,7 +54,7 @@ audio = [
     "soundfile>=0.12.0",
 ]
 math-rl = [
-    "math-verify>=0.5.0",
+    "math-verify>=0.8.0",  # 0.8.0 lets timeouts be disabled (needed off the main thread)
     "pylatexenc>=2.0",
     "sympy>=1.12.0",
 ]
