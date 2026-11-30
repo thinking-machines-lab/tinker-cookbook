@@ -306,13 +306,21 @@ if __name__ == "__main__":
 from tinker_cookbook.rl.train import AsyncConfig
 config = Config(
     ...,
-    # Sampling runs at most max_steps_off_policy steps ahead of training. Nothing is
-    # discarded; AsyncConfig.loss_fn (default "stable_reinforce") stays stable on the stale data.
-    async_config=AsyncConfig(max_steps_off_policy=1, groups_per_batch=8),
+    # Sampling runs up to sampling_steps_ahead steps ahead of training: at most
+    # groups_per_batch * (sampling_steps_ahead + 1) trajectory GROUPS are started but not
+    # yet trained (sampling or waiting); each step trains the oldest groups_per_batch
+    # finished ones.
+    # Nothing is discarded; AsyncConfig.loss_fn (default "stable_reinforce") stays stable
+    # on the stale data.
+    async_config=AsyncConfig(sampling_steps_ahead=1, groups_per_batch=8),
 )
 ```
 
-A rollout that never finishes holds one slot forever; for environments that can hang, bound rollouts with `rollout_error_tolerance=RetryOnFailure(per_rollout_timeout=...)`.
+`sampling_steps_ahead` bounds how far sampling runs ahead, not staleness: while the buffer stays full, typical staleness is about `sampling_steps_ahead` steps (here 1), with an unbounded tail from slow rollouts. `sampling_steps_ahead=0` is on-policy. Up to `groups_per_batch * (sampling_steps_ahead + 1) * group_size` trajectories run at once, so size executors and sandbox pools for that. (`max_steps_off_policy` is the deprecated name for `sampling_steps_ahead`.)
+
+By default (`AsyncConfig.inflight_weight_updates=True`), rollouts in progress can pick up each step's new weights mid-generation as the update propagates (inflight sampling); evals still run on a fixed snapshot of the evaluated step. Set it to `False` to have each rollout finish on the weights it started with.
+
+A rollout that never finishes holds its group's buffer slot forever; for environments that can hang, bound rollouts with `rollout_error_tolerance=RetryOnFailure(per_rollout_timeout=...)`.
 
 **Cleanup resources:** Override `cleanup()` on EnvGroupBuilder for sandboxes, DB connections, etc.
 

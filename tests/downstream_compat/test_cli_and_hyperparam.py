@@ -7,9 +7,10 @@ import pytest
 
 from tinker_cookbook.cli_utils import check_log_dir
 from tinker_cookbook.hyperparam_utils import (
-    get_lora_lr_over_full_finetune_lr,
+    get_lora_lr_multiplier,
     get_lora_param_count,
     get_lr,
+    transfer_lr,
 )
 from tinker_cookbook.model_info import (
     get_deepseek_info,
@@ -436,6 +437,15 @@ _REFERENCE_PARAMS_PER_RANK: dict[str, dict[tuple[bool, bool, bool], int]] = {
         (False, True, False): 2_347_008,
         (False, False, True): 205_632,
     },
+    "thinkingmachines/Inkling-2-Mini": {
+        (True, True, True): 11_597_376,
+        (True, True, False): 11_394_048,
+        (True, False, True): 10_986_048,
+        (True, False, False): 10_782_720,
+        (False, True, True): 814_656,
+        (False, True, False): 611_328,
+        (False, False, True): 203_328,
+    },
     "thinkingmachines/Inkling-Small": {
         (True, True, True): 66_020_672,
         (True, True, False): 65_815_552,
@@ -481,10 +491,15 @@ class TestHyperparamUtils:
 
         assert_params(get_lr, ["model_name", "is_lora"])
 
-    def test_get_lora_lr_over_full_finetune_lr_signature(self):
+    def test_get_lora_lr_multiplier_signature(self):
         from tests.downstream_compat.sig_helpers import assert_params
 
-        assert_params(get_lora_lr_over_full_finetune_lr, ["model_name", "lora_alpha"])
+        assert_params(get_lora_lr_multiplier, ["model_name"])
+
+    def test_transfer_lr_signature(self):
+        from tests.downstream_compat.sig_helpers import assert_params
+
+        assert_params(transfer_lr, ["lr", "from_model", "to_model"])
 
     def test_get_lora_param_count_signature(self):
         from tests.downstream_compat.sig_helpers import assert_params
@@ -495,7 +510,7 @@ class TestHyperparamUtils:
         )
 
     def test_get_lr_returns_float(self):
-        lr = get_lr("Qwen/Qwen3-8B", is_lora=True)
+        lr = get_lr("Qwen/Qwen3-8B")
         assert isinstance(lr, float)
         assert lr > 0
 

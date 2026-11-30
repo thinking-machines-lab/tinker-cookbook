@@ -4,7 +4,7 @@ Quick reference for agents working on `tinker-cookbook`. Detailed guidance is in
 
 `tinker-cookbook` is a client library with training and eval code built on the Tinker service (hosted by Thinking Machines Lab) and the Tinker SDK (a separate repo with just the API). You author training/eval loops that run on a CPU machine; Tinker executes the heavy GPU work.
 
-**Skills:** This repo ships four Claude Code skills in `skills/`: `research` (SFT, RL, DPO, distillation, evaluation, model selection, experiment methodology), `debug` (performance, correctness, renderer, and error triage), `inkling` (thinking effort, rendering, post-training, and multimodal input for Inkling series models, including Inkling 2 Small), and `rollout-ui` (rollout content, messages, tool calls, transcript comparisons, and browser validation; metrics stay in W&B). Install via `/plugin marketplace add thinking-machines-lab/tinker-cookbook`, then install the `tinker` plugin from Discover (`/plugin`). Use `/tinker:research`, `/tinker:debug`, `/tinker:inkling`, or `/tinker:rollout-ui`.
+**Skills:** This repo ships four Claude Code skills in `skills/`: `research` (SFT, RL, DPO, distillation, evaluation, model selection, experiment methodology), `debug` (performance, correctness, renderer, and error triage), `inkling` (thinking effort, rendering, post-training, and multimodal input for all Inkling models), and `rollout-ui` (rollout content, messages, tool calls, transcript comparisons, and browser validation; metrics stay in W&B). Install via `/plugin marketplace add thinking-machines-lab/tinker-cookbook`, then install the `tinker` plugin from Discover (`/plugin`). Use `/tinker:research`, `/tinker:debug`, `/tinker:inkling`, or `/tinker:rollout-ui`.
 
 ## Composing Types
 
@@ -83,7 +83,7 @@ For an identifier to pass to the SDK, call `tinker.RestClient().get_server_capab
 
 3. **Sampler desync:** Create a **new** sampling client after saving weights. A stale client silently samples from old weights.
 
-4. **LoRA LR:** Use `hyperparam_utils.get_lr(model_name)` where calibrated. Inkling models require an explicit, task-calibrated learning rate; the helper deliberately raises for them.
+4. **LoRA LR:** Follow the research skill's [Hyperparameters workflow](skills/research/SKILL.md#hyperparameters) and read [Hyperparameter Selection](skills/research/references/hyperparams.md) before choosing, scaling or transferring an LR.
 
 5. **Renderer mismatch:** Use `model_info.get_recommended_renderer_name()` — never hardcode renderer names. Pass effort explicitly where supported.
 
@@ -95,7 +95,7 @@ For an identifier to pass to the SDK, call `tinker.RestClient().get_server_capab
 
 8. **Group semantics:** RL advantages are centered within each group.
 
-9. **DPO:** Start with `dpo_beta=0.1`, LR~1e-5.
+9. **DPO:** Start with `dpo_beta=0.1`; choose the LR using [Hyperparameter Selection](skills/research/references/hyperparams.md).
 
 ---
 
@@ -107,7 +107,7 @@ Defaults to follow when launching training runs for a user. Deviating from any o
 - Authenticate (`wandb login`).
 - Set `wandb_project` and `wandb_name` in the training config.
 - Use one project per experiment, with consistent run names, so sweep runs overlay cleanly.
-- Make sure the logged config includes the model, initialization, dataset and split, LR, batch and group sizes, seed, and `max_steps_off_policy`.
+- Make sure the logged config includes the model, initialization, dataset and split, LR, batch and group sizes, seed, and `sampling_steps_ahead`.
 - Confirm the first few rows reach W&B before leaving the run unattended.
 - Keep training metrics (`env/...`) and held-out metrics (the evaluator's prefix, e.g. `test/env/...`) visually separate.
 - Plot held-out reward against step, cumulative cost and wall-clock time.
@@ -119,8 +119,8 @@ Defaults to follow when launching training runs for a user. Deviating from any o
 4. **Response length**, `env/all/ac_tokens_per_turn`. Sudden growth often means looping or hitting the length cap; collapse toward zero often means degenerate outputs.
 5. **Format or validity rate**, if the environment logs one (env-specific keys under `env/all/`). Falling validity is usually the first sign of a collapse.
 6. **Sampling entropy**, `optim/entropy`. A steady fall toward zero is a warning to inspect output diversity, reward and transcripts. On its own it doesn't prove collapse; deterministic correct answers are legitimate.
-7. **Sampler/trainer mismatch**, `optim/kl_sample_train_v1` and `optim/kl_sample_train_v2`. These measure the logprob gap between sampler and trainer on the same tokens, not how far the model has drifted from its starting point. Large values point to a rendering or prompt-encoding problem, or to stale data.
-8. **Staleness**, `async/staleness_mean` and `async/staleness_max` (async runs). These show how old the sampled data actually is relative to `max_steps_off_policy`.
+7. **Sampler/trainer mismatch**, `optim/kl_sample_train_v1` and `optim/kl_sample_train_v2`. These measure the logprob gap between sampler and trainer on the same tokens, not how far the model has drifted from its starting point. Large values point to a rendering or prompt-encoding problem, or to stale data. For models Tinker serves with KL0 (bitwise-identical sampler and trainer), on-policy runs should log `optim/sample_train_mismatch_frac` of exactly 0; see `tinker_cookbook/recipes/rl_numerics_check/README.md`.
+8. **Staleness**, `async/staleness_mean` and `async/staleness_max` (async runs). These show how old the sampled data actually is; with a full buffer expect about `sampling_steps_ahead`.
 9. **Cost**, `cost/cumulative_usd` and `cost/step_usd`. These are estimates, not a bill. Use them as the x-axis for reward-per-dollar comparisons.
 10. **Time and progress**, `time/total` (seconds per step), the per-phase `time/<span>` timings the tracer logs, and `progress/done_frac`. Use them to find the bottleneck and estimate time to completion. Derive throughput yourself: completed updates, rollouts, or `tokens/sampled` per elapsed second. Keep per-step counts separate from cumulative ones (e.g. `tokens/cumulative/sampled`).
 
@@ -130,16 +130,25 @@ Defaults to follow when launching training runs for a user. Deviating from any o
 
 3. **Capture all rollouts.** Log every group's transcripts by default rather than a representative sample, and verify the actual coverage. If full capture is too expensive, discuss the tradeoff first.
 
-4. **Use async RL with `stable_reinforce`** by default, including for small diagnostics. Size concurrency from the SDK's capacity instead of inventing small caps. Keep off-policyness bounded: async should overlap sampling with training, not sample the whole dataset from the initial weights. `AsyncConfig.max_steps_off_policy` (call it `m`) admits at most `groups_per_batch * (m + 1)` groups that are started but not yet trained. It controls admission and doesn't cap sample age, since slow rollouts are still trained when they finish.
+4. **Use async RL with `stable_reinforce`** by default, including for small diagnostics. Size concurrency from the SDK's capacity instead of inventing small caps. Keep off-policyness bounded: async should overlap sampling with training, not sample the whole dataset from the initial weights. `AsyncConfig.sampling_steps_ahead` is how many training steps sampling may run ahead of training (0 is on-policy). It controls admission and doesn't cap sample age, since slow rollouts are still trained when they finish.
    - Default to a high pipeline depth: as large as the service and workload can usefully keep busy, so sampling and training overlap fully.
-   - The one constraint: the window `groups_per_batch * (m + 1)` should stay small next to the number of training groups in a pass, so the weights get refreshed many times over the pass. Never let it sample the whole dataset from the initial weights.
-   - Pick the starting `m` from the dataset size, rollout latency, and service capacity, not from a fixed number.
+   - The one constraint: `sampling_steps_ahead` should stay small next to the number of training steps in a pass, so the weights get refreshed many times over the pass. Never let it sample the whole dataset from the initial weights.
+   - Pick the starting `sampling_steps_ahead` from the dataset size, rollout latency, and service capacity, not from a fixed number.
    - Increase it until wall-clock throughput plateaus, or until measured staleness starts to hurt held-out reward or validity.
-   - Measure actual data age (`async/staleness_mean` and `async/staleness_max`) and wall-clock time, rather than assuming the age equals `m`.
+   - Measure actual data age (`async/staleness_mean` and `async/staleness_max`) and wall-clock time, rather than inferring the age from `sampling_steps_ahead`.
 
 5. **Use precise units.** Distinguish groups per batch, `group_size`, and total datums per update; step index vs. completed updates; per-batch vs. cumulative values. Always include average decode tokens per turn in training metrics.
 
 6. **Be explicit about initialization and continuity.** State whether a run starts from the base model or a checkpoint, and whether optimizer state is fresh. When stopping, resuming, or restarting, say what training and optimizer state carries over. Don't call a run healthy from a heartbeat alone; check that steps and metrics are advancing.
+
+### Resuming an interrupted run
+
+Prefer the latest usable **training-state checkpoint** to restarting from base. Two records matter: the checkpoint tells you which optimizer updates the model contains; the training loop tells you which data those updates used.
+
+- **Save the data position alongside the checkpoint.** Record the number of completed updates and enough information to recover the remaining batches in order: for example, a pinned dataset revision and deterministic loader cursor, or ordered row IDs per batch. For async or filtered training, record which batches actually contributed to each update. A prompt issued to a sampler, a returned rollout, or even a submitted backward pass is not proof of an applied optimizer step.
+- **Restore both weights and optimizer state.** Pass the checkpoint's `state_path` to `create_training_client_from_state_with_optimizer`; a `sampler_path` is for inference, not training recovery. Restore the loop's step counter, LR schedule and data position at the same boundary. If the old trainer has an unresolved update, resume on a separate trainer and log path rather than resubmitting it on the old trainer.
+- **Run the remaining batches, not a new sample of rows.** For example, if zero-based batches 0–15 each produced one update and the checkpoint contains 16 completed updates, resume at batch 16; the next completed update is 17. In a pipelined run, use the recorded mapping, not arithmetic on the number of requests sent. Keep the original endpoint and gates. Regenerating RL rollouts for the same prompts preserves the input batches, not necessarily the sampled replies or gradients.
+- **Verify continuity.** Log the parent checkpoint, restored update count, first resumed batch IDs and first completed update. If the training state or data position cannot be recovered, say which is missing; don't describe a weights-only warm start or a newly shuffled run as a resume.
 
 ---
 
