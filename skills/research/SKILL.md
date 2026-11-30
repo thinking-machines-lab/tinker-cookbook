@@ -55,7 +55,7 @@ renderer_name = model_info.get_recommended_renderer_name(model_name)
 
 For the full model lineup, read `references/models.md`. For the latest supported models (the reference file may be outdated), check https://tinker-docs.thinkingmachines.ai/tinker/models/.
 
-**Inkling models** (`thinkingmachines/Inkling`, `thinkingmachines/Inkling-Small`) have their own requirements — mandatory thinking-effort conditioning, the `tml_v0` renderer, and sweep across thinking effort and learning rates. Use the `inkling` skill before writing code against them.
+**All Inkling models** have their own requirements — mandatory thinking-effort conditioning, the `tml_v0` renderer, and sweep across thinking effort and learning rates. Use the `inkling` skill before writing code against them.
 
 ### 3. Set up evaluation FIRST
 
@@ -77,14 +77,15 @@ Check what's already available in `tinker_cookbook/eval/benchmarks/` before writ
 | `ceval`, `supergpqa`, `ifbench` | Various | See eval README |
 
 ```python
+from tinker_cookbook import cli_utils
 from tinker_cookbook.eval.benchmarks import run_benchmarks, BenchmarkConfig
 
 # Run baseline eval BEFORE any training
-# sampling_client from tc.save_weights_and_get_sampling_client()
+# sampling_client from tc.save_weights_and_get_sampling_client().result()
 results = await run_benchmarks(
     ["gsm8k", "mmlu_pro", "ifeval"],
     sampling_client, renderer,
-    BenchmarkConfig(save_dir="evals/baseline"),
+    BenchmarkConfig(save_dir=cli_utils.runs_path("evals", "baseline")),
 )
 for name, result in results.items():
     print(f"{name}: {result.score:.1%} ({result.num_correct}/{result.num_examples})")
@@ -114,10 +115,11 @@ evaluator_builders = [
 Don't just look at aggregate scores — read the actual failures:
 
 ```python
+from tinker_cookbook import cli_utils
 from tinker_cookbook.eval.benchmarks import load_trajectories, print_trajectory
 
 # Load incorrect examples to understand failure modes
-wrong = load_trajectories("evals/step500", "gsm8k", incorrect_only=True)
+wrong = load_trajectories(cli_utils.runs_path("evals", "step500"), "gsm8k", incorrect_only=True)
 for traj in wrong[:5]:
     print(f"Expected: {traj.logs['expected']}, Got: {traj.logs['extracted']}")
     print_trajectory(traj)  # Full conversation with model response
@@ -277,7 +279,7 @@ cd tinker-cookbook && pip install -e .                 # Cookbook
 ```python
 import tinker
 svc = tinker.ServiceClient()
-tc = svc.create_lora_training_client(base_model="Qwen/Qwen3.5-9B-Base", rank=32)
+tc = svc.create_lora_training_client(base_model="Qwen/Qwen3.5-9B-Base", rank=32).result()
 print(tc.get_info())
 ```
 
@@ -286,6 +288,9 @@ print(tc.get_info())
 | `TINKER_API_KEY` | Required — authenticates with Tinker service |
 | `HF_TOKEN` | Optional — access gated HuggingFace models (Llama, etc.) |
 | `WANDB_API_KEY` | Optional — log to Weights & Biases |
+| `TINKER_COOKBOOK_RUNS_DIR` | Optional — root for default output paths (default `~/tinker-runs`) |
+
+Use `cli_utils.runs_path(...)` for default log paths, generated datasets, and eval outputs. Never put them under `/tmp`: many machines clear it on reboot, taking checkpoint records, metrics, and expensive generated data with it.
 
 ---
 
@@ -316,7 +321,7 @@ common_config = ChatDatasetBuilderCommonConfig(
 )
 dataset = chat_datasets.NoRobotsBuilder(common_config=common_config)
 blueprint = chz.Blueprint(train.Config).apply({
-    "log_path": "/tmp/tinker-examples/sft",
+    "log_path": cli_utils.runs_path("sft"),
     "model_name": model_name, "renderer_name": renderer_name,
     "dataset_builder": dataset,
     "learning_rate": 2e-4, "lr_schedule": "linear", "num_epochs": 1,
@@ -356,7 +361,7 @@ builder = Gsm8kDatasetBuilder(
 )
 blueprint = chz.Blueprint(train.Config).apply({
     "model_name": model_name, "renderer_name": renderer_name,
-    "log_path": "/tmp/tinker-examples/rl",
+    "log_path": cli_utils.runs_path("rl"),
     "dataset_builder": builder,
     "learning_rate": 4e-5, "max_tokens": 256,
 })
@@ -382,7 +387,7 @@ For the full environment protocol, multi-turn examples, and async patterns, read
 Use DPO for aligning models with preference data (chosen/rejected pairs).
 
 ```python
-from tinker_cookbook import model_info
+from tinker_cookbook import cli_utils, model_info
 from tinker_cookbook.preference import train_dpo
 from tinker_cookbook.preference.dpo_datasets import DPODatasetBuilderFromComparisons
 from tinker_cookbook.recipes.preference.datasets import HHHComparisonBuilder
@@ -403,7 +408,7 @@ config = train_dpo.Config(
         comparison_builder=HHHComparisonBuilder(),
     ),
     learning_rate=1e-5, dpo_beta=0.1,
-    log_path="/tmp/tinker-examples/dpo",
+    log_path=cli_utils.runs_path("dpo"),
 )
 train_dpo.main(config)
 ```
@@ -420,7 +425,7 @@ Use distillation to transfer knowledge from a stronger teacher to a smaller stud
 
 ```python
 import asyncio
-from tinker_cookbook import model_info
+from tinker_cookbook import cli_utils, model_info
 from tinker_cookbook.distillation import train_on_policy
 from tinker_cookbook.distillation.datasets import (
     DistillationDatasetConfig, PromptOnlyDatasetBuilder, TeacherConfig,
@@ -444,7 +449,7 @@ config = train_on_policy.Config(
     renderer_name=renderer_name,
     learning_rate=1e-4, lora_rank=128,
     kl_penalty_coef=1.0, kl_discount_factor=0.0,
-    log_path="/tmp/tinker-examples/distillation",
+    log_path=cli_utils.runs_path("distillation"),
 )
 asyncio.run(train_on_policy.main(config))
 ```
@@ -466,15 +471,15 @@ The single most important performance pattern — **submit async calls back-to-b
 
 ```python
 # CORRECT: overlap GPU work with CPU data prep
-fb_future = tc.forward_backward_async(data=batch, loss_fn="cross_entropy")
-optim_future = tc.optim_step_async(adam_params=adam_params)
+fb_future = tc.forward_backward(data=batch, loss_fn="cross_entropy")
+optim_future = tc.optim_step(adam_params=adam_params)
 next_batch = dataset.get_batch(i + 1)  # Prepare while GPU works
 fb_result = fb_future.result()
 optim_result = optim_future.result()
 
 # WRONG: sequential = GPU idle between calls
-result = tc.forward_backward(data=batch, loss_fn="cross_entropy")
-tc.optim_step(adam_params=adam_params)
+result = tc.forward_backward(data=batch, loss_fn="cross_entropy").result()
+tc.optim_step(adam_params=adam_params).result()
 ```
 
 Same for evaluation — always concurrent:
@@ -501,19 +506,42 @@ For the complete SDK API reference, read `references/sdk.md`.
 
 ### Hyperparameters
 
-```python
-from tinker_cookbook.hyperparam_utils import get_lr
-lr = get_lr(model_name, is_lora=True)
-```
+**Before choosing or scaling an LR, read [Hyperparameter Selection](references/hyperparams.md)**
+for the formulas, units, reference settings and limits of each rule. Per-model
+multipliers and the reference LR live in `tinker_cookbook/lr_multipliers.json`;
+use `hyperparam_utils` to look them up rather than hardcoding model values.
 
-| Training type | Typical LR | LoRA rank | Notes |
-|---------------|-----------|-----------|-------|
-| SFT | 1e-4 to 5e-4 | 32 | `batch_size` in tokens |
-| RL | 1e-5 to 4e-5 | 32 | `group_size` 4-16 |
-| DPO | ~1e-5 | 32 | Start with `dpo_beta=0.1` |
-| Distillation | ~1e-4 | 128 | Higher rank helps |
+1. **Choose a sweep starting point.** Start from `hyperparam_utils.get_lr(model_name)`
+   and apply any applicable factors from the reference. `get_lr` targets SFT, so
+   for RL, DPO or on-policy distillation, multiply by that objective's
+   `objective_multiplier` from the
+   [multiplier rules](references/hyperparams.md#multiplier-rules). `get_lr`
+   provides a practical AdamW LoRA SFT starting scale, not a measured optimum
+   for your task; optimizer conversions and objective heuristics have limited
+   scope.
+2. **Tune at small scale.** Sweep on a smaller model, ideally one in your target
+   model's family, and a smaller training budget using your intended dataset,
+   optimizer, loss and LR schedule. Select the LR using fixed held-out evaluation,
+   and record the model, batch units and total training-token budget.
+3. **Scale and transfer the tuned LR.** For AdamW or Dimuon SFT, adjust batch size
+   and training-token budget with the combined formula in the reference, keeping
+   the optimizer fixed. For **AdamW model transfer**, use
+   `hyperparam_utils.transfer_lr(scaled_lr, from_model, to_model)` and hold other
+   settings fixed. For Dimuon model changes, tune on the target model directly:
+   the separate AdamW-to-Dimuon optimizer estimate is not a measured Dimuon
+   model-transfer rule. Recheck held-out performance after scaling or transfer.
+4. **Don't apply an adjustment twice.** A tuned LR already accounts for the
+   objective, optimizer and schedule it was tuned with. When you scale or transfer
+   it, apply only the adjustments for settings that change. Don't multiply by the
+   same objective or optimizer factor again. Because `get_lr` reflects the
+   calibration setup rather than your task, an LR tuned on your data is usually
+   the better base; restart from `get_lr` only when the new setup differs enough
+   that you plan to re-sweep anyway.
 
-For the full hyperparameter guide, read `references/hyperparams.md`.
+These measured rules and practical heuristics can help locate a useful LR range,
+but they do not replace a sweep. How well they hold depends on your data, setup
+and workload. If you have the budget, we strongly recommend sweeping nearby LRs
+on your target setup.
 
 ---
 
@@ -532,7 +560,7 @@ paths = await checkpoint_utils.save_checkpoint_async(
 
 # Resume
 record = checkpoint_utils.get_last_checkpoint(log_path, required_key="state_path")
-tc.load_state_with_optimizer(path=record.state_path)
+tc = svc.create_training_client_from_state_with_optimizer(path=record.state_path).result()
 ```
 
 ### Weight export
@@ -540,7 +568,7 @@ tc.load_state_with_optimizer(path=record.state_path)
 ```python
 from tinker_cookbook import weights
 
-adapter_dir = weights.download(tinker_path="tinker://run-id/sampler_weights/final", output_dir="./adapter")
+adapter_dir = weights.download(tinker_path="tinker://run-id/external_weights/final", output_dir="./adapter")
 weights.build_hf_model(base_model="Qwen/Qwen3-8B", adapter_path=adapter_dir,
                        output_path="./model", dtype="bfloat16")
 weights.publish_to_hf_hub(model_path="./model", repo_id="user/my-model", private=True)
@@ -562,14 +590,14 @@ For the CLI reference, read `references/cli.md`.
 
 ## Common pitfalls
 
-- **Sequential API calls**: The #1 performance mistake. Always use `_async` variants and submit back-to-back before awaiting.
+- **Sequential API calls**: The #1 performance mistake. Submit calls back-to-back, then await their `APIFuture`s. Use `.coroutine()` when passing SDK futures to `asyncio.gather` or `asyncio.create_task`.
 - **Sampler desync**: After saving weights, create a **new** SamplingClient. A stale client silently samples from old weights.
 - **Renderer mismatch**: Always use `model_info.get_recommended_renderer_name()` — never hardcode.
-- **LoRA LR**: LoRA needs ~10x higher LR than full fine-tuning — use `get_lr()`.
+- **LoRA LR**: Follow [Hyperparameters](#hyperparameters) and read `references/hyperparams.md` before choosing or scaling an LR. Transfer a tuned LR, not a fresh default.
 - **forward() vs forward_backward()**: `forward()` computes loss without gradients — use for eval only, never in training loops.
 - **Env objects are single-use**: Always create fresh envs via builder.
 - **DPO works best from SFT checkpoint**, not raw base model.
-- **batch_size is in tokens**, not examples.
+- **Batch units**: Standard SFT dataset builders count examples; RL counts groups and rollouts separately. Check the builder's units and record tokens per update separately.
 
 ---
 

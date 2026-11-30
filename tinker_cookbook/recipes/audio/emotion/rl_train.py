@@ -33,11 +33,12 @@ from tinker_cookbook.recipes.audio.emotion.env import (
 )
 from tinker_cookbook.recipes.audio.emotion.evaluate import ExpressoEvaluatorBuilder
 from tinker_cookbook.rl import train
+from tinker_cookbook.utils.session_naming import default_cookbook_session_name
 
 
 @chz.chz
 class Config:
-    log_path: str = "/tmp/tinker-examples/audio-rl"
+    log_path: str = cli_utils.runs_path("audio-rl")
     model_name: str = "thinkingmachines/Inkling"
     base_url: str | None = None
     behavior_if_log_dir_exists: cli_utils.LogdirBehavior = "ask"
@@ -57,8 +58,7 @@ class Config:
     emotion_coef: float = 0.5
     wer_coef: float = 0.5
 
-    # Training. hyperparam_utils.get_lr has no TML entry, so the LR is
-    # hand-picked (LoRA wants ~10x the full-FT LR).
+    # Training. The LR is hand-picked for this task.
     group_size: int = 8  # rollouts per clip (advantages centered per group)
     groups_per_batch: int = 16  # clips per training batch
     learning_rate: float = 1e-5
@@ -77,6 +77,9 @@ class Config:
     # Logging
     wandb_project: str | None = None
     wandb_name: str | None = None
+    # Display name for the Tinker session; defaults to wandb_name when set, otherwise a
+    # default name based on the recipe is used.
+    session_name: str | None = None
 
 
 def cli_main(cfg: Config) -> None:
@@ -121,6 +124,8 @@ def cli_main(cfg: Config) -> None:
         base_url=cfg.base_url,
         wandb_project=cfg.wandb_project,
         wandb_name=cfg.wandb_name,
+        session_name=cfg.session_name
+        or default_cookbook_session_name("audio-emotion-rl", wandb_name=cfg.wandb_name),
     )
     asyncio.run(train.main(train_config))
 

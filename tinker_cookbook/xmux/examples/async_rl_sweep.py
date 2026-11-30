@@ -3,21 +3,24 @@ import os
 
 import pandas
 
-from tinker_cookbook import model_info
+from tinker_cookbook import cli_utils, model_info
 from tinker_cookbook.recipes.math_rl.math_env import Gsm8kDatasetBuilder
 from tinker_cookbook.rl import train as rl_train
 from tinker_cookbook.xmux import JobSpec, SwarmConfig, launch_swarm
 
 
-def json_already_exists(log_relpath: str) -> bool:
-    metrics_path = os.path.expanduser(f"~/experiments/{log_relpath}/metrics.jsonl")
+def json_already_exists(log_path: str) -> bool:
+    metrics_path = os.path.join(log_path, "metrics.jsonl")
     if not os.path.exists(metrics_path):
         return False
     df = pandas.read_json(metrics_path, lines=True)
     return len(df) > 0
 
 
-def build_rl_basic_config(max_steps_off_policy: int, name: str) -> rl_train.Config:
+GROUPS_PER_BATCH = 16
+
+
+def build_rl_basic_config(sampling_steps_ahead: int, name: str) -> rl_train.Config:
     model_name = "Qwen/Qwen3.5-9B-Base"
     renderer_name = model_info.get_recommended_renderer_name(model_name)
     builder = Gsm8kDatasetBuilder(
@@ -30,16 +33,16 @@ def build_rl_basic_config(max_steps_off_policy: int, name: str) -> rl_train.Conf
         model_name=model_name,
         recipe_name="example_async_rl_sweep",
         renderer_name=renderer_name,
-        log_path=f"/tmp/tinker-examples/async_rl_sweep_{name}",
+        log_path=cli_utils.runs_path(f"async_rl_sweep_{name}"),
         dataset_builder=builder,
         learning_rate=4e-5,
         max_tokens=256,
         eval_every=2,
         async_config=rl_train.AsyncConfig(
-            max_steps_off_policy=max_steps_off_policy,
-            groups_per_batch=16,
+            sampling_steps_ahead=sampling_steps_ahead,
+            groups_per_batch=GROUPS_PER_BATCH,
         )
-        if max_steps_off_policy > 0
+        if sampling_steps_ahead > 0
         else None,
         enable_trace=True,
     )
@@ -55,18 +58,20 @@ def async_rl_sweep():
 
     log_relpath_base = "async_rl_sweep"
     job_specs = []
-    for max_steps_off_policy in [0, 1, 2, 4, 8, 16]:
+    # Sampling 0, 1, 2, 4, 8 and 16 steps ahead of training; 0 is on-policy, so that
+    # run uses sync training.
+    for sampling_steps_ahead in [0, 1, 2, 4, 8, 16]:
         tmux_window_name = (
-            f"off_policy_{max_steps_off_policy}" if max_steps_off_policy > 0 else "on_policy"
+            f"steps_ahead_{sampling_steps_ahead}" if sampling_steps_ahead > 0 else "on_policy"
         )
         rl_config = build_rl_basic_config(
-            max_steps_off_policy=max_steps_off_policy,
+            sampling_steps_ahead=sampling_steps_ahead,
             name=tmux_window_name,
         )
-        log_relpath = os.path.expanduser(f"~/experiments/{log_relpath_base}/{tmux_window_name}")
+        log_relpath = f"{log_relpath_base}/{tmux_window_name}"
 
-        if json_already_exists(log_relpath):
-            print(f"Skipping {log_relpath} because it already exists")
+        if json_already_exists(rl_config.log_path):
+            print(f"Skipping {rl_config.log_path} because it already exists")
             continue
         job_specs.append(
             JobSpec(

@@ -1,3 +1,6 @@
+import base64
+import io
+from collections.abc import Iterator
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -7,8 +10,11 @@ from tinker_cookbook.image_processing_utils import get_image_processor, image_to
 
 
 @pytest.fixture(autouse=True)
-def _clear_cache() -> None:
-    """Clear the lru_cache between tests so env var changes take effect."""
+def _clear_cache() -> Iterator[None]:
+    """Clear the lru_cache between tests so env var changes take effect, and so a mocked
+    processor does not leak into later test files."""
+    get_image_processor.cache_clear()
+    yield
     get_image_processor.cache_clear()
 
 
@@ -68,3 +74,32 @@ def test_image_to_data_uri_closes_local_file_handles(mock_open: MagicMock) -> No
 
     assert result.startswith("data:image/jpeg;base64,")
     opened.__exit__.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("mode", "pixels"), [("RGBA", [(0, 0, 0, 0), (0, 0, 0, 255)]), ("LA", [(0, 0), (0, 255)])]
+)
+def test_image_to_data_uri_keeps_transparency(mode: str, pixels: list[tuple[int, ...]]) -> None:
+    image = Image.new(mode, (2, 1))
+    image.putdata(pixels)
+
+    header, payload = image_to_data_uri(image).split(",", 1)
+
+    assert header == "data:image/png;base64"
+    decoded = Image.open(io.BytesIO(base64.b64decode(payload)))
+    assert decoded.mode == mode
+    assert decoded.getchannel("A").tobytes() == bytes([0, 255])
+
+
+@patch("transformers.models.auto.image_processing_auto.AutoImageProcessor")
+def test_nemotron_3_5_super_trusts_remote_code_without_env(
+    mock_auto: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """NVIDIA's Nemotron-3.5 Super image processor is remote code."""
+    monkeypatch.delenv("HF_TRUST_REMOTE_CODE", raising=False)
+    get_image_processor("nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16")
+    mock_auto.from_pretrained.assert_called_once_with(
+        "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16",
+        trust_remote_code=True,
+        revision="533d66230b6e75518bf32d2d7a7b95a24c3dd517",
+    )

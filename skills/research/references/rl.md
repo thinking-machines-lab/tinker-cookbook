@@ -66,6 +66,8 @@ class MyDatasetBuilder(RLDatasetBuilder):
 
 The dataset's `get_batch(batch_idx)` returns `Sequence[EnvGroupBuilder]`.
 
+Training length: `rl.train.Config` runs `min(num_epochs * len(dataset), max_steps)` steps. For more than one pass over the data, set `num_epochs` (default 1); a `max_steps` above `len(dataset)` alone does not cycle the dataset. To repeat a dataset elsewhere, use `rl.dataset_utils.EpochCycledRLDataset` (optional per-epoch `shuffle_seed`).
+
 ## ProblemEnv — single-turn answer verification
 
 Handles rendering, reward computation (with format penalty), and logging. You implement 4 methods:
@@ -264,7 +266,7 @@ class CLIConfig:
     max_tokens: int = 1024
     kl_penalty_coef: float = 0.0
     lora_rank: int = 32
-    log_path: str = "/tmp/tinker-examples/multiturn"
+    log_path: str = cli_utils.runs_path("multiturn")
     behavior_if_log_dir_exists: cli_utils.LogdirBehavior = "ask"
     max_steps: int | None = None
 
@@ -304,9 +306,21 @@ if __name__ == "__main__":
 from tinker_cookbook.rl.train import AsyncConfig
 config = Config(
     ...,
-    async_config=AsyncConfig(max_steps_off_policy=4, groups_per_batch=8),
+    # Sampling runs up to sampling_steps_ahead steps ahead of training: at most
+    # groups_per_batch * (sampling_steps_ahead + 1) trajectory GROUPS are started but not
+    # yet trained (sampling or waiting); each step trains the oldest groups_per_batch
+    # finished ones.
+    # Nothing is discarded; AsyncConfig.loss_fn (default "stable_reinforce") stays stable
+    # on the stale data.
+    async_config=AsyncConfig(sampling_steps_ahead=1, groups_per_batch=8),
 )
 ```
+
+`sampling_steps_ahead` bounds how far sampling runs ahead, not staleness: while the buffer stays full, typical staleness is about `sampling_steps_ahead` steps (here 1), with an unbounded tail from slow rollouts. `sampling_steps_ahead=0` is on-policy. Up to `groups_per_batch * (sampling_steps_ahead + 1) * group_size` trajectories run at once, so size executors and sandbox pools for that. (`max_steps_off_policy` is the deprecated name for `sampling_steps_ahead`.)
+
+By default (`AsyncConfig.inflight_weight_updates=True`), rollouts in progress can pick up each step's new weights mid-generation as the update propagates (inflight sampling); evals still run on a fixed snapshot of the evaluated step. Set it to `False` to have each rollout finish on the weights it started with.
+
+A rollout that never finishes holds its group's buffer slot forever; for environments that can hang, bound rollouts with `rollout_error_tolerance=RetryOnFailure(per_rollout_timeout=...)`.
 
 **Cleanup resources:** Override `cleanup()` on EnvGroupBuilder for sandboxes, DB connections, etc.
 

@@ -83,6 +83,20 @@ class TestNemotron3:
             "nemotron3_ultra_preserve_thinking",
         ]
 
+    def test_super_3_5_attributes(self):
+        attrs = get_model_attributes(
+            "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16:peft:262144"
+        )
+        assert attrs.is_vl is True
+        assert get_recommended_renderer_names(
+            "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16"
+        ) == [
+            "nemotron3_ultra",
+            "nemotron3_ultra_disable_thinking",
+            "nemotron3_ultra_medium_thinking",
+            "nemotron3_ultra_preserve_thinking",
+        ]
+
     def test_ultra_uses_nemotron3_ultra_renderer(self):
         assert (
             get_recommended_renderer_name("nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-BF16")
@@ -112,23 +126,186 @@ class TestNemotron3:
         ]
 
 
-class TestTmlModels:
-    @pytest.mark.parametrize(
-        "model_name",
-        [
-            "thinkingmachines/Inkling",
-            "thinkingmachines/Inkling:peft:131072",
-        ],
-    )
-    def test_tml_renderers_models_use_tml_v0_renderer(self, model_name: str):
-        assert get_recommended_renderer_name(model_name) == "tml_v0"
+class TestDeepSeekV4_1:
+    def test_peft_suffix_uses_deepseekv4_1_renderer(self):
+        assert (
+            get_recommended_renderer_name("deepseek-ai/DeepSeek-V4.1-Flash:peft:262144")
+            == "deepseekv4_1"
+        )
 
-    def test_inkling_attributes_route_to_tml_renderers(self):
+    def test_attributes(self):
+        attrs = get_model_attributes("deepseek-ai/DeepSeek-V4.1-Flash")
+        assert attrs.organization == "deepseek-ai"
+        assert attrs.version_str == "4.1"
+        assert attrs.size_str == "552B-A16B"
+        assert attrs.is_chat is True
+        assert attrs.is_vl is False
+        assert get_recommended_renderer_names("deepseek-ai/DeepSeek-V4.1-Flash") == [
+            "deepseekv4_1",
+            "deepseekv4_1_low_reasoning",
+            "deepseekv4_1_max_reasoning",
+            "deepseekv4_1_disable_thinking",
+            "deepseekv4_1_preserve_thinking",
+        ]
+
+
+class TestDeepSeekV4_1Flash1017:
+    def test_peft_suffix_uses_deepseekv4_1_renderer(self):
+        assert (
+            get_recommended_renderer_name("deepseek-ai/DeepSeek-V4.1-Flash-1017:peft:262144")
+            == "deepseekv4_1"
+        )
+
+    def test_attributes(self):
+        attrs = get_model_attributes("deepseek-ai/DeepSeek-V4.1-Flash-1017")
+        assert attrs.organization == "deepseek-ai"
+        assert attrs.version_str == "4.1"
+        assert attrs.size_str == "552B-A16B"
+        assert attrs.is_chat is True
+        assert attrs.is_vl is False
+        assert get_recommended_renderer_names("deepseek-ai/DeepSeek-V4.1-Flash-1017") == [
+            "deepseekv4_1",
+            "deepseekv4_1_low_reasoning",
+            "deepseekv4_1_max_reasoning",
+            "deepseekv4_1_disable_thinking",
+            "deepseekv4_1_preserve_thinking",
+        ]
+
+
+class TestGlm5_3:
+    def test_glm5_3_uses_glm5_3_renderer(self):
+        assert get_recommended_renderer_name("zai-org/GLM-5.3") == "glm5_3_max_reasoning"
+
+    def test_glm5_3_peft_suffix_uses_glm5_3_renderer(self):
+        assert (
+            get_recommended_renderer_name("zai-org/GLM-5.3:peft:262144") == "glm5_3_max_reasoning"
+        )
+
+    def test_glm5_3_attributes(self):
+        attrs = get_model_attributes("zai-org/GLM-5.3")
+        assert attrs.organization == "zai-org"
+        assert attrs.version_str == "5.3"
+        assert attrs.size_str == "744B-A40B"
+        assert attrs.is_chat is True
+        assert attrs.is_vl is False
+        assert get_recommended_renderer_names("zai-org/GLM-5.3") == [
+            "glm5_3_max_reasoning",
+            "glm5_3_low_reasoning",
+            "glm5_3_high_reasoning",
+        ]
+
+    def test_glm5_3_flash_peft_suffix_uses_glm5_3_renderer(self):
+        assert (
+            get_recommended_renderer_name("zai-org/GLM-5.3-Flash:peft:262144")
+            == "glm5_3_max_reasoning"
+        )
+
+    def test_glm5_3_flash_attributes(self):
+        attrs = get_model_attributes("zai-org/GLM-5.3-Flash")
+        assert attrs.organization == "zai-org"
+        assert attrs.version_str == "5.3"
+        assert attrs.size_str == "320B-A18B"
+        assert attrs.is_chat is True
+        assert attrs.is_vl is False
+        assert get_recommended_renderer_names("zai-org/GLM-5.3-Flash") == [
+            "glm5_3_max_reasoning",
+            "glm5_3_low_reasoning",
+            "glm5_3_high_reasoning",
+        ]
+
+
+class TestKimiK31Pro:
+    def test_peft_suffix_uses_kimi_k31_pro_renderer(self):
+        assert get_recommended_renderer_name(
+            "moonshotai/Kimi-K3.1-Pro:peft:262144"
+        ) == get_recommended_renderer_name("moonshotai/Kimi-K3.1-Pro")
+
+    def test_attributes(self):
+        attrs = get_model_attributes("moonshotai/Kimi-K3.1-Pro")
+        assert attrs.organization == "moonshotai"
+        assert attrs.version_str == "K3.1"
+        assert attrs.size_str == "2.8T-A104B"
+        assert attrs.is_chat is True
+        assert attrs.is_vl is True
+        assert get_recommended_renderer_names("moonshotai/Kimi-K3.1-Pro") == [
+            "kimi_k31_pro_max_reasoning",
+            "kimi_k31_pro_high_reasoning",
+            "kimi_k31_pro_low_reasoning",
+            "kimi_k31_pro_disable_thinking",
+            "kimi_k31_pro_no_reasoning_effort",
+        ]
+
+
+class TestInkling:
+    """Inkling models are rendered by the standalone tml-renderers package rather
+    than a cookbook renderer, and are the only lineup members taking audio input."""
+
+    def test_inkling_uses_tml_v0_renderer(self):
+        assert get_recommended_renderer_name("thinkingmachines/Inkling") == "tml_v0"
+
+    def test_inkling_peft_suffix_uses_tml_v0_renderer(self):
+        assert get_recommended_renderer_name("thinkingmachines/Inkling:peft:262144") == "tml_v0"
+
+    def test_inkling_attributes(self):
         attrs = get_model_attributes("thinkingmachines/Inkling")
+        assert attrs.organization == "thinkingmachines"
+        assert attrs.version_str == "1"
+        assert attrs.size_str == "975B-A41B"
         assert attrs.is_chat is True
         assert attrs.is_vl is True
         assert attrs.is_audio_in is True
-        assert attrs.recommended_renderers == ("tml_v0",)
+        assert get_recommended_renderer_names("thinkingmachines/Inkling") == [
+            "tml_v0",
+        ]
+
+    def test_inkling_small_uses_tml_v0_renderer(self):
+        assert get_recommended_renderer_name("thinkingmachines/Inkling-Small") == "tml_v0"
+
+    def test_inkling_small_peft_suffix_uses_tml_v0_renderer(self):
+        assert (
+            get_recommended_renderer_name("thinkingmachines/Inkling-Small:peft:262144") == "tml_v0"
+        )
+
+    def test_inkling_small_attributes(self):
+        attrs = get_model_attributes("thinkingmachines/Inkling-Small")
+        assert attrs.organization == "thinkingmachines"
+        assert attrs.version_str == "1"
+        assert attrs.size_str == "276B-A12B"
+        assert attrs.is_chat is True
+        assert attrs.is_vl is True
+        assert attrs.is_audio_in is True
+        assert get_recommended_renderer_names("thinkingmachines/Inkling-Small") == [
+            "tml_v0",
+        ]
+
+    @pytest.mark.parametrize("suffix", ["", ":peft:262144"])
+    @pytest.mark.parametrize(
+        ("base_model", "size_str"),
+        [
+            ("thinkingmachines/Inkling-2-Small", "594B-A17B"),
+            ("thinkingmachines/Inkling-2-Mini", "26B-A5B"),
+        ],
+    )
+    def test_inkling_2_capabilities(self, base_model: str, size_str: str, suffix: str):
+        attrs = get_model_attributes(base_model + suffix)
+        assert attrs.version_str == "2"
+        assert attrs.size_str == size_str
+        assert attrs.is_chat and attrs.is_vl
+        assert not attrs.is_audio_in
+        assert get_recommended_renderer_name(base_model + suffix) == "tml_v0"
+
+    def test_untabled_inkling_id_falls_back_to_prefix_defaults(self):
+        """An Inkling id with no table entry still resolves, so a later addition
+        to the lineup works before it is tabled instead of raising.
+        """
+        attrs = get_model_attributes("thinkingmachines/Inkling-Untabled")
+        assert attrs.organization == "thinkingmachines"
+        assert attrs.is_chat is True
+        assert attrs.is_vl is True
+        assert attrs.is_audio_in is True
+        assert get_recommended_renderer_names("thinkingmachines/Inkling-Untabled") == [
+            "tml_v0",
+        ]
 
 
 class TestWarnIfRendererNotRecommended:
