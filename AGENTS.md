@@ -95,7 +95,9 @@ For an identifier to pass to the SDK, call `tinker.RestClient().get_server_capab
 
 8. **Group semantics:** RL advantages are centered within each group.
 
-9. **DPO:** Start with `dpo_beta=0.1`; choose the LR using [Hyperparameter Selection](skills/research/references/hyperparams.md).
+9. **Unshuffled RL data:** The RL loop doesn't shuffle; each dataset builder must, with a fixed seed. See [Running training experiments](#running-training-experiments).
+
+10. **DPO:** Start with `dpo_beta=0.1`; choose the LR using [Hyperparameter Selection](skills/research/references/hyperparams.md).
 
 ---
 
@@ -124,6 +126,8 @@ Defaults to follow when launching training runs for a user. Deviating from any o
 9. **Cost**, `cost/cumulative_usd` and `cost/step_usd`. These are estimates, not a bill. Use them as the x-axis for reward-per-dollar comparisons.
 10. **Time and progress**, `time/total` (seconds per step), the per-phase `time/<span>` timings the tracer logs, and `progress/done_frac`. Use them to find the bottleneck and estimate time to completion. Derive throughput yourself: completed updates, rollouts, or `tokens/sampled` per elapsed second. Keep per-step counts separate from cumulative ones (e.g. `tokens/cumulative/sampled`).
 
+**Run defaults.**
+
 1. **Train on the intended dataset.** Use the full training split unless the user asked for a subset. Don't silently train on a tiny repeated subset; label diagnostic runs as diagnostics. Before launch, report train and held-out row counts, unique prompts (and pairs or groups, if the recipe builds them), train/held-out overlap (should be zero), updates per pass, and the total budget.
 
 2. **Track held-out performance from the start.** Enable the recipe's periodic held-out evaluation, including at the initial and final checkpoints. Evaluate a fixed, deterministic subset so points are comparable, sized so eval cost stays small relative to training, and run the full held-out set at the endpoint. Log held-out reward against checkpoint step, cumulative estimated training cost, and elapsed training time, using the values at the checkpoint snapshot rather than when the eval finished. Report eval cost separately, and mark unknown values as unavailable instead of estimating them. Confirm the metrics actually reach the logger early in the run.
@@ -140,6 +144,12 @@ Defaults to follow when launching training runs for a user. Deviating from any o
 5. **Use precise units.** Distinguish groups per batch, `group_size`, and total datums per update; step index vs. completed updates; per-batch vs. cumulative values. Always include average decode tokens per turn in training metrics.
 
 6. **Be explicit about initialization and continuity.** State whether a run starts from the base model or a checkpoint, and whether optimizer state is fresh. When stopping, resuming, or restarting, say what training and optimizer state carries over. Don't call a run healthy from a heartbeat alone; check that steps and metrics are advancing.
+
+7. **Shuffle RL training data before batching.** The RL loop takes `dataset.get_batch(i)` in order and never shuffles, so the order of the batches is whatever the dataset builder produces. Shuffle individual prompts/rows across contexts with a fixed seed, and log that seed in the run config. Every new RL dataset builder or loader must do this itself; a file that happens to be sorted (by context, source or category) otherwise trains on one block at a time, which narrows each update and makes training reward spiky.
+   - Before launch, check how many distinct contexts or sources the first few batches contain.
+   - Held-out and eval order can stay fixed.
+   - Leaving training data unshuffled is an explicit choice, justified in the config and the run notes.
+   - Resumes keep the same permutation and data position (see below); a new permutation is a new run.
 
 ### Resuming an interrupted run
 
