@@ -32,6 +32,7 @@ def _(mo):
 def _():
     import time
     import warnings
+    from collections import deque
 
     warnings.filterwarnings("ignore", message="IProgress not found")
     warnings.filterwarnings("ignore", message="Calling super")
@@ -45,6 +46,7 @@ def _():
     return (
         TrainOnWhat,
         conversation_to_datum,
+        deque,
         get_renderer,
         get_text_content,
         np,
@@ -255,32 +257,64 @@ def _(mo):
     1. **`forward_backward`** -- sends data to the GPU, computes the loss, and calculates gradients
     2. **`optim_step`** -- applies the gradients to update the model weights (Adam optimizer)
 
-    Both calls return futures immediately. We submit both before waiting, so the server can pipeline them. We repeat on the same batch for several steps to demonstrate that the model is learning (loss should decrease).
+    Both calls return futures immediately. We use two kinds of overlap:
+
+    1. **Within a step:** submit `forward_backward` and `optim_step` before awaiting either result.
+    2. **Across steps:** submit the next step before awaiting the previous step's results. Submitting both operations together but waiting before the next iteration would still leave gaps between steps.
+
+    The helper below keeps at most two steps in flight. Tinker executes operations on the same training client in submission order, so each batch trains on the weights from the preceding optimizer update. Pipelining queues the work earlier; it does not change the order of the updates. See [Clock Cycles & Pipelining](https://tinker-docs.thinkingmachines.ai/tinker/under-the-hood/) for why this improves throughput.
+
+    We repeat on the same batch for several steps to demonstrate learning. Each reported latency includes queueing and overlaps with other steps, so use the total elapsed time to measure throughput. The helper drains the queue before returning; sampling below therefore uses the final weights. If you add validation or checkpoints, stop submitting at that boundary and drain the queue first.
     """)
     return
 
 
 @app.cell
-async def _(np, time, tinker, training_client, training_data):
-    losses = []
-    for _step in range(15):
-        _t0 = time.time()
-        _fwdbwd_future = training_client.forward_backward(training_data, "cross_entropy")
-        _optim_future = training_client.optim_step(tinker.AdamParams(learning_rate=0.0002))
-        _fwdbwd_result = await _fwdbwd_future  # Submit both operations before waiting for results
-        _optim_result = await _optim_future
-        _elapsed = time.time() - _t0
-        _logprobs = np.concatenate(
-            [out["logprobs"].tolist() for out in _fwdbwd_result.loss_fn_outputs]
-        )
-        _weights = np.concatenate(
-            [d.loss_fn_inputs["weights"].tolist() for d in training_data]
-        )  # Now wait for results
-        _loss = -np.dot(_logprobs, _weights) / _weights.sum()
-        losses.append(_loss)
-        print(
-            f"Step {_step:2d}: loss = {_loss:.4f}  ({_elapsed:.1f}s)"
-        )  # Compute weighted mean loss from the per-token logprobs
+def _(deque, np, time, tinker):
+    async def train_pipelined(
+        client: tinker.TrainingClient,
+        data: list[tinker.Datum],
+        num_steps: int,
+        learning_rate: float,
+    ) -> list[float]:
+        pending = deque()
+        losses = []
+        weights = np.concatenate([d.loss_fn_inputs["weights"].tolist() for d in data])
+        started = time.perf_counter()
+
+        async def collect_oldest():
+            step, submitted_at, forward, optimizer = pending.popleft()
+            result = await forward
+            await optimizer
+            logprobs = np.concatenate([out["logprobs"].tolist() for out in result.loss_fn_outputs])
+            loss = float(-np.dot(logprobs, weights) / weights.sum())
+            losses.append(loss)
+            latency = time.perf_counter() - submitted_at
+            print(f"Step {step:2d}: loss = {loss:.4f}  ({latency:.1f}s latency)")
+
+        for step in range(num_steps):
+            submitted_at = time.perf_counter()
+            forward = client.forward_backward(data, "cross_entropy")
+            optimizer = client.optim_step(tinker.AdamParams(learning_rate=learning_rate))
+            pending.append((step, submitted_at, forward, optimizer))
+            # Submit step N+1 before collecting step N.
+            if len(pending) >= 2:
+                await collect_oldest()
+
+        while pending:
+            await collect_oldest()
+
+        print(f"Completed {num_steps} steps in {time.perf_counter() - started:.1f}s total")
+        return losses
+
+    return (train_pipelined,)
+
+
+@app.cell
+async def _(train_pipelined, training_client, training_data):
+    losses = await train_pipelined(
+        training_client, training_data, num_steps=15, learning_rate=0.0002
+    )
     return (losses,)
 
 
@@ -400,27 +434,13 @@ async def _(
     BIG_MODEL,
     big_training_client,
     big_training_data,
-    np,
-    time,
-    tinker,
+    train_pipelined,
 ):
     print(f"Model: {BIG_MODEL}")
     print(f"Training data: {len(big_training_data)} examples (same Tinker Tinker conversations)\n")
-    big_losses = []
-    for _step in range(10):
-        _t0 = time.time()
-        _fwdbwd_future = big_training_client.forward_backward(big_training_data, "cross_entropy")
-        _optim_future = big_training_client.optim_step(tinker.AdamParams(learning_rate=0.0005))
-        _fwdbwd_result = await _fwdbwd_future
-        _optim_result = await _optim_future
-        _elapsed = time.time() - _t0
-        _logprobs = np.concatenate(
-            [out["logprobs"].tolist() for out in _fwdbwd_result.loss_fn_outputs]
-        )
-        _weights = np.concatenate([d.loss_fn_inputs["weights"].tolist() for d in big_training_data])
-        _loss = -np.dot(_logprobs, _weights) / _weights.sum()
-        big_losses.append(_loss)
-        print(f"Step {_step:2d}: loss = {_loss:.4f}  ({_elapsed:.1f}s)")
+    big_losses = await train_pipelined(
+        big_training_client, big_training_data, num_steps=10, learning_rate=0.0005
+    )
     return (big_losses,)
 
 
