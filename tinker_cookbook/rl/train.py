@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import io
+import itertools
 import logging
 import re
 import time
@@ -14,6 +15,7 @@ from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator, 
 from concurrent.futures import Executor
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
@@ -548,6 +550,9 @@ class AsyncConfig:
     max_steps_off_policy: int | None = None
     loss_fn: LossFnType = "stable_reinforce"
     inflight_weight_updates: bool = True
+    # Draw candidates across all epochs until max_steps full batches commit.
+    # Resuming requires stable dataset batch and group order. num_epochs may grow.
+    require_full_batches: bool = False
 
     @chz.validate
     def _check(self) -> None:
@@ -929,12 +934,53 @@ def drop_constant_reward_group(
     return None
 
 
-def _loop_state(batch: int, cost_tracker: CostTracker | None) -> dict[str, Any]:
+@dataclass
+class _AsyncCandidates:
+    """Global dataset positions loaded but still eligible for a subsequent update."""
+
+    batches_per_epoch: int
+    next_batch: int = 0
+    pending: set[tuple[int, int]] = dataclasses.field(default_factory=set)
+
+    @classmethod
+    def restore(cls, state: dict[str, Any], batches_per_epoch: int) -> _AsyncCandidates:
+        if state["batches_per_epoch"] != batches_per_epoch:
+            raise ConfigurationError(
+                "Cannot resume async candidates with a different dataset size."
+            )
+        return cls(batches_per_epoch, state["next_batch"], {tuple(pos) for pos in state["pending"]})
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "batches_per_epoch": self.batches_per_epoch,
+            "next_batch": self.next_batch,
+            "pending": sorted(self.pending),
+        }
+
+    def builders(self, dataset: RLDataset) -> Iterator[tuple[tuple[int, int], EnvGroupBuilder]]:
+        # Snapshot pending IDs: workers retire them as this iterator feeds the queue.
+        for batch, positions in itertools.groupby(sorted(self.pending), key=lambda pos: pos[0]):
+            builders = dataset.get_batch(batch)
+            for pos in positions:
+                yield pos, builders[pos[1]]
+        for batch in range(self.next_batch, len(dataset)):
+            builders = dataset.get_batch(batch)
+            self.next_batch = batch + 1
+            self.pending.update((batch, offset) for offset in range(len(builders)))
+            for offset, builder in enumerate(builders):
+                yield (batch, offset), builder
+
+
+def _loop_state(
+    batch: int, cost_tracker: CostTracker | None, candidates: _AsyncCandidates | None = None
+) -> dict[str, Any]:
     """Checkpoint ``loop_state``: the next batch plus the running token totals, for resume."""
     state: dict[str, Any] = {"batch": batch}
     if cost_tracker is not None:
         state["cumulative_tokens"] = asdict(cost_tracker.cumulative)
         state["discarded_tokens"] = asdict(cost_tracker.discarded)
+    if candidates is not None:
+        state["async_candidates"] = candidates.snapshot()
     return state
 
 
@@ -1308,6 +1354,7 @@ class WrappedTrajectoryGroup:
     env_group_builder: EnvGroupBuilder
     # The step that produced this trajectory group.
     sampling_client_step: int
+    candidate_id: tuple[int, int] | None = None
     metrics: dict[str, Any] = chz.field(default_factory=dict)
 
 
@@ -1351,7 +1398,8 @@ async def do_async_training(
     strategy: RolloutStrategy | None = None,
     checkpoint_mgr: checkpoint_utils.CheckpointManager | None = None,
     cost_tracker: CostTracker | None = None,
-):
+    candidates: _AsyncCandidates | None = None,
+) -> int | None:
     """Implement async off-policy training (see :class:`AsyncConfig`).
 
     Launches three concurrent coroutine groups that communicate via async
@@ -1398,6 +1446,17 @@ async def do_async_training(
             :meth:`CostTracker.record_step`); its totals are checkpointed for resume.
     """
     assert config.async_config is not None
+    if config.async_config.require_full_batches:
+        if config.stream_minibatch_config is not None:
+            raise ConfigurationError("require_full_batches requires non-streaming async training.")
+        if candidates is None:
+            if start_batch:
+                raise ConfigurationError("Resuming full async batches requires a candidate cursor.")
+            candidates = _AsyncCandidates(len(dataset) // config.num_epochs)
+        if candidates.next_batch > len(dataset):
+            raise ConfigurationError(
+                "num_epochs no longer covers the checkpoint's candidate cursor."
+            )
     training_started_at = time.monotonic()
     ml_logger.enable_event_steps()
 
@@ -1411,7 +1470,7 @@ async def do_async_training(
         return coordinates
 
     # Buffer up to groups_per_batch builders ahead of the rollout workers.
-    env_group_builders_queue = asyncio.Queue[EnvGroupBuilder | _Shutdown](
+    env_group_builders_queue = asyncio.Queue[tuple[tuple[int, int], EnvGroupBuilder] | _Shutdown](
         maxsize=config.async_config.groups_per_batch
     )
     trajectory_groups_queue = asyncio.Queue[WrappedTrajectoryGroup | _Shutdown | None]()
@@ -1422,7 +1481,7 @@ async def do_async_training(
         training_client=training_client,
         name=f"{start_batch:06d}",
         log_path=config.log_path,
-        loop_state=_loop_state(start_batch, cost_tracker),
+        loop_state=_loop_state(start_batch, cost_tracker, candidates),
         kind="both",
         ttl_seconds=config.ttl_seconds,
         store=ml_logger.store,
@@ -1520,12 +1579,18 @@ async def do_async_training(
     @trace.scope
     async def dataloader_loop():
         """Gets the next set of env builders to run"""
-        i_batch = start_batch
-        while i_batch < end_batch:
-            env_group_builders_P = dataset.get_batch(i_batch)
-            for env_group_builder in env_group_builders_P:
-                await env_group_builders_queue.put(env_group_builder)
-            i_batch += 1
+        builders = (
+            candidates.builders(dataset)
+            if candidates is not None
+            else (
+                ((batch, offset), builder)
+                for batch in range(start_batch, end_batch)
+                for offset, builder in enumerate(dataset.get_batch(batch))
+            )
+        )
+        if start_batch < end_batch:
+            for item in builders:
+                await env_group_builders_queue.put(item)
 
         # Enqueue shutdown sentinels — one per worker — to cascade the shutdown
         logger.info("[dataloader_loop] No more data, shutting down trajectory group workers")
@@ -1538,11 +1603,12 @@ async def do_async_training(
         """Generates trajectories for a single env builder"""
         nonlocal num_slots_held
         while True:
-            env_group_builder = await env_group_builders_queue.get()
-            if isinstance(env_group_builder, _Shutdown):
+            item = await env_group_builders_queue.get()
+            if isinstance(item, _Shutdown):
                 logger.info("[trajectory_group_worker_loop] Received shutdown signal")
                 break
 
+            candidate_id, env_group_builder = item
             await rollout_slots.acquire()
             num_slots_held += 1
             # Read the sampling client and its step together (no await in
@@ -1571,12 +1637,15 @@ async def do_async_training(
                 error_counter.ingest(trajectory_group)
             if trajectory_group is None:
                 # Filtered out (e.g. constant reward): it will never be trained.
+                if candidates is not None:
+                    candidates.pending.remove(candidate_id)
                 num_slots_held -= 1
                 rollout_slots.release()
                 trajectory_groups_queue.put_nowait(None)
             else:
                 trajectory_groups_queue.put_nowait(
                     WrappedTrajectoryGroup(
+                        candidate_id=candidate_id,
                         trajectory_group=trajectory_group,
                         env_group_builder=env_group_builder,
                         sampling_client_step=sampling_client_step_copy,
@@ -1595,7 +1664,7 @@ async def do_async_training(
         logger.info("[trajectory_group_worker_loop] Terminated")
 
     @trace.scope
-    async def training_loop():
+    async def training_loop() -> int:
         """
         Trains on batches of completed trajectory groups, oldest sampler version first.
         No group is discarded for being stale.
@@ -1609,8 +1678,8 @@ async def do_async_training(
         async def collect_batch() -> list[WrappedTrajectoryGroup] | None:
             """Return the ``groups_per_batch`` oldest completed groups.
 
-            Once the workers shut down, returns the remaining groups as a final,
-            smaller batch rather than dropping them, and None when none remain.
+            After shutdown the default mode also trains a partial batch. Full-batch
+            mode leaves any remainder pending for resume.
             """
             # Wait for a full batch, then also take everything else that has
             # already finished, so the oldest groups are trained first.
@@ -1622,7 +1691,9 @@ async def do_async_training(
                     break
                 if item is not None:
                     completed_groups.append(item)
-            if not completed_groups:
+            if not completed_groups or (
+                candidates is not None and len(completed_groups) < groups_per_batch
+            ):
                 return None
             completed_groups.sort(key=lambda g: g.sampling_client_step)
             batch = completed_groups[:groups_per_batch]
@@ -1694,8 +1765,6 @@ async def do_async_training(
                 )
                 trained_groups = full_batch_wrapped_trajectory_groups
             else:
-                # Train on full batches, except for whatever is left when the data
-                # runs out, which is trained as a final smaller batch.
                 wrapped_trajectory_groups = await collect_batch()
                 if wrapped_trajectory_groups is None:
                     logger.info("[training_loop] Received shutdown signal")
@@ -1716,8 +1785,6 @@ async def do_async_training(
                     )
 
                 with trace.trace_iteration(step=i_batch) as window:
-                    # TODO: For proper checkpointing, we also need to save dataloader state and
-                    # all queued trajectory groups that haven't been trained on yet
                     (
                         new_sampling_client,
                         train_step_metrics,
@@ -1732,6 +1799,12 @@ async def do_async_training(
                         [g.trajectory_group for g in wrapped_trajectory_groups],
                         cost_tracker=cost_tracker,
                         sampling_client_reuse=sampling_client_reuse,
+                        candidates=candidates,
+                        trained_candidates=(
+                            g.candidate_id
+                            for g in wrapped_trajectory_groups
+                            if g.candidate_id is not None
+                        ),
                     )
                 reused_sampling_client = (
                     sampling_client_reuse is not None and sampling_client_reuse.reused
@@ -1790,10 +1863,12 @@ async def do_async_training(
                     end_step=evaluation_end_step,
                 )
 
-            # Rolling checkpoint (fire-and-forget, overlaps with next iteration)
+            # Strict checkpoints must capture these weights before another update is submitted.
             if checkpoint_mgr is not None:
                 await checkpoint_mgr.maybe_save_rolling_async(
-                    step=completed_step, loop_state=_loop_state(completed_step, cost_tracker)
+                    step=completed_step,
+                    loop_state=_loop_state(completed_step, cost_tracker, candidates),
+                    wait_for_save=candidates is not None,
                 )
 
             # Log metrics
@@ -1811,7 +1886,7 @@ async def do_async_training(
             discarded_log.step_logged()
             i_batch += 1
 
-        if i_batch < end_batch:
+        if i_batch < end_batch and candidates is None:
             logger.warning(
                 f"Async training ran out of data after {i_batch - start_batch} of "
                 f"{end_batch - start_batch} steps. Each step trains {groups_per_step} "
@@ -1841,6 +1916,7 @@ async def do_async_training(
                 i_batch, sampling_client, sampling_client_coordinates, end_step=i_batch
             )
         logger.info("[training_loop] Terminated")
+        return i_batch
 
     @trace.scope
     async def run_eval(
@@ -1924,6 +2000,7 @@ async def do_async_training(
         for task in (*pending, *eval_tasks):
             task.cancel()
         await asyncio.gather(*producer_tasks, training_task, *eval_tasks, return_exceptions=True)
+    return training_task.result() if candidates is not None else None
 
 
 @trace.scope
@@ -1936,6 +2013,7 @@ async def save_checkpoint_and_get_sampling_client(
     cost_tracker: CostTracker | None = None,
     sampling_client_kind: SamplingClientKind = "snapshot",
     publish_future: Awaitable[tinker.SamplingClient] | None = None,
+    candidates: _AsyncCandidates | None = None,
 ) -> tuple[tinker.SamplingClient, dict[str, Any]]:
     """Save a checkpoint (if due) and return a fresh sampling client.
 
@@ -1979,7 +2057,7 @@ async def save_checkpoint_and_get_sampling_client(
     checkpoint_due = i_batch > start_batch and checkpoint_mgr.should_save_periodic(i_batch)
     if checkpoint_due and sampling_client_kind == "snapshot" and publish_future is None:
         path_dict = await checkpoint_mgr.save_periodic_async(
-            step=i_batch, loop_state=_loop_state(i_batch, cost_tracker)
+            step=i_batch, loop_state=_loop_state(i_batch, cost_tracker, candidates)
         )
         sampling_client = training_client.create_sampling_client(
             path_dict["sampler_path"], record_stability_info=record_stability_info
@@ -1997,7 +2075,7 @@ async def save_checkpoint_and_get_sampling_client(
         # the checkpoint came due. Publish first, so rollouts in progress don't
         # wait for the full checkpoint save to get these weights.
         await checkpoint_mgr.save_periodic_async(
-            step=i_batch, loop_state=_loop_state(i_batch, cost_tracker)
+            step=i_batch, loop_state=_loop_state(i_batch, cost_tracker, candidates)
         )
     return sampling_client, metrics
 
@@ -2108,6 +2186,7 @@ async def compute_full_batch_metrics_and_get_sampling_client(
     sampling_client_reuse: SamplingClientReuse | None = None,
     sampling_client_kind: SamplingClientKind = "snapshot",
     publish_future: Awaitable[tinker.SamplingClient] | None = None,
+    candidates: _AsyncCandidates | None = None,
 ) -> tuple[tinker.SamplingClient, dict[str, Any]]:
     """Compute end-of-iteration metrics and export weights unless reuse is allowed.
 
@@ -2184,6 +2263,7 @@ async def compute_full_batch_metrics_and_get_sampling_client(
         cost_tracker=cost_tracker,
         sampling_client_kind=sampling_client_kind,
         publish_future=publish_future,
+        candidates=candidates,
     )
     metrics.update(checkpoint_metrics)
 
@@ -2409,6 +2489,8 @@ async def do_train_step_and_get_sampling_client(
     trajectory_groups_P: list[TrajectoryGroup],
     cost_tracker: CostTracker | None = None,
     sampling_client_reuse: SamplingClientReuse | None = None,
+    candidates: _AsyncCandidates | None = None,
+    trained_candidates: Iterable[tuple[int, int]] = (),
 ) -> tuple[tinker.SamplingClient, dict[str, Any]]:
     """Prepare a minibatch, run one training step, and return updated weights.
 
@@ -2475,6 +2557,11 @@ async def do_train_step_and_get_sampling_client(
             record_stability_info=config.records_stability_info(),
         )
 
+    if candidates is not None:
+        # The optimizer succeeded. A periodic save inside the metrics helper must
+        # pair these weights with the candidate positions retired by this update.
+        candidates.pending.difference_update(trained_candidates)
+
     sampling_client, full_batch_metrics = await compute_full_batch_metrics_and_get_sampling_client(
         training_client,
         checkpoint_mgr,
@@ -2489,6 +2576,7 @@ async def do_train_step_and_get_sampling_client(
         sampling_client_reuse=sampling_client_reuse if reuse else None,
         sampling_client_kind=kind,
         publish_future=publish_future,
+        candidates=candidates,
     )
     metrics.update(full_batch_metrics)
 
@@ -2765,6 +2853,7 @@ async def main(
             "(the AsyncConfig default); set kl_discount_factor=0 or choose another "
             "loss_fn."
         )
+    strict_async = config.async_config is not None and config.async_config.require_full_batches
     if rollout_executor is not None:
         set_rollout_executor(rollout_executor)
     ml_logger = ml_log.setup_logging(
@@ -2811,6 +2900,15 @@ async def main(
     resume_info = checkpoint_utils.get_last_checkpoint(config.log_path)
     if resume_info:
         start_batch = resume_info.batch
+        if resume_info.has("async_candidates") and not strict_async:
+            raise ConfigurationError(
+                "Resume this checkpoint with AsyncConfig.require_full_batches=True."
+            )
+        if strict_async and start_batch and not resume_info.has("async_candidates"):
+            raise ConfigurationError(
+                "This checkpoint has no async candidate cursor. Start in a fresh log_path "
+                "with load_checkpoint_path to reuse its weights with a fresh optimizer."
+            )
         _drop_metrics_logged_after_checkpoint(store, start_batch)
         # Older checkpoints carry no totals; they resume from zero.
         resumed_usage = TokenUsage(**resume_info.get("cumulative_tokens", {}))
@@ -2884,7 +2982,21 @@ async def main(
                 )
             )
 
-        end_batch = _resolve_end_batch(config.max_steps, len(dataset), config.num_epochs)
+        candidates = None
+        if strict_async:
+            saved = resume_info.get("async_candidates") if resume_info else None
+            candidates = (
+                _AsyncCandidates.restore(saved, len(dataset))
+                if saved is not None
+                else _AsyncCandidates(len(dataset))
+            )
+            end_batch = (
+                config.max_steps
+                if config.max_steps is not None
+                else config.num_epochs * len(dataset)
+            )
+        else:
+            end_batch = _resolve_end_batch(config.max_steps, len(dataset), config.num_epochs)
         dataset = EpochCycledRLDataset(dataset, config.num_epochs)
         logger.info(f"Will train on {end_batch} batches")
 
@@ -2914,38 +3026,58 @@ async def main(
 
         # Training loop
         if config.async_config is not None:
-            training_func = do_async_training
+            training_func = partial(do_async_training, candidates=candidates)
         elif config.stream_minibatch_config is not None:
             training_func = do_sync_training_with_stream_minibatch
         else:
             training_func = do_sync_training
-        await training_func(
-            start_batch=start_batch,
-            end_batch=end_batch,
-            num_batches=end_batch,
-            config=config,
-            training_client=training_client,
-            kl_reference_client=kl_reference_client,
-            evaluators=evaluators,
-            dataset=dataset,
-            ml_logger=ml_logger,
-            tokenizer=tokenizer,
-            error_counter=error_counter,
-            strategy=strategy,
-            checkpoint_mgr=checkpoint_mgr,
-            cost_tracker=cost_tracker,
+        # With the same spent budget an exhausted checkpoint cannot fill even
+        # one batch. Preserve the remainder for a resume with additional epochs.
+        spent = (
+            candidates is not None
+            and candidates.next_batch == len(dataset)
+            and len(candidates.pending) < config.async_groups_per_step()
+            and resume_info is not None
+            and resume_info.name == "exhausted"
         )
+        should_train = start_batch < end_batch and not spent
+        actual_step = start_batch
+        if should_train or not strict_async:
+            actual_step = await training_func(
+                start_batch=start_batch,
+                end_batch=end_batch,
+                num_batches=end_batch,
+                config=config,
+                training_client=training_client,
+                kl_reference_client=kl_reference_client,
+                evaluators=evaluators,
+                dataset=dataset,
+                ml_logger=ml_logger,
+                tokenizer=tokenizer,
+                error_counter=error_counter,
+                strategy=strategy,
+                checkpoint_mgr=checkpoint_mgr,
+                cost_tracker=cost_tracker,
+            )
 
         # The final totals, discarded sampling included, even if no step ran. A
         # step row, not a summary: it comes after the last step, so every backend
         # publishes it, including those with no summary support.
-        ml_logger.log_metrics(cost_tracker.cumulative_metrics(), step=end_batch)
+        # Legacy checkpoints use the planned dataset position as their resume index.
+        if actual_step is None:
+            actual_step = end_batch
+        ml_logger.log_metrics(cost_tracker.cumulative_metrics(), step=actual_step)
+        exhausted = strict_async and actual_step < end_batch
 
         # Save final checkpoint
-        if start_batch < end_batch:
-            await checkpoint_mgr.save_final_async(loop_state=_loop_state(end_batch, cost_tracker))
+        if should_train:
+            state = _loop_state(actual_step, cost_tracker, candidates)
+            if exhausted:
+                await checkpoint_mgr.save_final_async(loop_state=state, name="exhausted")
+            else:
+                await checkpoint_mgr.save_final_async(loop_state=state)
         else:
-            logger.info("Training was already complete; nothing to do")
+            logger.info("No new checkpoint needed")
             await checkpoint_mgr.finalize_async()
 
     # Cleanup
@@ -2953,4 +3085,9 @@ async def main(
         rollout_executor.shutdown(wait=True)
         set_rollout_executor(None)
     ml_logger.close()
+    if exhausted:
+        raise RuntimeError(
+            f"Async candidates exhausted after {actual_step} of {end_batch} full updates. "
+            "Increase num_epochs to resume with more candidates."
+        )
     logger.info("Training completed successfully")

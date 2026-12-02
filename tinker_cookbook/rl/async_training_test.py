@@ -518,6 +518,7 @@ class _RunResult:
     num_problems: int
     group_size: int
     log_dir: str
+    actual_step: int | None
 
 
 async def _run_async_training(
@@ -544,6 +545,9 @@ async def _run_async_training(
     two_turn_problem_ids: set[int] | None = None,
     cleanup_s: dict[int, float] | None = None,
     timeout_s: float = 30.0,
+    max_steps: int | None = None,
+    require_full_batches: bool = False,
+    rolling_save_every: int = 0,
 ) -> _RunResult:
     """Run do_async_training over fake clients with the given per-problem latencies.
 
@@ -602,6 +606,7 @@ async def _run_async_training(
                 max_steps_off_policy=max_steps_off_policy,
                 groups_per_batch=groups_per_batch,
                 inflight_weight_updates=inflight_weight_updates,
+                require_full_batches=require_full_batches,
             )
             if loss_fn is None
             else AsyncConfig(
@@ -610,6 +615,7 @@ async def _run_async_training(
                 groups_per_batch=groups_per_batch,
                 loss_fn=loss_fn,
                 inflight_weight_updates=inflight_weight_updates,
+                require_full_batches=require_full_batches,
             )
         ),
     )
@@ -620,12 +626,13 @@ async def _run_async_training(
             service_client=cast(tinker.ServiceClient, None),
             log_path=str(tmp_path),
             save_every=save_every,
+            rolling_save_every=rolling_save_every,
             store=ml_logger.store,
         )
-        await asyncio.wait_for(
+        actual_step = await asyncio.wait_for(
             do_async_training(
                 start_batch=start_batch,
-                end_batch=len(batches),
+                end_batch=len(batches) if max_steps is None else max_steps,
                 num_batches=len(batches),
                 config=config,
                 training_client=cast(tinker.TrainingClient, training_client),
@@ -647,6 +654,7 @@ async def _run_async_training(
         num_problems=len(latencies),
         group_size=group_size,
         log_dir=str(tmp_path),
+        actual_step=actual_step,
     )
 
 
@@ -721,6 +729,56 @@ def _loop_tasks() -> list[asyncio.Task[Any]]:
 
 
 class TestAsyncSemantics:
+    @pytest.mark.parametrize("filtered, expected", [({0}, 1), ({0, 1, 2}, 0)])
+    def test_full_batches_draw_through_filters(self, tmp_path, filtered, expected):
+        result = asyncio.run(
+            _run_async_training(
+                tmp_path,
+                [0] * 4,
+                groups_per_batch=2,
+                max_steps=1,
+                sampling_steps_ahead=0,
+                require_full_batches=True,
+                constant_reward_problem_ids=filtered,
+            )
+        )
+        assert result.actual_step == result.harness.optim_steps == expected
+        if expected:
+            assert result.harness.applied_problems == {1, 2}
+        else:
+            assert not result.harness.applied_problems
+
+    def test_full_batch_rolling_states_match_their_optimizer_updates(self, tmp_path, monkeypatch):
+        # The next update is already buffered when each rolling save is requested.
+        # Capture the weights at submission, exactly as the SDK does.
+        versions = {}
+        original = _FakeTrainingClient.save_state
+
+        def save_state(client, name, ttl_seconds=None):
+            versions[name] = client.harness.optim_steps
+            return original(client, name, ttl_seconds)
+
+        monkeypatch.setattr(_FakeTrainingClient, "save_state", save_state)
+        result = asyncio.run(
+            _run_async_training(
+                tmp_path,
+                [0] * 6,
+                groups_per_batch=1,
+                sampling_steps_ahead=5,
+                train_time_s=0.01,
+                rolling_save_every=1,
+                require_full_batches=True,
+            )
+        )
+        assert result.actual_step == 6
+        checkpoints = checkpoint_utils.load_checkpoints_file(str(tmp_path))
+        assert [c.batch for c in checkpoints] == list(range(7))
+        for checkpoint in checkpoints:
+            assert versions[checkpoint.name] == checkpoint.batch
+            cursor = checkpoint.get("async_candidates")
+            retired = set(range(cursor["next_batch"])) - {batch for batch, _ in cursor["pending"]}
+            assert len(retired) == checkpoint.batch
+
     def test_slow_rollouts_are_trained_exactly_once(self, tmp_path):
         """Rollouts spanning many training steps are trained, not discarded."""
         groups_per_batch = 4

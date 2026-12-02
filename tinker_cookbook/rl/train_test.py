@@ -107,6 +107,27 @@ def test_kl_discount_is_rejected_with_stable_reinforce():
         asyncio.run(main(config))
 
 
+@pytest.mark.parametrize(
+    "strict,extra,message",
+    [(True, {}, "fresh log_path"), (False, {"async_candidates": {}}, "require_full_batches=True")],
+)
+def test_async_resume_rejects_incompatible_cursor(monkeypatch, strict, extra, message):
+    checkpoint = train_module.checkpoint_utils.CheckpointRecord(name="000001", batch=1, extra=extra)
+    monkeypatch.setattr(
+        train_module.ml_log, "setup_logging", lambda **kwargs: SimpleNamespace(store=None)
+    )
+    monkeypatch.setattr(
+        train_module.checkpoint_utils, "get_last_checkpoint", lambda path: checkpoint
+    )
+    config = _config(
+        async_config=AsyncConfig(
+            sampling_steps_ahead=1, groups_per_batch=2, require_full_batches=strict
+        )
+    )
+    with pytest.raises(ConfigurationError, match=message):
+        asyncio.run(main(config))
+
+
 def test_training_loss_fn_comes_from_the_active_config():
     async_config = AsyncConfig(sampling_steps_ahead=1, groups_per_batch=2)
     assert _config().training_loss_fn() == "importance_sampling"
