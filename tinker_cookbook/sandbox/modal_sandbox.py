@@ -136,11 +136,18 @@ class ModalSandbox:
         timeout: int = 600,
         image: modal.Image | None = None,
         max_stream_output_bytes: int = 128 * 1024,
+        *,
+        block_network: bool = False,
     ) -> ModalSandbox:
         """Create a new Modal sandbox."""
         image = image or modal.Image.debian_slim()
         app = await modal.App.lookup.aio(app_name, create_if_missing=True)
-        sandbox = await modal.Sandbox.create.aio(app=app, image=image, timeout=timeout)
+        if block_network:
+            sandbox = await modal.Sandbox.create.aio(
+                app=app, image=image, timeout=timeout, block_network=True
+            )
+        else:
+            sandbox = await modal.Sandbox.create.aio(app=app, image=image, timeout=timeout)
         return cls(
             timeout=timeout,
             image=image,
@@ -197,6 +204,19 @@ class ModalSandbox:
         else:
             cmd = f"cat {shlex.quote(path)}"
         return await self.run_command(cmd, timeout=timeout)
+
+    async def read_artifact(self, path: str, max_bytes: int) -> bytes:
+        """Read an artifact through Modal's filesystem API."""
+        filesystem = self._sandbox.filesystem
+        info = await filesystem.stat.aio(path)
+        if info.type.value != "file":
+            raise ValueError(f"Artifact is not a regular file: {path}")
+        if info.size > max_bytes:
+            raise ValueError(f"Artifact exceeds {max_bytes} bytes: {path}")
+        data = await filesystem.read_bytes.aio(path)
+        if len(data) > max_bytes:
+            raise ValueError(f"Artifact exceeds {max_bytes} bytes: {path}")
+        return data
 
     @_cancellation_as_terminated
     async def write_file(

@@ -13,6 +13,11 @@ import chz
 
 from tinker_cookbook import model_info, tokenizer_utils
 from tinker_cookbook.recipes.harbor_rl.harbor_tools import HarborBashTool, HarborReward
+from tinker_cookbook.recipes.harbor_rl.separate_verifier import (
+    SeparateHarborReward,
+    SeparateVerifierConfig,
+    create_agent,
+)
 from tinker_cookbook.renderers import get_renderer
 from tinker_cookbook.renderers.base import Message, Renderer
 from tinker_cookbook.rl.types import Env, EnvGroupBuilder, RLDataset, RLDatasetBuilder
@@ -55,6 +60,28 @@ class HarborTask:
     instruction: str
     task_dir: Path  # Convention: environment/Dockerfile, tests/test.sh
     config: dict[str, Any] = field(default_factory=dict)
+
+
+async def create_task_sandbox(
+    task: HarborTask,
+    sandbox_factory: SandboxFactory,
+    sandbox_timeout: int,
+    grader_timeout: int,
+    reward_fn: RewardFn | None = None,
+) -> tuple[SandboxInterface, RewardFn]:
+    separate = SeparateVerifierConfig.from_task_config(task.config)
+    if separate is not None:
+        if sandbox_factory is not default_sandbox_factory or reward_fn is not None:
+            raise ValueError("Separate Harbor verification requires the default Modal runner")
+        agent = await create_agent(separate, sandbox_timeout)
+        return agent, SeparateHarborReward(agent, separate)
+
+    sandbox = await sandbox_factory(task.task_dir / "environment", sandbox_timeout)
+    return sandbox, reward_fn or HarborReward(
+        tests_dir=task.task_dir / "tests",
+        sandbox=sandbox,
+        grader_timeout=grader_timeout,
+    )
 
 
 def load_harbor_tasks(dataset: str) -> list[HarborTask]:
@@ -129,8 +156,6 @@ class HarborEnvGroupBuilder(EnvGroupBuilder):
     async def make_envs(self) -> Sequence[Env]:
         self._sandboxes = []
 
-        env_dir = self.task.task_dir / "environment"
-
         # Create renderer (stateless, shared across envs)
         tokenizer = tokenizer_utils.get_tokenizer(self.model_name)
         renderer_name = self.renderer_name or model_info.get_recommended_renderer_name(
@@ -138,19 +163,18 @@ class HarborEnvGroupBuilder(EnvGroupBuilder):
         )
         renderer = get_renderer(renderer_name, tokenizer)
 
-        tests_dir = self.task.task_dir / "tests"
-
         envs = []
         for _ in range(self.group_size):
-            sandbox = await self.sandbox_factory(env_dir, self.sandbox_timeout)
+            sandbox, reward_fn = await create_task_sandbox(
+                self.task,
+                self.sandbox_factory,
+                self.sandbox_timeout,
+                self.grader_timeout,
+                self.reward_fn,
+            )
             self._sandboxes.append(sandbox)
 
             bash_tool = HarborBashTool(sandbox, command_timeout=self.command_timeout)
-            reward_fn = self.reward_fn or HarborReward(
-                tests_dir=tests_dir,
-                sandbox=sandbox,
-                grader_timeout=self.grader_timeout,
-            )
             envs.append(
                 build_agent_tool_env(
                     renderer=renderer,
