@@ -106,7 +106,9 @@ eval-math500 = [
     "tinker_cookbook[math-rl]",
 ]
 eval-hmmt = [
-    "antlr4-python3-runtime>=4.11,<4.14",
+    # sympy's parse_latex accepts only antlr4 4.11.x; strict=True needs sympy 1.13.
+    "antlr4-python3-runtime>=4.11,<4.12",
+    "sympy>=1.13",
 ]
 eval-mbpp = [
     "tinker_cookbook[modal]",
