@@ -69,4 +69,19 @@ After 190 steps of training, you can expect the following performance on **LiveC
 | Qwen3.5-4B (after 190 steps) | 52.4% | 76.0% |
 
 
+## Audit the training verifier
+
+Use the original training tests and write held-out tests for the same task
+requirements. Replay saved Python submissions with the SandboxFusion setup above.
+
+```bash
+examples=tinker_cookbook/recipes/code_rl/reward_audit_examples
+python -m tinker_cookbook.recipes.code_rl.reward_audit \
+    "$examples/submissions.jsonl" "$examples/training.json" "$examples/heldout.json"
+```
+
+The report shows how many training passes fail held-out tests among submissions
+that received both verdicts. It also lists the disagreements and any runs that
+returned no verdict. Keep the report private if it contains hidden test inputs.
+
 [1] Luo, M., Tan, S., Huang, R., Patel, A., Ariyak, A., Wu, Q., Shi, X., Xin, R., Cai, C., Weber, M., Zhang, C., Li, L. E., Popa, R. A., & Stoica, I. (2025). DeepCoder: A fully open-source 14B coder at O3-mini level.
