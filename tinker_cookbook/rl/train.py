@@ -644,7 +644,7 @@ class Config:
     # Loss and optimizer behavior (advanced)
     # -------------------------------------------------------------------------
     # Loss function and configuration.
-    # See https://tinker-docs.thinkingmachines.ai/losses
+    # See https://tinker-docs.thinkingmachines.ai/tinker/losses
     # Async runs use AsyncConfig.loss_fn (default "stable_reinforce") instead.
     loss_fn: LossFnType = "importance_sampling"
     loss_fn_config: dict[str, Any] | None = None

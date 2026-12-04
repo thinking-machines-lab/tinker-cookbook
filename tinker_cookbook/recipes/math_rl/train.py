@@ -73,7 +73,7 @@ class CLIConfig:
     stream_minibatch_config: StreamMinibatchConfig | None = None
 
     # Loss function and configuration.
-    # See https://tinker-docs.thinkingmachines.ai/losses
+    # See https://tinker-docs.thinkingmachines.ai/tinker/losses
     loss_fn: LossFnType = "stable_reinforce"
     loss_fn_config: dict[str, Any] | None = None
 
