@@ -658,15 +658,21 @@ class CheckpointManager:
         # Skip when a periodic checkpoint fires on the same step.
         return not (self._save_every > 0 and step % self._save_every == 0)
 
-    async def maybe_save_rolling_async(self, step: int, loop_state: dict[str, Any]) -> None:
+    async def maybe_save_rolling_async(
+        self, step: int, loop_state: dict[str, Any], *, wait_for_save: bool = False
+    ) -> None:
         """Resolve any pending rolling save, then fire a new one if *step* warrants it.
 
-        The save runs as a background ``asyncio.Task`` so it overlaps with the
-        next training step.
+        By default the save overlaps with the next step. Set ``wait_for_save``
+        to keep a later optimizer submission from overtaking this checkpoint.
         """
         await self._resolve_pending_rolling_async()
 
         if not self._should_save_rolling(step):
+            return
+
+        if wait_for_save:
+            await self._do_rolling_save_async(step, loop_state)
             return
 
         self._pending_rolling_task = asyncio.create_task(
@@ -743,7 +749,9 @@ class CheckpointManager:
     # Final checkpoint
     # ------------------------------------------------------------------
 
-    async def save_final_async(self, loop_state: dict[str, Any]) -> dict[str, str]:
+    async def save_final_async(
+        self, loop_state: dict[str, Any], *, name: str = "final"
+    ) -> dict[str, str]:
         """Save the final checkpoint (no TTL) and clean up rolling checkpoints.
 
         The final checkpoint is saved with ``ttl_seconds=None`` so it persists
@@ -756,7 +764,7 @@ class CheckpointManager:
         await self._resolve_pending_rolling_async()
         paths = await save_checkpoint_async(
             training_client=self._training_client,
-            name="final",
+            name=name,
             log_path=self._log_path,
             kind="both",
             loop_state=loop_state,
