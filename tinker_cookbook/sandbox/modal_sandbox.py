@@ -136,11 +136,25 @@ class ModalSandbox:
         timeout: int = 600,
         image: modal.Image | None = None,
         max_stream_output_bytes: int = 128 * 1024,
+        *,
+        block_network: bool = False,
     ) -> ModalSandbox:
-        """Create a new Modal sandbox."""
+        """Create a new Modal sandbox.
+
+        Args:
+            block_network: If True, the sandbox is created with ``block_network=True``
+                so it has no network access. Passed to Modal as-is; a Modal error is
+                raised rather than retried without the policy (fail closed).
+        """
         image = image or modal.Image.debian_slim()
         app = await modal.App.lookup.aio(app_name, create_if_missing=True)
-        sandbox = await modal.Sandbox.create.aio(app=app, image=image, timeout=timeout)
+        # Only forward the policy when requested, so the default Modal call is unchanged.
+        if block_network:
+            sandbox = await modal.Sandbox.create.aio(
+                app=app, image=image, timeout=timeout, block_network=True
+            )
+        else:
+            sandbox = await modal.Sandbox.create.aio(app=app, image=image, timeout=timeout)
         return cls(
             timeout=timeout,
             image=image,

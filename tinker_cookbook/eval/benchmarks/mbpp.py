@@ -116,7 +116,7 @@ class MBPPBenchmarkBuilder(BenchmarkBuilder):
 
         ds = limit_dataset(ds, config.max_examples)
 
-        sandbox_factory = get_sandbox_factory(config)
+        sandbox_factory = get_sandbox_factory(config, block_network=True)
 
         envs: list[Env] = []
         for row in ds:
