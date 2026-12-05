@@ -4,9 +4,9 @@ RL training on Harbor formatted tasks (e.g., Terminal Bench 2.0) with sandboxed 
 
 ## Train through a Harbor server
 
-Run these commands from the cookbook root with Python 3.12+. The trainer and Harbor server can share a virtual environment. If you run them separately, the server needs access to the tasks at the same absolute paths as the trainer. Claude Code runs in a Modal sandbox.
+Run these commands from the cookbook root with Python 3.12+. The training loop process and Harbor server can share a virtual environment. If you run them separately, the server needs access to the tasks at the same absolute paths as the training loop. Claude Code runs in a Modal sandbox.
 
-**Trainer setup**
+**Training loop setup**
 
 ```bash
 uv venv --python 3.12
@@ -32,7 +32,7 @@ export HARBOR_API_KEY="<your-harbor-key>"
 harbor serve --relay-url "https://<your-ngrok-domain>"
 ```
 
-**Terminal 3 — Run the trainer.** Keep terminals 1 and 2 running. The trainer starts the proxy and connector.
+**Terminal 3 — Run the training loop.** Keep terminals 1 and 2 running. The training loop process starts the proxy and connector.
 
 ```bash
 source .venv/bin/activate
@@ -48,12 +48,12 @@ This tests the relay with one rollout per round, two rollouts total. For a
 reward-driven update, use `group_size=2` or larger: rewards must differ within a group.
 To see two concurrent jobs share a relay session, set `groups_per_batch=2`.
 
-The trainer joins Harbor rewards to Tinker's sampled tokens and log probabilities
+The training loop joins Harbor rewards to Tinker's sampled tokens and log probabilities
 by rollout ID. Captures are stored under `<log_path>/capture`.
 
 ```mermaid
 sequenceDiagram
-    participant L as Trainer
+    participant L as Training loop
     participant H as Harbor server and relay
     participant A as Agent in Modal
     participant C as Connector
@@ -160,7 +160,7 @@ The first argument is the task's `environment/` directory (containing a Dockerfi
 
 ## Run without a Harbor server
 
-The trainer creates Modal sandboxes directly. You can also supply a [custom sandbox factory](#sandboxfactory-and-injection).
+The training loop creates Modal sandboxes directly. You can also supply a [custom sandbox factory](#sandboxfactory-and-injection).
 
 ```bash
 uv pip install -e '.[modal]'

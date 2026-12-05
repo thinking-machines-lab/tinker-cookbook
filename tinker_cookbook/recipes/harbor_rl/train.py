@@ -274,7 +274,7 @@ class HarborRelayGroupBuilder(RolloutLoop):
 
     @asynccontextmanager
     async def _session(self, policy: TinkerTokenCompleter) -> AsyncIterator[RelaySession]:
-        # The trainer wraps the same sampling client in a new completer for each group.
+        # The training loop wraps the same sampling client in a new completer for each group.
         key = (policy.sampling_client, policy.max_tokens, policy.temperature)
         relays = _relays.get()
         session = relays.active.get(key)
