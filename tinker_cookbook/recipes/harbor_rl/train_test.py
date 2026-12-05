@@ -27,9 +27,11 @@ from tinker_cookbook.recipes.harbor_rl.train import (
 )
 from tinker_cookbook.renderers import Message, ParseTermination, ToolSpec
 from tinker_cookbook.rl.data_processing import assemble_training_data, compute_advantages
+from tinker_cookbook.rl.metric_util import compute_trajectory_metrics
 from tinker_cookbook.rl.rollouts import do_group_rollout
-from tinker_cookbook.rl.train import Config, _check_provenance
+from tinker_cookbook.rl.train import Config, _check_provenance, rollout_usage, training_usage
 from tinker_cookbook.rl.types import TrajectoryGroup
+from tinker_cookbook.utils.cost_estimation import CostTracker, TokenCostRates, TokenUsage
 
 PromptSpan = tinker.PromptProvenanceSpan
 SampledSpan = tinker.SampledProvenanceSpan
@@ -94,7 +96,10 @@ def test_incomplete_rollout_reports_available_evidence(
 
 
 def _sample_response(
-    tokens: list[int], sequence_id: str, logprobs: list[float] | None = None
+    tokens: list[int],
+    sequence_id: str,
+    logprobs: list[float] | None = None,
+    prompt_cache_hit_tokens: int = 0,
 ) -> tinker.SampleResponse:
     return tinker.SampleResponse(
         sequences=[
@@ -104,7 +109,8 @@ def _sample_response(
                 _tokens_list=tokens,
                 _logprobs_list=logprobs if logprobs is not None else [-0.5] * len(tokens),
             )
-        ]
+        ],
+        prompt_cache_hit_tokens=prompt_cache_hit_tokens,
     )
 
 
@@ -580,6 +586,66 @@ async def test_harbor_relay_group_builder_async_session_sharing_concurrency_and_
     assert session_by_job["job-1"] == session_by_job["job-2"]
     assert session_by_job["job-3"] != session_by_job["job-1"]
     assert all(s.finished.is_set() for s in served_sessions)
+
+
+@pytest.mark.asyncio
+async def test_relay_session_forwards_prompt_cache_hits_to_cost_estimation() -> None:
+    sampler = Mock(sample=AsyncMock())
+    session = RelaySession(TinkerTokenCompleter(sampler, max_tokens=16))
+
+    r_good = Mock(id=uuid4(), rewards={"reward": 1}, error_type=None)
+    r_bad = Mock(id=uuid4(), rewards={"reward": 0}, error_type=None)
+
+    # Turn 1: 10 prompt tokens (0 cached), 2 sampled tokens.
+    # Turn 2 (prefix-extending): 15 prompt tokens (12 cached), 3 sampled tokens.
+    # Second rollout: 8 prompt tokens (4 cached), 2 sampled tokens.
+    calls = [
+        (r_good, list(range(10)), [100, 101], "seq-g1", 0),
+        (r_good, list(range(10)) + [100, 101, 20, 21, 22], [102, 103, 104], "seq-g2", 12),
+        (r_bad, list(range(8)), [200, 201], "seq-b1", 4),
+    ]
+    for rollout, prompt_tokens, action_tokens, seq_id, cache_hits in calls:
+        sampler.sample.return_value = _sample_response(
+            action_tokens, seq_id, prompt_cache_hit_tokens=cache_hits
+        )
+        with capture(rollout_id=str(rollout.id)):
+            await session.sample(
+                tinker.ModelInput.from_ints(prompt_tokens), 1, tinker.SamplingParams()
+            )
+
+    group = _finish_group(session, [r_good, r_bad])
+    good, bad = group.trajectories_G
+    assert [t.ac.prompt_cache_hit_tokens for t in good.transitions] == [0, 12]
+    assert [t.ac.prompt_cache_hit_tokens for t in bad.transitions] == [4]
+
+    traj_metrics = compute_trajectory_metrics([group], [["harbor"]])
+    assert traj_metrics["env/all/total_ob_tokens"] == 33
+    assert traj_metrics["env/all/total_cached_ob_tokens"] == 16
+    assert traj_metrics["env/all/total_ac_tokens"] == 7
+
+    usage = rollout_usage([group])
+    assert usage == TokenUsage(sampled=7, prefill_cached=16, prefill_uncached=17)
+
+    data_D, _ = assemble_training_data([group], compute_advantages([group]))
+    train_u = training_usage(data_D)
+    # r_good merges to 18 tokens -> model_input len 17; r_bad is 10 tokens -> model_input len 9.
+    assert train_u == TokenUsage(trained=26)
+
+    rates = TokenCostRates(
+        prefill_usd_per_million=1.0,
+        cached_prefill_usd_per_million=0.2,
+        sample_usd_per_million=2.0,
+        train_usd_per_million=3.0,
+    )
+    tracker = CostTracker(rates)
+    cost_metrics = tracker.record_step(usage + train_u)
+    expected_usd = (17 * 1.0 + 16 * 0.2 + 7 * 2.0 + 26 * 3.0) / 1_000_000
+    assert cost_metrics["tokens/prefill_cached"] == 16
+    assert cost_metrics["tokens/prefill_uncached"] == 17
+    assert cost_metrics["tokens/sampled"] == 7
+    assert cost_metrics["tokens/trained"] == 26
+    assert cost_metrics["cost/step_usd"] == pytest.approx(expected_usd)
+    assert cost_metrics["cost/cumulative_usd"] == pytest.approx(expected_usd)
 
 
 @pytest.mark.asyncio

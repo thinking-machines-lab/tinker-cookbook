@@ -221,10 +221,7 @@ class RelaySession:
             }
         )
         response = await self.policy.sampling_client.sample(prompt, num_samples, params)
-        (seq,) = response.sequences
-        if not seq.tokens or seq.logprobs is None or len(seq.logprobs) != len(seq.tokens):
-            raise ValueError("Incomplete token capture from Tinker")
-        action = TokensWithLogprobs(seq.tokens, seq.logprobs, seq.stop_reason, seq.sequence_id)
+        action = TokensWithLogprobs.from_sample_response(response)
         self.turns[rollout_id].append(Transition(prompt, action, reward=0, episode_done=False))
         # Pyright cannot match the SDK's cached tokens property to the proxy protocol.
         return cast("SampleResponseLike", response)
