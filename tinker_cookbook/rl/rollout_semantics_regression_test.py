@@ -490,7 +490,6 @@ class TestRetryOnFailureAllOrNothing:
                     max_tokens=16,
                     temperature=1.0,
                     do_remove_constant_reward_groups=False,
-                    strategy=RetryOnFailure(max_retries=1),
                 )
             )
         assert result is None

@@ -26,8 +26,9 @@ Consume a config in three places:
   policy on the grader, LENGTH-continue when token budgets are configured).
 - ``run_rollout(policy, env, config=cfg)`` applies the runner-side pieces
   (``cfg.limits`` and ``cfg.parse_errors``).
-- ``do_group_rollout(..., termination=cfg.termination)`` applies the reward
-  clamp / skip-grading semantics after group reward computation.
+- Returning ``cfg.termination`` from ``EnvGroupBuilder.termination_policy()``
+  (or ``with_rollout_settings(builder, termination=cfg.termination)``) applies
+  the reward clamp / skip-grading semantics after group reward computation.
 """
 
 from typing import Literal, TypeAlias
@@ -175,8 +176,8 @@ def default_rollout_strategy_for_model(model_name: str) -> RolloutStrategy:
     failures shouldn't discard whole groups); every other model defaults to
     :class:`~tinker_cookbook.rl.rollout_strategy.FailFast`.
 
-    Set ``Config.rollout_error_tolerance`` explicitly (``False``, ``True``,
-    or a strategy instance) to override the model default.
+    An env group builder overrides the model default by returning a strategy
+    from ``rollout_strategy()``.
     """
     base_model = model_name.split(":", 1)[0]
     if base_model.startswith("thinkingmachines/Inkling"):

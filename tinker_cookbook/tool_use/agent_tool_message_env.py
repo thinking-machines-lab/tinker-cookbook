@@ -384,7 +384,8 @@ def build_agent_tool_env(
     :func:`~tinker_cookbook.rl.rollout_presets.agentic`) that drives the
     env-side knobs here, the runner-side budgets when the same config is
     passed to ``run_rollout``, and the reward semantics when its
-    ``termination`` is passed to ``do_group_rollout``.  The individual
+    ``termination`` is returned from ``EnvGroupBuilder.termination_policy()``
+    (or attached with ``with_rollout_settings``).  The individual
     keyword arguments below remain supported; where both are given, the
     explicit keyword wins.
 

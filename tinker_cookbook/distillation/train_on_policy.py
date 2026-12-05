@@ -39,7 +39,7 @@ from tinker_cookbook.rl.train import (
     train_step,
 )
 from tinker_cookbook.rl.types import (
-    EnvGroupBuilder,
+    RolloutLoop,
     TrajectoryGroup,
 )
 from tinker_cookbook.tokenizer_utils import Tokenizer, get_tokenizer
@@ -176,7 +176,7 @@ class Config:
 
 @trace.scope
 async def prepare_minibatch(
-    env_group_builders_P: Sequence[EnvGroupBuilder],
+    rollout_loops_P: Sequence[RolloutLoop],
     trajectory_groups_P: list[TrajectoryGroup],
     tokenizer: Tokenizer,
     dataset_indices_P: list[int],
@@ -188,7 +188,7 @@ async def prepare_minibatch(
 
     # Compute trajectory metrics
     metrics = {}
-    taglist_P = [env_group_builder.logging_tags() for env_group_builder in env_group_builders_P]
+    taglist_P = [rollout_loop.logging_tags() for rollout_loop in rollout_loops_P]
     metrics.update(compute_trajectory_metrics(trajectory_groups_P, taglist_P))
 
     # Assemble training data
@@ -237,7 +237,7 @@ async def do_train_step_and_get_sampling_client(
     checkpoint_mgr: checkpoint_utils.CheckpointManager,
     service_client: tinker.ServiceClient,
     tokenizer: Tokenizer,
-    env_group_builders_P: Sequence[EnvGroupBuilder],
+    rollout_loops_P: Sequence[RolloutLoop],
     trajectory_groups_P: list[TrajectoryGroup],
     dataset_indices_P: list[int],
     teacher_clients: list[tinker.SamplingClient],
@@ -247,7 +247,7 @@ async def do_train_step_and_get_sampling_client(
 
     metrics = {}
     data_D, prepare_minibatch_metrics = await prepare_minibatch(
-        env_group_builders_P,
+        rollout_loops_P,
         trajectory_groups_P,
         tokenizer,
         dataset_indices_P,
@@ -322,7 +322,7 @@ async def do_sync_training(
                         metrics.update({f"test/{k}": v for k, v in eval_metrics.items()})
 
             # Get batch and sample trajectories
-            env_group_builders_P, dataset_indices_P = dataset.get_batch(i_batch)
+            rollout_loops_P, dataset_indices_P = dataset.get_batch(i_batch)
             async with trace.scope_span("sample"):
                 trajectory_groups_P = await asyncio.gather(
                     *[
@@ -336,7 +336,7 @@ async def do_sync_training(
                             ),
                             name=f"sample_task_{i}",
                         )
-                        for i, builder in enumerate(env_group_builders_P)
+                        for i, builder in enumerate(rollout_loops_P)
                     ],
                 )
             trajectory_groups_P = [
@@ -353,7 +353,7 @@ async def do_sync_training(
                 checkpoint_mgr,
                 service_client,
                 tokenizer,
-                env_group_builders_P,
+                rollout_loops_P,
                 trajectory_groups_P,
                 dataset_indices_P,
                 teacher_clients,

@@ -3,6 +3,7 @@ import copy
 import itertools
 import logging
 from collections import defaultdict
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -22,12 +23,14 @@ from tinker_cookbook.rl.rollout_logging import (
 from tinker_cookbook.rl.rollout_strategy import RolloutStrategy
 from tinker_cookbook.rl.rollouts import (
     RolloutErrorCounter,
+    _apply_deprecated_rollout_overrides,
     do_group_rollout,
     do_group_rollout_and_filter_constant_reward,
     get_rollout_executor,
 )
-from tinker_cookbook.rl.types import EnvGroupBuilder, RLDataset, TrajectoryGroup
+from tinker_cookbook.rl.types import RLDataset, RolloutLoop, TrajectoryGroup
 from tinker_cookbook.utils import logtree
+from tinker_cookbook.utils.deprecation import warn_deprecated
 from tinker_cookbook.utils.misc_utils import all_same, dict_mean
 
 logger = logging.getLogger(__name__)
@@ -146,34 +149,44 @@ def _compute_trajectory_metrics(trajectory_groups_P: list[TrajectoryGroup]) -> d
     return metrics
 
 
-def dataset_to_env_group_builders(dataset: RLDataset) -> list[EnvGroupBuilder]:
-    """Flatten an entire RL dataset into a single list of env group builders.
+def dataset_to_rollout_loops(dataset: RLDataset) -> list[RolloutLoop]:
+    """Flatten an entire RL dataset into a single list of rollout loops.
 
     Iterates over every batch in *dataset* and concatenates the resulting
-    :class:`EnvGroupBuilder` lists.
+    :class:`RolloutLoop` lists.
 
     Args:
         dataset (RLDataset): The RL dataset to flatten.
 
     Returns:
-        list[EnvGroupBuilder]: All env group builders across every batch.
+        list[RolloutLoop]: All rollout loops across every batch.
     """
     return list(itertools.chain(*[dataset.get_batch(i) for i in range(len(dataset))]))
+
+
+def dataset_to_env_group_builders(dataset: RLDataset) -> list[RolloutLoop]:
+    """Deprecated name for :func:`dataset_to_rollout_loops`; will be removed in 0.9.0."""
+    warn_deprecated(
+        "dataset_to_env_group_builders",
+        removal_version="0.9.0",
+        message="Use dataset_to_rollout_loops instead.",
+    )
+    return dataset_to_rollout_loops(dataset)
 
 
 class RLTestSetEvaluator(SamplingClientEvaluator):
     """Evaluator that runs RL rollouts on a held-out test dataset.
 
-    Rolls out every environment group in the dataset, collects trajectory
+    Rolls out every rollout loop in the dataset, collects trajectory
     metrics, and optionally writes per-rollout JSONL summaries.  Supports
     both direct ``TokenCompleter`` evaluation and executor-dispatched
     evaluation via a ``SamplingClient``.
 
     Evaluations can overlap, since async training runs one per evaluated step.
-    Each runs on its own shallow copy of the env group builders, so state that
-    ``make_envs`` assigns for ``cleanup`` (such as sandboxes) is separate per
-    evaluation. State that ``make_envs`` mutates in place on a shared object
-    is not.
+    Each runs on its own shallow copy of the rollout loops, so state that
+    ``run`` (for an ``EnvGroupBuilder``, ``make_envs``) assigns for ``cleanup``
+    (such as sandboxes) is separate per evaluation. State that it mutates in
+    place on a shared object is not.
 
     Example::
 
@@ -188,8 +201,14 @@ class RLTestSetEvaluator(SamplingClientEvaluator):
             ``"test"``).
         num_groups_to_log (int): Number of leading groups for which full
             logtree logging is enabled (default ``4``).
-        strategy (RolloutStrategy | None): Optional rollout error-handling
-            strategy (e.g. ``FailFast``, ``RetryOnFailure``).
+        strategy (RolloutStrategy | None): Deprecated; will be removed in
+            0.9.0.  Overrides ``rollout_strategy()`` on every builder and
+            turns on ``catch_group_errors`` if the strategy has
+            ``catches_group_errors``.  Raises ``TypeError`` if the dataset
+            holds a rollout loop that is not an ``EnvGroupBuilder``.  Return
+            the strategy from the builders' ``rollout_strategy()`` instead.
+        catch_group_errors (bool): If ``True``, a group whose rollout raises
+            is logged and skipped rather than failing the evaluation.
     """
 
     def __init__(
@@ -199,12 +218,26 @@ class RLTestSetEvaluator(SamplingClientEvaluator):
         name: str = "test",
         num_groups_to_log: int = 4,
         strategy: RolloutStrategy | None = None,
+        *,
+        catch_group_errors: bool = False,
     ):
-        self.env_group_builders_P = dataset_to_env_group_builders(dataset)
+        self.rollout_loops_P: Sequence[RolloutLoop] = dataset_to_rollout_loops(dataset)
+        # TODO(remove in 0.9.0): drop the ``strategy`` parameter.
+        if strategy is not None:
+            warn_deprecated(
+                "RLTestSetEvaluator(strategy=...)",
+                removal_version="0.9.0",
+                message="Configure rollout_strategy() on your EnvGroupBuilder instead.",
+            )
+            self.rollout_loops_P = [
+                _apply_deprecated_rollout_overrides(rollout_loop, strategy, None)
+                for rollout_loop in self.rollout_loops_P
+            ]
+            catch_group_errors = catch_group_errors or strategy.catches_group_errors
         self.max_tokens = max_tokens
         self.name = name
         self.num_groups_to_log = num_groups_to_log
-        self.strategy = strategy
+        self.catch_group_errors = catch_group_errors
         self.last_result: BenchmarkResult | None = None
         """:class:`BenchmarkResult` of the evaluation that finished last. When
         evaluations overlap, that need not be the newest step's."""
@@ -230,24 +263,18 @@ class RLTestSetEvaluator(SamplingClientEvaluator):
                 ``self.name``.
         """
 
-        builders_P = self._fresh_env_group_builders()
+        builders_P = self._fresh_rollout_loops()
 
-        async def run_group_rollout(
-            builder: EnvGroupBuilder, group_idx: int
-        ) -> TrajectoryGroup | None:
+        async def run_group_rollout(builder: RolloutLoop, group_idx: int) -> TrajectoryGroup | None:
             enable_logging = group_idx < self.num_groups_to_log
             try:
                 with logtree.optional_enable_logging(enable=enable_logging):
-                    result = await do_group_rollout(
-                        builder,
-                        policy,
-                        strategy=self.strategy,
-                    )
+                    result = await do_group_rollout(builder, policy)
             except AllTrajectoriesFailedError as e:
                 logger.warning(f"Eval: {e}")
                 result = None
             except Exception as e:
-                if self.strategy is None or not self.strategy.catches_group_errors:
+                if not self.catch_group_errors:
                     raise
                 logger.warning(f"Eval rollout error ({type(e).__name__}): {e}")
                 result = None
@@ -311,17 +338,17 @@ class RLTestSetEvaluator(SamplingClientEvaluator):
                     temperature=1.0,
                     do_remove_constant_reward_groups=False,
                     enable_logging=i < self.num_groups_to_log,
-                    strategy=self.strategy,
+                    catch_group_errors=self.catch_group_errors,
                 )
-                for i, builder in enumerate(self._fresh_env_group_builders())
+                for i, builder in enumerate(self._fresh_rollout_loops())
             ]
         )
         return self._collect_eval_metrics(results, rollout_summary_export, store=store)
 
-    def _fresh_env_group_builders(self) -> list[EnvGroupBuilder]:
-        """Copies of the test set's builders for one evaluation, so its rollouts'
+    def _fresh_rollout_loops(self) -> list[RolloutLoop]:
+        """Copies of the test set's rollout loops for one evaluation, so its rollouts'
         state and cleanup are separate from any other evaluation's."""
-        return [copy.copy(builder) for builder in self.env_group_builders_P]
+        return [copy.copy(builder) for builder in self.rollout_loops_P]
 
     def _collect_eval_metrics(
         self,
@@ -342,7 +369,7 @@ class RLTestSetEvaluator(SamplingClientEvaluator):
         trajectory_groups_P = [r for r in results if r is not None]
         taglist_P = [
             builder.logging_tags()
-            for builder, r in zip(self.env_group_builders_P, results)
+            for builder, r in zip(self.rollout_loops_P, results)
             if r is not None
         ]
         if rollout_summary_export is not None and store is not None:
@@ -372,7 +399,7 @@ class RLTestSetEvaluator(SamplingClientEvaluator):
 
         # Build typed BenchmarkResult from the same data.
         # Count at the group level (one group = one test problem) so that
-        # num_examples matches len(env_group_builders_P) regardless of
+        # num_examples matches len(rollout_loops_P) regardless of
         # group_size.  Errors count in the denominator (scored as 0).
         num_groups_correct = sum(
             1 for tg in trajectory_groups_P if any(r > 0 for r in tg.get_total_rewards())

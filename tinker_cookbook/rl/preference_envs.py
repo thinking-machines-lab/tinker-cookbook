@@ -465,6 +465,9 @@ class PairwisePreferenceRLDatasetBuilder(RLDatasetBuilder):
     content_preprocessor: Callable[[str], str] | None = None
     preference_model_builder: Callable[[], PreferenceModel]
 
+    def get_renderer_name(self) -> str | None:
+        return self.policy_renderer_name
+
     async def __call__(self) -> tuple[PairwisePreferenceDataset, None]:
         """Build the dataset and return it with no test split.
 

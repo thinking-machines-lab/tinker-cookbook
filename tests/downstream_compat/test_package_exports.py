@@ -86,6 +86,7 @@ class TestRLExports:
             RLDataset,
             RLDatasetBuilder,
             RolloutError,
+            RolloutLoop,
             StepResult,
             Trajectory,
             TrajectoryGroup,
@@ -94,6 +95,7 @@ class TestRLExports:
 
         assert Env is not None
         assert EnvGroupBuilder is not None
+        assert RolloutLoop is not None
         assert RLDataset is not None
         assert RLDatasetBuilder is not None
         assert Trajectory is not None
@@ -111,6 +113,13 @@ class TestRLExports:
 
         assert issubclass(FailFast, RolloutStrategy)
         assert issubclass(RetryOnFailure, RolloutStrategy)
+
+    def test_rollout_settings_importable(self):
+        from tests.downstream_compat.sig_helpers import assert_params
+        from tinker_cookbook.rl import with_default_rollout_settings, with_rollout_settings
+
+        assert_params(with_rollout_settings, ["env_group_builder", "strategy", "termination"])
+        assert_params(with_default_rollout_settings, ["dataset", "strategy", "termination"])
 
 
 # ---------------------------------------------------------------------------

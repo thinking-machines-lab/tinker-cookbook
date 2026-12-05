@@ -6,6 +6,13 @@ Quick reference for agents working on `tinker-cookbook`. Detailed guidance is in
 
 **Skills:** This repo ships four Claude Code skills in `skills/`: `research` (SFT, RL, DPO, distillation, evaluation, model selection, experiment methodology), `debug` (performance, correctness, renderer, and error triage), `inkling` (thinking effort, rendering, post-training, and multimodal input for all Inkling models), and `rollout-ui` (rollout content, messages, tool calls, transcript comparisons, and browser validation; metrics stay in W&B). Install via `/plugin marketplace add thinking-machines-lab/tinker-cookbook`, then install the `tinker` plugin from Discover (`/plugin`). Use `/tinker:research`, `/tinker:debug`, `/tinker:inkling`, or `/tinker:rollout-ui`.
 
+## Lore
+
+Architectural rationale and codebase invariants live in [`lore/`](lore/README.md). Before editing cookbook internals:
+
+1. Check [`lore/rules/README.md`](lore/rules/README.md) for any rule file covering the boundary your change touches.
+2. Skim [`lore/knowledge/README.md`](lore/knowledge/README.md) for the subsystem you are changing to understand why existing seams are shaped the way they are.
+
 ## Composing Types
 
 Agents often struggle with the nested type hierarchy.
