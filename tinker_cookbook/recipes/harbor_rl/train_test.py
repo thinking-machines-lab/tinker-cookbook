@@ -1,14 +1,38 @@
+import asyncio
+import pickle
+import sys
+import types
+from contextlib import nullcontext
+from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
 import tinker
+from aiohttp.test_utils import TestClient, TestServer
 
 from tinker_cookbook.capture import capture
+from tinker_cookbook.capture.proxy.app import ProxyDeps, make_app
 from tinker_cookbook.completers import TinkerTokenCompleter
-from tinker_cookbook.recipes.harbor_rl.train import RelaySession
-from tinker_cookbook.rl.data_processing import compute_advantages
+from tinker_cookbook.recipes.harbor_rl import train as harbor_train
+from tinker_cookbook.recipes.harbor_rl.harbor_env import HarborDatasetBuilder, HarborTask
+from tinker_cookbook.recipes.harbor_rl.train import (
+    CLIConfig,
+    HarborRelayDatasetBuilder,
+    HarborRelayGroupBuilder,
+    RelaySession,
+    _relay_sessions,
+    cli_main,
+)
+from tinker_cookbook.renderers import Message, ParseTermination, ToolSpec
+from tinker_cookbook.rl.data_processing import assemble_training_data, compute_advantages
+from tinker_cookbook.rl.rollouts import do_group_rollout
+from tinker_cookbook.rl.train import Config, _check_provenance
 from tinker_cookbook.rl.types import TrajectoryGroup
+
+PromptSpan = tinker.PromptProvenanceSpan
+SampledSpan = tinker.SampledProvenanceSpan
 
 
 def _finish_group(session: RelaySession, rollouts: list[Mock]) -> TrajectoryGroup:
@@ -67,3 +91,537 @@ def test_incomplete_rollout_reports_available_evidence(
         f"Incomplete Harbor rollout {rollout.id}: error_type={error_type}, "
         f"reward_present={reward is not None}, captured_turns={turn_count}"
     )
+
+
+def _sample_response(
+    tokens: list[int], sequence_id: str, logprobs: list[float] | None = None
+) -> tinker.SampleResponse:
+    return tinker.SampleResponse(
+        sequences=[
+            tinker.SampledSequence(
+                sequence_id=sequence_id,
+                stop_reason="stop",
+                _tokens_list=tokens,
+                _logprobs_list=logprobs if logprobs is not None else [-0.5] * len(tokens),
+            )
+        ]
+    )
+
+
+@pytest.mark.asyncio
+async def test_cli_main_async_config_enables_stable_reinforce_and_inflight_weights(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    captured_configs: list[Config] = []
+
+    async def fake_main(config: Config) -> None:
+        captured_configs.append(config)
+
+    monkeypatch.setattr(harbor_train, "main", fake_main)
+    monkeypatch.setattr(
+        "tinker_cookbook.capture.store.capture_to_store", lambda *a, **kw: nullcontext()
+    )
+    task = HarborTask(task_name="task-0", instruction="Solve it", task_dir=tmp_path)
+
+    await cli_main(
+        CLIConfig(
+            model_name="Qwen/Qwen3.5-4B",
+            renderer_name="qwen3_5",
+            harbor_server_url="http://127.0.0.1:8390",
+            group_size=2,
+            groups_per_batch=2,
+            sampling_steps_ahead=1,
+            max_steps=2,
+            eval_every=0,
+            save_every=0,
+            log_path=str(tmp_path / "async_run"),
+            behavior_if_log_dir_exists="delete",
+        ),
+        tasks=[task],
+    )
+    await cli_main(
+        CLIConfig(
+            model_name="Qwen/Qwen3.5-4B",
+            renderer_name="qwen3_5",
+            harbor_server_url="http://127.0.0.1:8390",
+            group_size=2,
+            groups_per_batch=2,
+            eval_every=0,
+            save_every=0,
+            log_path=str(tmp_path / "sync_run"),
+            behavior_if_log_dir_exists="delete",
+        ),
+        tasks=[task],
+    )
+
+    async_cfg, sync_cfg = captured_configs
+    assert async_cfg.async_config is not None
+    assert async_cfg.async_config.sampling_steps_ahead == 1
+    assert async_cfg.async_config.groups_per_batch == 2
+    assert async_cfg.training_loss_fn() == "stable_reinforce"
+    assert async_cfg.records_stability_info() is True
+    assert async_cfg.sampling_client_kind() == "inflight"
+    assert isinstance(async_cfg.dataset_builder, HarborRelayDatasetBuilder)
+    train_dataset, eval_dataset = await async_cfg.dataset_builder()
+    assert eval_dataset is not None
+    (group_builder,) = train_dataset.get_batch(0)
+    (eval_group_builder,) = eval_dataset.get_batch(0)
+    assert group_builder == HarborRelayGroupBuilder(
+        task=task,
+        model_name="Qwen/Qwen3.5-4B",
+        renderer_name="qwen3_5",
+        max_turns=10,
+        group_size=2,
+        harbor_server_url="http://127.0.0.1:8390",
+    )
+    assert isinstance(eval_group_builder, HarborRelayGroupBuilder)
+    assert eval_group_builder.group_size == 1
+    # Rollout loops are pickled for cross-process rollout dispatch.
+    assert pickle.loads(pickle.dumps(group_builder)) == group_builder
+
+    assert sync_cfg.async_config is None
+    assert sync_cfg.training_loss_fn() == "importance_sampling"
+    assert sync_cfg.records_stability_info() is False
+    assert sync_cfg.sampling_client_kind() == "snapshot"
+
+
+@pytest.mark.asyncio
+async def test_relay_session_assembles_stable_reinforce_provenance_single_and_multi_turn() -> None:
+    sampler = Mock(sample=AsyncMock())
+    session = RelaySession(TinkerTokenCompleter(sampler, max_tokens=8))
+
+    single = Mock(id=uuid4(), rewards={"reward": 1}, error_type=None)
+    merged = Mock(id=uuid4(), rewards={"reward": 1}, error_type=None)
+    split = Mock(id=uuid4(), rewards={"reward": 0}, error_type=None)
+
+    calls = [
+        # Single-turn rollout.
+        (single, [1, 2, 3], [4, 5], "seq-single"),
+        # Prefix-extending two-turn rollout (merges into one Datum).
+        (merged, [10, 11, 12], [13, 14], "seq-m1"),
+        (merged, [10, 11, 12, 13, 14, 15, 16], [17, 18], "seq-m2"),
+        # Non-prefix two-turn rollout (splits into two Datums).
+        (split, [20, 21], [22], "seq-s1"),
+        (split, [20, 99, 23], [24, 25], "seq-s2"),
+    ]
+    for rollout, prompt_tokens, action_tokens, seq_id in calls:
+        sampler.sample.return_value = _sample_response(action_tokens, seq_id)
+        with capture(rollout_id=str(rollout.id)):
+            await session.sample(
+                tinker.ModelInput.from_ints(prompt_tokens), 1, tinker.SamplingParams()
+            )
+
+    group = _finish_group(session, [single, merged, split])
+    assert group.final_rewards_G == [1.0, 1.0, 0.0]
+    advantages = compute_advantages([group])
+    data_D, metadata_D = assemble_training_data([group], advantages)
+
+    _check_provenance(data_D, "stable_reinforce")
+    assert [m["traj_idx"] for m in metadata_D] == [0, 1, 2, 2]
+
+    single_datum, merged_datum, split_turn1, split_turn2 = data_D
+    assert single_datum.model_input_spans == [
+        PromptSpan(sequence_id="seq-single", offset=0, length=3),
+        SampledSpan(sequence_id="seq-single", offset=0, length=1),
+    ]
+    assert single_datum.loss_fn_input_spans == [
+        PromptSpan(sequence_id="seq-single", offset=1, length=2),
+        SampledSpan(sequence_id="seq-single", offset=0, length=2),
+    ]
+
+    assert merged_datum.model_input_spans == [
+        PromptSpan(sequence_id="seq-m1", offset=0, length=3),
+        SampledSpan(sequence_id="seq-m1", offset=0, length=2),
+        PromptSpan(sequence_id="seq-m2", offset=5, length=2),
+        SampledSpan(sequence_id="seq-m2", offset=0, length=1),
+    ]
+    assert merged_datum.loss_fn_input_spans == [
+        PromptSpan(sequence_id="seq-m1", offset=1, length=2),
+        SampledSpan(sequence_id="seq-m1", offset=0, length=2),
+        PromptSpan(sequence_id="seq-m2", offset=5, length=2),
+        SampledSpan(sequence_id="seq-m2", offset=0, length=2),
+    ]
+
+    assert split_turn1.model_input_spans == [
+        PromptSpan(sequence_id="seq-s1", offset=0, length=2),
+    ]
+    assert split_turn1.loss_fn_input_spans == [
+        PromptSpan(sequence_id="seq-s1", offset=1, length=1),
+        SampledSpan(sequence_id="seq-s1", offset=0, length=1),
+    ]
+    assert split_turn2.model_input_spans == [
+        PromptSpan(sequence_id="seq-s2", offset=0, length=3),
+        SampledSpan(sequence_id="seq-s2", offset=0, length=1),
+    ]
+    assert split_turn2.loss_fn_input_spans == [
+        PromptSpan(sequence_id="seq-s2", offset=1, length=2),
+        SampledSpan(sequence_id="seq-s2", offset=0, length=2),
+    ]
+
+
+class _ByteRenderer:
+    """Minimal byte-level renderer for offline capture-proxy round-trip tests."""
+
+    _ROLE_TAG = {"system": 1, "user": 2, "assistant": 3, "tool": 4}
+    _TURN_END = 10
+
+    def get_stop_sequences(self) -> list[int]:
+        return [self._TURN_END]
+
+    def create_conversation_prefix_with_tools(
+        self, tools: list[ToolSpec], system_prompt: str = ""
+    ) -> list[Message]:
+        raise NotImplementedError
+
+    def build_generation_prompt(self, messages: list[Message]) -> tinker.ModelInput:
+        tokens: list[int] = []
+        for message in messages:
+            tokens.append(self._ROLE_TAG[message["role"]])
+            tokens.extend(ord(ch) for ch in str(message["content"]))
+            tokens.append(self._TURN_END)
+        tokens.append(self._ROLE_TAG["assistant"])
+        return tinker.ModelInput.from_ints(tokens)
+
+    def parse_response(self, response: list[int]) -> tuple[Message, ParseTermination]:
+        clean = bool(response) and response[-1] == self._TURN_END
+        body = response[:-1] if clean else response
+        text = "".join(chr(tok) for tok in body)
+        return (
+            Message(role="assistant", content=text),
+            ParseTermination.STOP_SEQUENCE if clean else ParseTermination.MALFORMED,
+        )
+
+
+@pytest.mark.asyncio
+async def test_capture_proxy_to_relay_session_multi_turn_round_trip() -> None:
+    responses = iter(
+        [
+            _sample_response([ord("o"), ord("k"), 10], "seq-a1", [-0.1, -0.2, -0.3]),
+            _sample_response(
+                [ord("y"), ord("e"), ord("s"), 10], "seq-a2", [-0.1, -0.2, -0.3, -0.4]
+            ),
+            _sample_response([ord("a"), ord("b"), 10], "seq-b1", [-0.2, -0.3, -0.4]),
+            _sample_response([ord("c"), 10], "seq-b2", [-0.5, -0.6]),
+        ]
+    )
+    recorded_params: list[tinker.SamplingParams] = []
+
+    async def fake_sample(
+        prompt: tinker.ModelInput, num_samples: int, sampling_params: tinker.SamplingParams
+    ) -> tinker.SampleResponse:
+        del prompt, num_samples
+        recorded_params.append(sampling_params)
+        return next(responses)
+
+    sampler = Mock(sample=AsyncMock(side_effect=fake_sample))
+    session = RelaySession(TinkerTokenCompleter(sampler, max_tokens=16, temperature=0.7))
+    app = make_app(ProxyDeps(_ByteRenderer(), session, "test-model"))
+
+    rollout_prefix = Mock(id=uuid4(), rewards={"reward": 1}, error_type=None)
+    rollout_rerendered = Mock(id=uuid4(), rewards={"reward": 0}, error_type=None)
+
+    async with TestClient(TestServer(app)) as client:
+        # Rollout A (Anthropic API): Turn 2 echoes exact Turn 1 text -> prefix-extending.
+        r1 = await client.post(
+            f"/r/rollout_id/{rollout_prefix.id}/request_id/req-a1/v1/messages",
+            json={
+                "model": "test-model",
+                "max_tokens": 128,
+                "temperature": 0.1,
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+        assert r1.status == 200
+        body1 = await r1.json()
+        assert body1["content"] == [{"type": "text", "text": "ok"}]
+
+        r2 = await client.post(
+            f"/r/rollout_id/{rollout_prefix.id}/request_id/req-a2/v1/messages",
+            json={
+                "model": "test-model",
+                "max_tokens": 8,
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": "ok"},
+                    {"role": "user", "content": "go"},
+                ],
+            },
+        )
+        assert r2.status == 200
+
+        # Rollout B (OpenAI API): Turn 2 alters Turn 1's assistant text -> non-prefix split.
+        r3 = await client.post(
+            f"/r/rollout_id/{rollout_rerendered.id}/request_id/req-b1/v1/chat/completions",
+            json={
+                "model": "test-model",
+                "max_tokens": 64,
+                "messages": [{"role": "user", "content": "q1"}],
+            },
+        )
+        assert r3.status == 200
+        r4 = await client.post(
+            f"/r/rollout_id/{rollout_rerendered.id}/request_id/req-b2/v1/chat/completions",
+            json={
+                "model": "test-model",
+                "max_tokens": 12,
+                "messages": [
+                    {"role": "user", "content": "q1"},
+                    {"role": "assistant", "content": "ab!"},
+                    {"role": "user", "content": "q2"},
+                ],
+            },
+        )
+        assert r4.status == 200
+
+    # RelaySession caps max_tokens to policy.max_tokens and applies policy.temperature.
+    assert [p.max_tokens for p in recorded_params] == [16, 8, 16, 12]
+    assert [p.temperature for p in recorded_params] == [0.7, 0.7, 0.7, 0.7]
+
+    group = _finish_group(session, [rollout_prefix, rollout_rerendered])
+    advantages = compute_advantages([group])
+    data_D, metadata_D = assemble_training_data([group], advantages)
+
+    _check_provenance(data_D, "stable_reinforce")
+    assert [m["traj_idx"] for m in metadata_D] == [0, 1, 1]
+
+    merged_datum, split_turn1, split_turn2 = data_D
+    # Rollout A Turn 1: prompt [2, ord('h'), ord('i'), 10, 3] (len 5), action [ord('o'), ord('k'), 10] (len 3)
+    # Rollout A Turn 2: delta prompt [2, ord('g'), ord('o'), 10, 3] (len 5 at offset 8), action (len 4)
+    assert merged_datum.loss_fn_input_spans == [
+        PromptSpan(sequence_id="seq-a1", offset=1, length=4),
+        SampledSpan(sequence_id="seq-a1", offset=0, length=3),
+        PromptSpan(sequence_id="seq-a2", offset=8, length=5),
+        SampledSpan(sequence_id="seq-a2", offset=0, length=4),
+    ]
+    assert split_turn1.loss_fn_input_spans == [
+        PromptSpan(sequence_id="seq-b1", offset=1, length=4),
+        SampledSpan(sequence_id="seq-b1", offset=0, length=3),
+    ]
+    assert split_turn2.loss_fn_input_spans == [
+        PromptSpan(sequence_id="seq-b2", offset=1, length=13),
+        SampledSpan(sequence_id="seq-b2", offset=0, length=2),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_harbor_relay_group_builder_async_session_sharing_concurrency_and_cancellation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    served_sessions: list[RelaySession] = []
+
+    async def fake_serve_session(session: RelaySession, group: HarborRelayGroupBuilder) -> None:
+        del group
+        served_sessions.append(session)
+        session.ready.set()
+        await session.finished.wait()
+
+    monkeypatch.setattr(harbor_train, "_serve_session", fake_serve_session)
+
+    job2_submitted = asyncio.Event()
+    release_job2 = asyncio.Event()
+    job3_started = asyncio.Event()
+    job4_submitted = asyncio.Event()
+    cancelled_jobs: list[str] = []
+    submitted: list[tuple[str, str]] = []
+    jobs: dict[str, dict[str, Any]] = {}
+
+    class _FakeJobs:
+        async def submit(
+            self, payload: dict[str, Any], *, relay_inference: bool = False, session_id: str
+        ) -> types.SimpleNamespace:
+            assert relay_inference is True
+            job_id = f"job-{len(submitted) + 1}"
+            submitted.append((job_id, session_id))
+            rollout_ids = [str(uuid4()) for _ in range(int(payload["n_attempts"]))]
+            jobs[job_id] = {
+                "state": "running",
+                "session_id": session_id,
+                "rollout_ids": rollout_ids,
+            }
+            if job_id == "job-2":
+                job2_submitted.set()
+            if job_id == "job-3":
+                job3_started.set()
+            if job_id == "job-4":
+                job4_submitted.set()
+            return types.SimpleNamespace(job_id=job_id)
+
+        async def get(self, job_id: str) -> types.SimpleNamespace:
+            job = jobs[job_id]
+            if job_id == "job-2" and not release_job2.is_set():
+                return types.SimpleNamespace(state="running")
+            if job_id == "job-4":
+                return types.SimpleNamespace(state="running")
+            session = next(s for s in served_sessions if s.session_id == job["session_id"])
+            for idx, rid in enumerate(job["rollout_ids"]):
+                if not session.turns[rid]:
+                    with capture(rollout_id=rid):
+                        await session.sample(
+                            tinker.ModelInput.from_ints([1, idx + 2]), 1, tinker.SamplingParams()
+                        )
+            job["state"] = "finished"
+            return types.SimpleNamespace(state="finished")
+
+        async def cancel(self, job_id: str) -> None:
+            cancelled_jobs.append(job_id)
+            jobs[job_id]["state"] = "cancelled"
+
+    class _FakeRollouts:
+        async def list(self, *, job_ids: list[str], page_token: str = "") -> types.SimpleNamespace:
+            del page_token
+            job = jobs[job_ids[0]]
+            items = [
+                Mock(id=rid, rewards={"reward": float(i)}, error_type=None)
+                for i, rid in enumerate(job["rollout_ids"])
+            ]
+            return types.SimpleNamespace(items=items, next_page_token="")
+
+    class _FakeAsyncHarbor:
+        def __init__(self, base_url: str) -> None:
+            self.base_url = base_url
+            self.jobs = _FakeJobs()
+            self.rollouts = _FakeRollouts()
+
+        async def __aenter__(self) -> "_FakeAsyncHarbor":
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+    fake_harbor_mod = types.ModuleType("harbor")
+    monkeypatch.setattr(fake_harbor_mod, "AsyncHarbor", _FakeAsyncHarbor, raising=False)
+    monkeypatch.setitem(sys.modules, "harbor", fake_harbor_mod)
+    orig_sleep = asyncio.sleep
+
+    async def _fast_sleep(_delay: float) -> None:
+        await orig_sleep(0)
+
+    monkeypatch.setattr(asyncio, "sleep", _fast_sleep)
+
+    def _make_sampler(prefix: str) -> Mock:
+        counter = 0
+
+        async def _sample(
+            prompt: tinker.ModelInput, num_samples: int, params: tinker.SamplingParams
+        ) -> tinker.SampleResponse:
+            nonlocal counter
+            del prompt, num_samples, params
+            counter += 1
+            return _sample_response([100 + counter], f"{prefix}-{counter}")
+
+        return Mock(sample=AsyncMock(side_effect=_sample))
+
+    client_v0 = _make_sampler("v0")
+    client_v1 = _make_sampler("v1")
+    group = HarborRelayGroupBuilder(
+        task=HarborTask(task_name="t", instruction="do it", task_dir=tmp_path),
+        model_name="Qwen/Qwen3.5-4B",
+        renderer_name="qwen3_5",
+        max_turns=2,
+        group_size=2,
+        harbor_server_url="http://127.0.0.1:8390",
+    )
+
+    async with _relay_sessions():
+        # Job 1 and Job 2 share client_v0 -> must reuse one RelaySession.
+        t1 = asyncio.create_task(
+            do_group_rollout(group, TinkerTokenCompleter(client_v0, max_tokens=8))
+        )
+        t2 = asyncio.create_task(
+            do_group_rollout(group, TinkerTokenCompleter(client_v0, max_tokens=8))
+        )
+        res1 = await t1
+        await job2_submitted.wait()
+        assert len(res1.trajectories_G) == 2
+        assert len(served_sessions) == 1
+        session_v0 = served_sessions[0]
+        # Job 2 is still running, so session_v0 stays open.
+        assert not session_v0.finished.is_set()
+        assert session_v0.jobs == 1
+
+        # Job 3 starts on updated client_v1 while Job 2 is still active -> second concurrent RelaySession.
+        t3 = asyncio.create_task(
+            do_group_rollout(group, TinkerTokenCompleter(client_v1, max_tokens=8))
+        )
+        await job3_started.wait()
+        assert len(served_sessions) == 2
+        session_v1 = served_sessions[1]
+        assert session_v0.session_id != session_v1.session_id
+        assert not session_v0.finished.is_set()
+
+        # Let Job 2 and Job 3 finish; both sessions should close cleanly.
+        release_job2.set()
+        res2, res3 = await asyncio.gather(t2, t3)
+        assert len(res2.trajectories_G) == 2
+        assert len(res3.trajectories_G) == 2
+        assert session_v0.finished.is_set()
+        assert session_v1.finished.is_set()
+
+        # Verify provenance on all collected trajectories passes stable_reinforce checks.
+        for tg in (res1, res2, res3):
+            assert tg.final_rewards_G == tg.get_total_rewards() == [0.0, 1.0]
+            assert all(t.reward == 0 for traj in tg.trajectories_G for t in traj.transitions)
+            data_D, _ = assemble_training_data([tg], compute_advantages([tg]))
+            _check_provenance(data_D, "stable_reinforce")
+
+        # Job 4 cancelled mid-flight (like async training reaching max_steps) cancels Harbor job & closes session.
+        t4 = asyncio.create_task(
+            do_group_rollout(group, TinkerTokenCompleter(client_v1, max_tokens=8))
+        )
+        await job4_submitted.wait()
+        t4.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t4
+        assert cancelled_jobs == ["job-4"]
+        assert served_sessions[2].finished.is_set()
+
+    # Job 1 and Job 2 shared session_v0; Job 3 used session_v1.
+    session_by_job = dict(submitted)
+    assert session_by_job["job-1"] == session_by_job["job-2"]
+    assert session_by_job["job-3"] != session_by_job["job-1"]
+    assert all(s.finished.is_set() for s in served_sessions)
+
+
+@pytest.mark.asyncio
+async def test_cli_main_renderer_name_reaches_rl_config_through_dataset_builder(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    captured_configs: list[Config] = []
+
+    async def fake_main(config: Config) -> None:
+        captured_configs.append(config)
+
+    monkeypatch.setattr(harbor_train, "main", fake_main)
+    monkeypatch.setattr(
+        "tinker_cookbook.capture.store.capture_to_store", lambda *a, **kw: nullcontext()
+    )
+    task = HarborTask(task_name="task-0", instruction="Solve it", task_dir=tmp_path)
+
+    # (renderer_name, harbor_server_url): explicit and model-default renderers in relay
+    # mode, then an explicit renderer in direct sandbox mode.
+    for i, (renderer_name, harbor_server_url) in enumerate(
+        [
+            ("qwen3_5_disable_thinking", "http://127.0.0.1:8390"),
+            (None, "http://127.0.0.1:8390"),
+            ("qwen3_5_disable_thinking", None),
+        ]
+    ):
+        await cli_main(
+            CLIConfig(
+                model_name="Qwen/Qwen3.5-4B",
+                renderer_name=renderer_name,
+                harbor_server_url=harbor_server_url,
+                log_path=str(tmp_path / f"run_{i}"),
+                behavior_if_log_dir_exists="delete",
+            ),
+            tasks=[task],
+        )
+
+    relay_explicit_cfg, relay_default_cfg, direct_cfg = captured_configs
+    assert isinstance(relay_explicit_cfg.dataset_builder, HarborRelayDatasetBuilder)
+    assert isinstance(direct_cfg.dataset_builder, HarborDatasetBuilder)
+    # cli_main leaves Config.renderer_name unset; the dataset builder is the single source.
+    assert [cfg.renderer_name for cfg in captured_configs] == [None, None, None]
+    assert relay_explicit_cfg.effective_renderer_name() == "qwen3_5_disable_thinking"
+    assert relay_default_cfg.effective_renderer_name() == "qwen3_5"
+    assert direct_cfg.effective_renderer_name() == "qwen3_5_disable_thinking"
