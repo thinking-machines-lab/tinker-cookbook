@@ -15,7 +15,13 @@ from tinker_cookbook import model_info, tokenizer_utils
 from tinker_cookbook.recipes.harbor_rl.harbor_tools import HarborBashTool, HarborReward
 from tinker_cookbook.renderers import get_renderer
 from tinker_cookbook.renderers.base import Message, Renderer
-from tinker_cookbook.rl.types import Env, EnvGroupBuilder, RLDataset, RLDatasetBuilder
+from tinker_cookbook.rl.types import (
+    Env,
+    EnvGroupBuilder,
+    RLDataset,
+    RLDatasetBuilder,
+    RolloutLoop,
+)
 from tinker_cookbook.sandbox import SandboxInterface
 from tinker_cookbook.tool_use import build_agent_tool_env
 from tinker_cookbook.tool_use.agent_tool_message_env import RewardFn
@@ -179,17 +185,17 @@ class HarborEnvGroupBuilder(EnvGroupBuilder):
 
 
 class HarborDataset(RLDataset):
-    """Dataset that produces batches of HarborEnvGroupBuilders."""
+    """Dataset that produces batches of Harbor rollout groups."""
 
     def __init__(
         self,
-        env_group_builders: list[HarborEnvGroupBuilder],
+        env_group_builders: Sequence[RolloutLoop],
         batch_size: int,
     ):
         self.env_group_builders = env_group_builders
         self.batch_size = batch_size
 
-    def get_batch(self, index: int) -> Sequence[EnvGroupBuilder]:
+    def get_batch(self, index: int) -> Sequence[RolloutLoop]:
         start = index * self.batch_size
         end = start + self.batch_size
         return self.env_group_builders[start:end]

@@ -24,15 +24,21 @@ from tinker_cookbook import cli_utils, model_info
 from tinker_cookbook.capture import current_scope
 from tinker_cookbook.completers import TinkerTokenCompleter, TokenCompleter, TokensWithLogprobs
 from tinker_cookbook.recipes.harbor_rl.harbor_env import (
+    HarborDataset,
     HarborDatasetBuilder,
-    HarborEnvGroupBuilder,
     HarborTask,
     SandboxFactory,
 )
 from tinker_cookbook.renderers import get_renderer
-from tinker_cookbook.rl.rollout_strategy import RolloutResult, RolloutStrategy
 from tinker_cookbook.rl.train import AsyncConfig, Config, main
-from tinker_cookbook.rl.types import EnvGroupBuilder, Trajectory, Transition
+from tinker_cookbook.rl.types import (
+    RLDataset,
+    RLDatasetBuilder,
+    RolloutLoop,
+    Trajectory,
+    TrajectoryGroup,
+    Transition,
+)
 from tinker_cookbook.tokenizer_utils import get_tokenizer
 
 if TYPE_CHECKING:
@@ -120,33 +126,39 @@ async def cli_main(
         else cli_config.max_tokens
     )
 
-    dataset_builder = HarborDatasetBuilder(
-        tasks=tasks,
-        batch_size=cli_config.groups_per_batch,
-        group_size=cli_config.group_size,
-        model_name=cli_config.model_name,
-        renderer_name=renderer_name,
-        max_turns=cli_config.max_turns,
-        sandbox_timeout=cli_config.sandbox_timeout,
-        command_timeout=cli_config.command_timeout,
-        grader_timeout=cli_config.grader_timeout,
-        max_trajectory_tokens=cli_config.max_trajectory_tokens,
-        max_generation_tokens=max_generation_tokens,
-        context_overflow_reward=cli_config.context_overflow_reward,
-        sandbox_factory=sandbox_factory,
-    )
+    dataset_builder: RLDatasetBuilder
+    if cli_config.harbor_server_url:
+        dataset_builder = HarborRelayDatasetBuilder(
+            tasks=tasks,
+            batch_size=cli_config.groups_per_batch,
+            group_size=cli_config.group_size,
+            model_name=cli_config.model_name,
+            harbor_server_url=cli_config.harbor_server_url,
+            renderer_name=renderer_name,
+            max_turns=cli_config.max_turns,
+        )
+    else:
+        dataset_builder = HarborDatasetBuilder(
+            tasks=tasks,
+            batch_size=cli_config.groups_per_batch,
+            group_size=cli_config.group_size,
+            model_name=cli_config.model_name,
+            renderer_name=renderer_name,
+            max_turns=cli_config.max_turns,
+            sandbox_timeout=cli_config.sandbox_timeout,
+            command_timeout=cli_config.command_timeout,
+            grader_timeout=cli_config.grader_timeout,
+            max_trajectory_tokens=cli_config.max_trajectory_tokens,
+            max_generation_tokens=max_generation_tokens,
+            context_overflow_reward=cli_config.context_overflow_reward,
+            sandbox_factory=sandbox_factory,
+        )
 
-    relay = (
-        HarborRolloutStrategy(cli_config.harbor_server_url)
-        if cli_config.harbor_server_url
-        else None
-    )
     config = Config(
         learning_rate=cli_config.learning_rate,
         dataset_builder=dataset_builder,
         model_name=cli_config.model_name,
         recipe_name="recipe_harbor_rl",
-        rollout_error_tolerance=relay,
         lora_rank=cli_config.lora_rank,
         max_tokens=cli_config.max_tokens,
         temperature=cli_config.temperature,
@@ -173,7 +185,7 @@ async def cli_main(
 
     cli_utils.check_log_dir(log_path, behavior_if_exists=cli_config.behavior_if_log_dir_exists)
 
-    if relay is None:
+    if not cli_config.harbor_server_url:
         await main(config)
     else:
         from tinker_cookbook.capture.store import capture_to_store
@@ -217,7 +229,8 @@ class RelaySession:
         # Pyright cannot match the SDK's cached tokens property to the proxy protocol.
         return cast("SampleResponseLike", response)
 
-    def finish_rollout(self, rollout: RolloutSummary) -> Trajectory:
+    def finish_rollout(self, rollout: RolloutSummary) -> tuple[Trajectory, float]:
+        """Return the rollout's captured trajectory and Harbor's reward for the episode."""
         reward = (rollout.rewards or {}).get("reward")
         turns = self.turns.pop(str(rollout.id), [])
         if reward is None or not turns:
@@ -225,10 +238,9 @@ class RelaySession:
                 f"Incomplete Harbor rollout {rollout.id}: error_type={rollout.error_type}, "
                 f"reward_present={reward is not None}, captured_turns={len(turns)}"
             )
-        turns[-1].reward = float(reward)
         turns[-1].episode_done = True
         logger.info("Harbor rollout %s: reward=%s, samples=%d", rollout.id, reward, len(turns))
-        return Trajectory(turns, final_ob=tinker.ModelInput.empty())
+        return Trajectory(turns, final_ob=tinker.ModelInput.empty()), float(reward)
 
 
 @dataclass
@@ -253,20 +265,25 @@ async def _relay_sessions() -> AsyncIterator[None]:
 
 
 @dataclass(frozen=True)
-class HarborRolloutStrategy(RolloutStrategy):
+class HarborRelayGroupBuilder(RolloutLoop):
+    """Run one task's rollout group as a Harbor server job that samples through the relay."""
+
+    task: HarborTask
+    model_name: str
+    renderer_name: str | None
+    max_turns: int
+    group_size: int
     harbor_server_url: str
 
     @asynccontextmanager
-    async def _session(
-        self, group: HarborEnvGroupBuilder, policy: TinkerTokenCompleter
-    ) -> AsyncIterator[RelaySession]:
+    async def _session(self, policy: TinkerTokenCompleter) -> AsyncIterator[RelaySession]:
         # The trainer wraps the same sampling client in a new completer for each group.
         key = (policy.sampling_client, policy.max_tokens, policy.temperature)
         relays = _relays.get()
         session = relays.active.get(key)
         if session is None:
             session = relays.active[key] = RelaySession(policy)
-            relays.connectors.create_task(_serve_session(session, group, self.harbor_server_url))
+            relays.connectors.create_task(_serve_session(session, self))
         session.jobs += 1
         try:
             await session.ready.wait()
@@ -278,31 +295,66 @@ class HarborRolloutStrategy(RolloutStrategy):
                 session.finished.set()
 
     @override
-    async def execute(
-        self, env_group_builder: EnvGroupBuilder, policy: TokenCompleter
-    ) -> RolloutResult:
+    async def run(self, policy: TokenCompleter) -> TrajectoryGroup:
         from harbor import AsyncHarbor  # pyright: ignore[reportMissingImports]
 
-        group = cast(HarborEnvGroupBuilder, env_group_builder)
         async with (
-            self._session(group, cast(TinkerTokenCompleter, policy)) as session,
+            self._session(cast(TinkerTokenCompleter, policy)) as session,
             AsyncHarbor(base_url=self.harbor_server_url) as client,
         ):
-            trajectories = [
+            rollouts = [
                 session.finish_rollout(rollout)
-                async for rollout in _run_job(client, session.session_id, group)
+                async for rollout in _run_job(client, session.session_id, self)
             ]
-            if len(trajectories) != group.group_size:
+            if len(rollouts) != self.group_size:
                 raise ValueError(
-                    f"Incomplete Harbor rollout group: expected {group.group_size} rollouts, "
-                    f"received {len(trajectories)}"
+                    f"Incomplete Harbor rollout group: expected {self.group_size} rollouts, "
+                    f"received {len(rollouts)}"
                 )
-            return RolloutResult(trajectories, envs=[], errors=[])
+            return TrajectoryGroup(
+                [trajectory for trajectory, _ in rollouts],
+                final_rewards_G=[reward for _, reward in rollouts],
+                metrics_G=[{} for _ in rollouts],
+            )
+
+    @override
+    def logging_tags(self) -> list[str]:
+        return ["harbor"]
 
 
-async def _serve_session(
-    session: RelaySession, group: HarborEnvGroupBuilder, harbor_server_url: str
-) -> None:
+@chz.chz
+class HarborRelayDatasetBuilder(RLDatasetBuilder):
+    """Build an RL dataset whose rollout groups run as Harbor server jobs."""
+
+    tasks: list[HarborTask]
+    batch_size: int
+    group_size: int
+    model_name: str
+    harbor_server_url: str
+    renderer_name: str | None = None
+    max_turns: int = 10
+
+    def _make_group_builders(self, group_size: int) -> list[HarborRelayGroupBuilder]:
+        return [
+            HarborRelayGroupBuilder(
+                task=task,
+                model_name=self.model_name,
+                renderer_name=self.renderer_name,
+                max_turns=self.max_turns,
+                group_size=group_size,
+                harbor_server_url=self.harbor_server_url,
+            )
+            for task in self.tasks
+        ]
+
+    async def __call__(self) -> tuple[RLDataset, RLDataset | None]:
+        return (
+            HarborDataset(self._make_group_builders(self.group_size), self.batch_size),
+            HarborDataset(self._make_group_builders(group_size=1), self.batch_size),
+        )
+
+
+async def _serve_session(session: RelaySession, group: HarborRelayGroupBuilder) -> None:
     from tinker_cookbook.capture.proxy.app import ProxyDeps, make_app
     from tinker_cookbook.recipes.harbor_rl.connector import Connector
 
@@ -318,7 +370,7 @@ async def _serve_session(
         await web.TCPSite(runner, "127.0.0.1", 0).start()
         port = runner.addresses[0][1]
         connector = Connector(
-            harbor_server_url,
+            group.harbor_server_url,
             f"http://127.0.0.1:{port}",
             session_id=session.session_id,
             api_key=os.getenv("HARBOR_API_KEY"),
@@ -336,7 +388,7 @@ async def _serve_session(
 
 
 async def _run_job(
-    client: AsyncHarbor, session_id: str, group: HarborEnvGroupBuilder
+    client: AsyncHarbor, session_id: str, group: HarborRelayGroupBuilder
 ) -> AsyncIterator[RolloutSummary]:
     job = await client.jobs.submit(
         {

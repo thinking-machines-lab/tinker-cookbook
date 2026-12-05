@@ -11,6 +11,15 @@ from tinker_cookbook.rl.data_processing import compute_advantages
 from tinker_cookbook.rl.types import TrajectoryGroup
 
 
+def _finish_group(session: RelaySession, rollouts: list[Mock]) -> TrajectoryGroup:
+    finished = [session.finish_rollout(rollout) for rollout in rollouts]
+    return TrajectoryGroup(
+        [trajectory for trajectory, _ in finished],
+        final_rewards_G=[reward for _, reward in finished],
+        metrics_G=[{} for _ in finished],
+    )
+
+
 @pytest.mark.asyncio
 async def test_out_of_order_rewards_reach_their_sampled_tokens() -> None:
     sampler = Mock(sample=AsyncMock())
@@ -32,12 +41,13 @@ async def test_out_of_order_rewards_reach_their_sampled_tokens() -> None:
         with capture(rollout_id=str(rollout.id)):
             await session.sample(tinker.ModelInput.from_ints([1]), 1, tinker.SamplingParams())
 
-    trajectories = [session.finish_rollout(rollout) for rollout in (failure, success)]
-    group = TrajectoryGroup(trajectories, final_rewards_G=[0, 0], metrics_G=[{}, {}])
+    group = _finish_group(session, [failure, success])
+    assert group.final_rewards_G == group.get_total_rewards() == [0.0, 1.0]
+    assert all(t.reward == 0 for trajectory in group.trajectories_G for t in trajectory.transitions)
     (advantages,) = compute_advantages([group])
     assert [
         (trajectory.transitions[-1].ac.tokens, advantage)
-        for trajectory, advantage in zip(trajectories, advantages.tolist(), strict=True)
+        for trajectory, advantage in zip(group.trajectories_G, advantages.tolist(), strict=True)
     ] == [([202], -0.5), ([101], 0.5)]
 
 
