@@ -36,6 +36,7 @@ Environment variables:
 
 - `SANDBOX_URL`: Endpoint URL (default: `http://localhost:8080/run_code`)
 - `SANDBOX_MAX_CONCURRENCY`: Max concurrent requests (default: 4)
+- `SANDBOX_API_KEY`: API key for a hosted SandboxFusion-compatible endpoint, sent as `Authorization: Bearer <key>` (default: unset). Pass `headers=` to `SandboxFusionClient` for any other scheme.
 
 ### Modal (cloud)
 
