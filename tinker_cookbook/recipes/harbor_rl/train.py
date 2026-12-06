@@ -6,14 +6,14 @@ import asyncio
 import logging
 import os
 from collections import defaultdict
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import chz
 import tinker
@@ -209,7 +209,7 @@ class RelaySession:
     async def sample(
         self, prompt: tinker.ModelInput, num_samples: int, sampling_params: tinker.SamplingParams
     ) -> SampleResponseLike:
-        rollout_id = current_scope()["rollout_id"]
+        rollout_id = current_scope().get("rollout_id")
         if not isinstance(rollout_id, str):
             raise ValueError("Inference request is missing its Harbor rollout ID")
         params = sampling_params.model_copy(
@@ -238,6 +238,11 @@ class RelaySession:
         turns[-1].episode_done = True
         logger.info("Harbor rollout %s: reward=%s, samples=%d", rollout.id, reward, len(turns))
         return Trajectory(turns, final_ob=tinker.ModelInput.empty()), float(reward)
+
+    def discard_rollouts(self, rollouts: Iterable[RolloutSummary]) -> None:
+        """Drop the captured turns of rollouts that will not be trained on."""
+        for rollout in rollouts:
+            self.turns.pop(str(rollout.id), None)
 
 
 @dataclass
@@ -299,10 +304,13 @@ class HarborRelayGroupBuilder(RolloutLoop):
             self._session(cast(TinkerTokenCompleter, policy)) as session,
             AsyncHarbor(base_url=self.harbor_server_url) as client,
         ):
-            rollouts = [
-                session.finish_rollout(rollout)
-                async for rollout in _run_job(client, session.session_id, self)
-            ]
+            summaries = await _run_job(client, session, self)
+            try:
+                rollouts = [session.finish_rollout(summary) for summary in summaries]
+            finally:
+                # The session outlives this group, so an incomplete rollout must not
+                # leave the rest of the group's turns behind.
+                session.discard_rollouts(summaries)
             if len(rollouts) != self.group_size:
                 raise ValueError(
                     f"Incomplete Harbor rollout group: expected {self.group_size} rollouts, "
@@ -385,8 +393,9 @@ async def _serve_session(session: RelaySession, group: HarborRelayGroupBuilder) 
 
 
 async def _run_job(
-    client: AsyncHarbor, session_id: str, group: HarborRelayGroupBuilder
-) -> AsyncIterator[RolloutSummary]:
+    client: AsyncHarbor, session: RelaySession, group: HarborRelayGroupBuilder
+) -> list[RolloutSummary]:
+    """Run one Harbor job to a terminal state and return its rollout summaries."""
     job = await client.jobs.submit(
         {
             "tasks": [{"path": str(group.task.task_dir.resolve())}],
@@ -404,20 +413,31 @@ async def _run_job(
             "retry": {"max_retries": 0},
         },
         relay_inference=True,
-        session_id=session_id,
+        session_id=session.session_id,
     )
-    logger.info("Harbor job %s using relay session %s", job.job_id, session_id)
+    logger.info("Harbor job %s using relay session %s", job.job_id, session.session_id)
     try:
         while (await client.jobs.get(job.job_id)).state not in {"finished", "cancelled"}:
             await asyncio.sleep(1)
     except BaseException:
-        await client.jobs.cancel(job.job_id)
+        # A failure here must not replace the error or cancellation being handled.
+        try:
+            await client.jobs.cancel(job.job_id)
+            session.discard_rollouts(await _list_rollouts(client, job.job_id))
+        except Exception:
+            logger.exception(
+                "Failed to cancel Harbor job %s and discard its captured turns", job.job_id
+            )
         raise
+    return await _list_rollouts(client, job.job_id)
+
+
+async def _list_rollouts(client: AsyncHarbor, job_id: UUID | str) -> list[RolloutSummary]:
+    rollouts: list[RolloutSummary] = []
     token = ""
     while True:
-        page = await client.rollouts.list(job_ids=[job.job_id], page_token=token)
-        for rollout in page.items:
-            yield rollout
+        page = await client.rollouts.list(job_ids=[job_id], page_token=token)
+        rollouts.extend(page.items)
         if not page.next_page_token:
-            return
+            return rollouts
         token = page.next_page_token
