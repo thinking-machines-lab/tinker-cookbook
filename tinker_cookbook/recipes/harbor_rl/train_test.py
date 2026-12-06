@@ -9,6 +9,7 @@ from typing import Any
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
+import chz
 import pytest
 import tinker
 from aiohttp.test_utils import TestClient, TestServer
@@ -17,7 +18,11 @@ from tinker_cookbook.capture import capture
 from tinker_cookbook.capture.proxy.app import ProxyDeps, make_app
 from tinker_cookbook.completers import TinkerTokenCompleter
 from tinker_cookbook.recipes.harbor_rl import train as harbor_train
-from tinker_cookbook.recipes.harbor_rl.harbor_env import HarborDatasetBuilder, HarborTask
+from tinker_cookbook.recipes.harbor_rl.harbor_env import (
+    HarborDatasetBuilder,
+    HarborTask,
+    default_sandbox_factory,
+)
 from tinker_cookbook.recipes.harbor_rl.train import (
     CLIConfig,
     HarborRelayDatasetBuilder,
@@ -873,3 +878,92 @@ async def test_cancelled_group_cancels_the_job_and_stays_cancelled(
     assert harbor.cancelled == ["job-1"]
     if cancel_error is None:
         assert session.turns == {}
+
+
+_DIRECT_MODE_OVERRIDES: dict[str, int | float] = {
+    "sandbox_timeout": 600,
+    "command_timeout": 30,
+    "grader_timeout": 120,
+    "max_trajectory_tokens": 64 * 1024,
+    "max_generation_tokens": 1024,
+    "context_overflow_reward": 0.0,
+}
+
+
+def _relay_cli_config(tmp_path: Path) -> CLIConfig:
+    return CLIConfig(
+        model_name="Qwen/Qwen3.5-4B",
+        renderer_name="qwen3_5",
+        harbor_server_url="http://127.0.0.1:8390",
+        log_path=str(tmp_path / "run"),
+        behavior_if_log_dir_exists="delete",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("option", "value"), list(_DIRECT_MODE_OVERRIDES.items()))
+async def test_relay_mode_rejects_each_direct_mode_option(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, option: str, value: int | float
+) -> None:
+    main = AsyncMock()
+    monkeypatch.setattr(harbor_train, "main", main)
+    task = HarborTask(task_name="task-0", instruction="Solve it", task_dir=tmp_path)
+
+    with pytest.raises(
+        ValueError, match=f"^{option} cannot be set together with harbor_server_url"
+    ):
+        await cli_main(chz.replace(_relay_cli_config(tmp_path), **{option: value}), tasks=[task])
+
+    main.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_relay_mode_names_every_direct_mode_option_that_was_set(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    main = AsyncMock()
+    monkeypatch.setattr(harbor_train, "main", main)
+    task = HarborTask(task_name="task-0", instruction="Solve it", task_dir=tmp_path)
+
+    with pytest.raises(ValueError) as exc:
+        await cli_main(
+            chz.replace(_relay_cli_config(tmp_path), **_DIRECT_MODE_OVERRIDES),
+            tasks=[task],
+            sandbox_factory=default_sandbox_factory,
+        )
+
+    assert str(exc.value).startswith(
+        "sandbox_timeout, command_timeout, grader_timeout, max_trajectory_tokens, "
+        "max_generation_tokens, context_overflow_reward, sandbox_factory cannot be set "
+        "together with harbor_server_url"
+    )
+    main.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_direct_mode_options_apply_without_a_harbor_server_and_relay_defaults_run(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    main = AsyncMock()
+    monkeypatch.setattr(harbor_train, "main", main)
+    monkeypatch.setattr(
+        "tinker_cookbook.capture.store.capture_to_store", lambda *a, **kw: nullcontext()
+    )
+    task = HarborTask(task_name="task-0", instruction="Solve it", task_dir=tmp_path)
+    relay_config = _relay_cli_config(tmp_path)
+
+    await cli_main(
+        chz.replace(relay_config, harbor_server_url=None, **_DIRECT_MODE_OVERRIDES),
+        tasks=[task],
+        sandbox_factory=default_sandbox_factory,
+    )
+    await cli_main(relay_config, tasks=[task])
+
+    (direct_call, relay_call) = main.await_args_list
+    direct_builder = direct_call.args[0].dataset_builder
+    assert isinstance(direct_builder, HarborDatasetBuilder)
+    assert {
+        name: getattr(direct_builder, name) for name in _DIRECT_MODE_OVERRIDES
+    } == _DIRECT_MODE_OVERRIDES
+    assert direct_builder.sandbox_factory is default_sandbox_factory
+    assert isinstance(relay_call.args[0].dataset_builder, HarborRelayDatasetBuilder)

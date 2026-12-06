@@ -51,6 +51,12 @@ To see two concurrent jobs share a relay session, set `groups_per_batch=2`.
 The training loop joins Harbor rewards to Tinker's sampled tokens and log probabilities
 by rollout ID. Captures are stored under `<log_path>/capture`.
 
+With `harbor_server_url` set, the Harbor server runs the sandboxes, the agent's tools and
+the grader. `sandbox_timeout`, `command_timeout`, `grader_timeout`, `max_trajectory_tokens`,
+`max_generation_tokens`, `context_overflow_reward` and a custom `sandbox_factory` only apply
+when you [run without a Harbor server](#run-without-a-harbor-server), so setting any of them
+together with `harbor_server_url` raises a `ValueError`.
+
 ```mermaid
 sequenceDiagram
     participant L as Training loop
