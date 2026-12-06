@@ -320,7 +320,7 @@ config = Config(
 
 By default (`AsyncConfig.inflight_weight_updates=True`), rollouts in progress can pick up each step's new weights mid-generation as the update propagates (inflight sampling); evals still run on a fixed snapshot of the evaluated step. Set it to `False` to have each rollout finish on the weights it started with.
 
-A rollout that never finishes holds its group's buffer slot forever; for environments that can hang, bound rollouts with `rollout_error_tolerance=RetryOnFailure(per_rollout_timeout=...)`.
+A rollout that never finishes holds its group's buffer slot forever; for environments that can hang, bound rollouts by returning `RetryOnFailure(per_rollout_timeout=...)` from your `EnvGroupBuilder.rollout_strategy()` (or wrap an existing builder with `with_rollout_settings(builder, strategy=...)`), and set `catch_group_errors=True` on `Config` so the timed-out group is skipped.
 
 **Cleanup resources:** Override `cleanup()` on EnvGroupBuilder for sandboxes, DB connections, etc.
 

@@ -35,6 +35,7 @@ from tinker.types import LossFnType, SampledProvenanceSpan, SamplingClientKind
 from tinker_cookbook import checkpoint_utils
 from tinker_cookbook.eval.evaluators import SamplingClientEvaluator
 from tinker_cookbook.rl import train as train_module
+from tinker_cookbook.rl.rollout_settings import with_default_rollout_settings
 from tinker_cookbook.rl.rollout_strategy import MinViableGroup, RetryOnFailure, RolloutStrategy
 from tinker_cookbook.rl.train import (
     AsyncConfig,
@@ -50,6 +51,7 @@ from tinker_cookbook.rl.types import (
     Observation,
     RLDataset,
     RLDatasetBuilder,
+    RolloutLoop,
     StepResult,
 )
 from tinker_cookbook.utils import ml_log
@@ -464,10 +466,10 @@ class _FailingEvaluator(SamplingClientEvaluator):
 
 
 class _ListDataset(RLDataset):
-    def __init__(self, batches: list[list[EnvGroupBuilder]]):
+    def __init__(self, batches: Sequence[Sequence[RolloutLoop]]):
         self.batches = batches
 
-    def get_batch(self, index: int) -> Sequence[EnvGroupBuilder]:
+    def get_batch(self, index: int) -> Sequence[RolloutLoop]:
         return self.batches[index]
 
     def __len__(self) -> int:
@@ -631,11 +633,11 @@ async def _run_async_training(
                 training_client=cast(tinker.TrainingClient, training_client),
                 kl_reference_client=None,
                 evaluators=evaluators or [],
-                dataset=_ListDataset(batches),
+                dataset=with_default_rollout_settings(_ListDataset(batches), strategy=strategy),
                 ml_logger=ml_logger,
                 tokenizer=cast(Any, _FakeTokenizer()),
                 error_counter=None,
-                strategy=strategy,
+                catch_group_errors=strategy is not None and strategy.catches_group_errors,
                 checkpoint_mgr=checkpoint_mgr,
             ),
             timeout=timeout_s,

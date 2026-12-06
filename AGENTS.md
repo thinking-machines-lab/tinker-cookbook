@@ -6,6 +6,13 @@ Quick reference for agents working on `tinker-cookbook`. Detailed guidance is in
 
 **Skills:** This repo ships four Claude Code skills in `skills/`: `research` (SFT, RL, DPO, distillation, evaluation, model selection, experiment methodology), `debug` (performance, correctness, renderer, and error triage), `inkling` (thinking effort, rendering, post-training, and multimodal input for all Inkling models), and `rollout-ui` (rollout content, messages, tool calls, transcript comparisons, and browser validation; metrics stay in W&B). Install via `/plugin marketplace add thinking-machines-lab/tinker-cookbook`, then install the `tinker` plugin from Discover (`/plugin`). Use `/tinker:research`, `/tinker:debug`, `/tinker:inkling`, or `/tinker:rollout-ui`.
 
+## Lore
+
+Architectural rationale and codebase invariants live in [`lore/`](lore/README.md). Before editing cookbook internals:
+
+1. Check [`lore/rules/README.md`](lore/rules/README.md) for any rule file covering the boundary your change touches.
+2. Skim [`lore/knowledge/README.md`](lore/knowledge/README.md) for the subsystem you are changing to understand why existing seams are shaped the way they are.
+
 ## Composing Types
 
 Agents often struggle with the nested type hierarchy.
@@ -95,7 +102,9 @@ For an identifier to pass to the SDK, call `tinker.RestClient().get_server_capab
 
 8. **Group semantics:** RL advantages are centered within each group.
 
-9. **DPO:** Start with `dpo_beta=0.1`; choose the LR using [Hyperparameter Selection](skills/research/references/hyperparams.md).
+9. **Unshuffled RL data:** The RL loop doesn't shuffle; each dataset builder must, with a fixed seed. See [Running training experiments](#running-training-experiments).
+
+10. **DPO:** Start with `dpo_beta=0.1`; choose the LR using [Hyperparameter Selection](skills/research/references/hyperparams.md).
 
 ---
 
@@ -124,6 +133,8 @@ Defaults to follow when launching training runs for a user. Deviating from any o
 9. **Cost**, `cost/cumulative_usd` and `cost/step_usd`. These are estimates, not a bill. Use them as the x-axis for reward-per-dollar comparisons.
 10. **Time and progress**, `time/total` (seconds per step), the per-phase `time/<span>` timings the tracer logs, and `progress/done_frac`. Use them to find the bottleneck and estimate time to completion. Derive throughput yourself: completed updates, rollouts, or `tokens/sampled` per elapsed second. Keep per-step counts separate from cumulative ones (e.g. `tokens/cumulative/sampled`).
 
+**Run defaults.**
+
 1. **Train on the intended dataset.** Use the full training split unless the user asked for a subset. Don't silently train on a tiny repeated subset; label diagnostic runs as diagnostics. Before launch, report train and held-out row counts, unique prompts (and pairs or groups, if the recipe builds them), train/held-out overlap (should be zero), updates per pass, and the total budget.
 
 2. **Track held-out performance from the start.** Enable the recipe's periodic held-out evaluation, including at the initial and final checkpoints. Evaluate a fixed, deterministic subset so points are comparable, sized so eval cost stays small relative to training, and run the full held-out set at the endpoint. Log held-out reward against checkpoint step, cumulative estimated training cost, and elapsed training time, using the values at the checkpoint snapshot rather than when the eval finished. Report eval cost separately, and mark unknown values as unavailable instead of estimating them. Confirm the metrics actually reach the logger early in the run.
@@ -140,6 +151,21 @@ Defaults to follow when launching training runs for a user. Deviating from any o
 5. **Use precise units.** Distinguish groups per batch, `group_size`, and total datums per update; step index vs. completed updates; per-batch vs. cumulative values. Always include average decode tokens per turn in training metrics.
 
 6. **Be explicit about initialization and continuity.** State whether a run starts from the base model or a checkpoint, and whether optimizer state is fresh. When stopping, resuming, or restarting, say what training and optimizer state carries over. Don't call a run healthy from a heartbeat alone; check that steps and metrics are advancing.
+
+7. **Shuffle RL training data before batching.** The RL loop takes `dataset.get_batch(i)` in order and never shuffles, so the order of the batches is whatever the dataset builder produces. Shuffle individual prompts/rows across contexts with a fixed seed, and log that seed in the run config. Every new RL dataset builder or loader must do this itself; a file that happens to be sorted (by context, source or category) otherwise trains on one block at a time, which narrows each update and makes training reward spiky.
+   - Before launch, check how many distinct contexts or sources the first few batches contain.
+   - Held-out and eval order can stay fixed.
+   - Leaving training data unshuffled is an explicit choice, justified in the config and the run notes.
+   - Resumes keep the same permutation and data position (see below); a new permutation is a new run.
+
+### Resuming an interrupted run
+
+Prefer the latest usable **training-state checkpoint** to restarting from base. Two records matter: the checkpoint tells you which optimizer updates the model contains; the training loop tells you which data those updates used.
+
+- **Save the data position alongside the checkpoint.** Record the number of completed updates and enough information to recover the remaining batches in order: for example, a pinned dataset revision and deterministic loader cursor, or ordered row IDs per batch. For async or filtered training, record which batches actually contributed to each update. A prompt issued to a sampler, a returned rollout, or even a submitted backward pass is not proof of an applied optimizer step.
+- **Restore both weights and optimizer state.** Pass the checkpoint's `state_path` to `create_training_client_from_state_with_optimizer`; a `sampler_path` is for inference, not training recovery. Restore the loop's step counter, LR schedule and data position at the same boundary. If the old trainer has an unresolved update, resume on a separate trainer and log path rather than resubmitting it on the old trainer.
+- **Run the remaining batches, not a new sample of rows.** For example, if zero-based batches 0–15 each produced one update and the checkpoint contains 16 completed updates, resume at batch 16; the next completed update is 17. In a pipelined run, use the recorded mapping, not arithmetic on the number of requests sent. Keep the original endpoint and gates. Regenerating RL rollouts for the same prompts preserves the input batches, not necessarily the sampled replies or gradients.
+- **Verify continuity.** Log the parent checkpoint, restored update count, first resumed batch IDs and first completed update. If the training state or data position cannot be recovered, say which is missing; don't describe a weights-only warm start or a newly shuffled run as a resume.
 
 ---
 

@@ -53,7 +53,9 @@ from tinker_cookbook.rl.rollout_presets import (
     default_rollout_config_for_model,
     default_rollout_strategy_for_model,
 )
+from tinker_cookbook.rl.rollout_settings import with_default_rollout_settings
 from tinker_cookbook.rl.rollout_strategy import (
+    FailFast,
     RolloutStrategy,
     rollout_strategy_from_config,
 )
@@ -66,14 +68,15 @@ from tinker_cookbook.rl.rollouts import (
     set_rollout_executor,
 )
 from tinker_cookbook.rl.types import (
-    EnvGroupBuilder,
     RLDataset,
     RLDatasetBuilder,
+    RolloutLoop,
     TrajectoryGroup,
 )
 from tinker_cookbook.tokenizer_utils import Tokenizer, get_tokenizer
 from tinker_cookbook.utils import logtree, ml_log, trace
 from tinker_cookbook.utils.cost_estimation import CostTracker, TokenUsage, fetch_model_pricing
+from tinker_cookbook.utils.deprecation import warn_deprecated
 from tinker_cookbook.utils.git_rev import recipe_user_metadata
 from tinker_cookbook.utils.misc_utils import all_same, iteration_dir, safezip, split_list
 from tinker_cookbook.utils.session_naming import resolve_session_display_name
@@ -496,8 +499,13 @@ class AsyncConfig:
     A rollout that never finishes keeps its buffer slot: training stalls once
     more than ``groups_per_step * sampling_steps_ahead`` groups hang (with
     ``sampling_steps_ahead=0``, as in sync training, a single one), and the
-    run can't finish while a rollout whose group is still needed hangs. For environments that can hang, set
-    ``rollout_error_tolerance=RetryOnFailure(per_rollout_timeout=...)``.
+    run can't finish while a rollout whose group is still needed hangs. For
+    environments that can hang, return
+    ``RetryOnFailure(per_rollout_timeout=...)`` from
+    ``EnvGroupBuilder.rollout_strategy()`` (or attach it with
+    ``with_rollout_settings(builder, strategy=...)``), and set
+    ``Config.catch_group_errors=True`` so a group that still times out after
+    its retries is skipped instead of ending the run.
     Rollouts still running when training ends are cancelled (their env
     cleanup still finishes), except those in a rollout executor's threads or
     processes, which run to completion. Up to
@@ -622,7 +630,9 @@ class Config:
     evaluator_builders: list[SamplingClientEvaluatorBuilder] = chz.field(default_factory=list)
     # Start training from weights at this checkpoint (fresh optimizer state).
     load_checkpoint_path: str | None = None
-    # Renderer used by the training dataset/environment.
+    # Renderer used by the training dataset/environment. When None, falls back
+    # to dataset_builder.get_renderer_name(). Raises ConfigurationError if both
+    # are set and disagree.
     renderer_name: str | None = None
     # Optional W&B project and run name.
     wandb_project: str | None = None
@@ -666,23 +676,30 @@ class Config:
     compute_post_kl: bool = False
     # Remove groups where all trajectories have identical reward.
     remove_constant_reward_groups: bool = False
-    # Tolerance for errors during rollouts (container crashes, sandbox flakes, etc.).
-    # None (default): the model's default strategy (MinViableGroup for
-    # thinkingmachines/Inkling models, FailFast for everything else; see
-    # rollout_presets.default_rollout_strategy_for_model).
+    # How a group's rollouts are collected (retries, partial groups) and how
+    # limit-stopped trajectories are rewarded are set per EnvGroupBuilder, by
+    # overriding rollout_strategy() / termination_policy() or wrapping the
+    # builder with rollout_settings.with_rollout_settings(). Builders that set
+    # neither get the model's defaults: MinViableGroup and agentic().termination
+    # for thinkingmachines/Inkling models, FailFast and no policy for everything
+    # else (see rollout_presets.default_rollout_strategy_for_model and
+    # default_rollout_config_for_model).
+    #
+    # Whether a group whose rollout raises (make_envs, compute_group_rewards, an
+    # error the strategy does not absorb) is skipped instead of failing the run.
+    # None (default): follow the model's default strategy (skip for
+    # thinkingmachines/Inkling models, fail for everything else).
+    catch_group_errors: bool | None = None
+    # Deprecated; will be removed in 0.9.0. Return a strategy from
+    # EnvGroupBuilder.rollout_strategy() and set catch_group_errors instead.
+    # Applies to builders that set no strategy of their own.
     # False: crash on any error (FailFast).
     # True: retry failed trajectories with default budget (RetryOnFailure(max_retries=3)).
     # RolloutStrategy instance: custom strategy (e.g. RetryOnFailure(max_retries=5)).
     rollout_error_tolerance: bool | RolloutStrategy | None = None
-    # Stop-reason-keyed reward semantics applied after group grading (e.g.
-    # agentic().termination for grade-then-clamp: limit-stopped trajectories get
-    # min(reward, 0)). None (default) resolves to the model's default
-    # (agentic().termination for thinkingmachines/Inkling models, no policy for
-    # everything else; see rollout_presets.default_rollout_config_for_model).
-    # To force no reward adjustment on a model whose default has one, pass
-    # TerminationRewardPolicy(zero_reward_on_limit=False). This is the
-    # trainer-side half of a RolloutConfig; the env-side half is applied where
-    # envs are built (e.g. build_agent_tool_env(rollout_config=...)).
+    # Deprecated; will be removed in 0.9.0. Return a policy from
+    # EnvGroupBuilder.termination_policy() instead. Applies to builders that
+    # set no policy of their own.
     termination: TerminationRewardPolicy | None = None
     # Emit async trace events for debugging/profiling.
     enable_trace: bool = False
@@ -761,31 +778,115 @@ class Config:
             raise ConfigurationError("async_group_buffer_size() requires async_config.")
         return self.async_groups_per_step() * (self.async_config.steps_ahead() + 1)
 
-    def effective_termination(self) -> TerminationRewardPolicy | None:
-        """The termination policy this run trains with.
+    def effective_catch_group_errors(self) -> bool:
+        """Whether a group whose rollout raises is skipped instead of failing the run.
 
-        ``termination=None`` (the default) resolves via
-        :func:`~tinker_cookbook.rl.rollout_presets.default_rollout_config_for_model`,
-        so ``thinkingmachines/Inkling`` models get the agentic grade-then-clamp
-        policy and other models get no reward adjustment.  An explicit
-        policy wins.
+        ``catch_group_errors=None`` (the default) follows the default rollout
+        strategy: groups are skipped for ``thinkingmachines/Inkling`` models
+        (``MinViableGroup``) and fail the run for other models (``FailFast``).
+        An explicit value wins.
         """
-        if self.termination is not None:
-            return self.termination
-        return default_rollout_config_for_model(self.model_name).termination
+        if self.catch_group_errors is not None:
+            return self.catch_group_errors
+        return _default_rollout_strategy(self).catches_group_errors
+
+    def effective_termination(self) -> TerminationRewardPolicy | None:
+        """The termination policy for env group builders that set none.
+
+        .. deprecated::
+            Will be removed in 0.9.0.  Termination policies belong to each
+            :class:`~tinker_cookbook.rl.types.EnvGroupBuilder`
+            (``termination_policy()``); for the model default, use
+            :func:`~tinker_cookbook.rl.rollout_presets.default_rollout_config_for_model`.
+        """
+        warn_deprecated(
+            "Config.effective_termination",
+            removal_version="0.9.0",
+            message="Use default_rollout_config_for_model(model_name).termination.",
+        )
+        return _default_termination(self)
+
+    def effective_renderer_name(self) -> str | None:
+        """The renderer name for this run's metadata, warnings, and checkpoint checks.
+
+        Returns ``renderer_name`` or :meth:`RLDatasetBuilder.get_renderer_name`
+        when either is set, or ``None`` when neither specifies one. Raises
+        :class:`~tinker_cookbook.exceptions.ConfigurationError` if both are set
+        to different values.
+        """
+        builder_renderer_name = self.dataset_builder.get_renderer_name()
+        if (
+            self.renderer_name is not None
+            and builder_renderer_name is not None
+            and self.renderer_name != builder_renderer_name
+        ):
+            raise ConfigurationError(
+                f"Config.renderer_name={self.renderer_name!r} conflicts with "
+                f"dataset_builder.get_renderer_name()={builder_renderer_name!r}; "
+                "set them to the same renderer name or leave Config.renderer_name=None "
+                "to inherit from dataset_builder."
+            )
+        return self.renderer_name if self.renderer_name is not None else builder_renderer_name
 
     def effective_rollout_strategy(self) -> RolloutStrategy:
-        """The group rollout strategy this run trains with.
+        """The rollout strategy for env group builders that set none.
 
-        ``rollout_error_tolerance=None`` (the default) resolves via
-        :func:`~tinker_cookbook.rl.rollout_presets.default_rollout_strategy_for_model`
-        (``MinViableGroup`` for ``thinkingmachines/Inkling`` models, ``FailFast``
-        otherwise).  Explicit values — ``False``, ``True``, or a strategy
-        instance — win over the model default.
+        .. deprecated::
+            Will be removed in 0.9.0.  Rollout strategies belong to each
+            :class:`~tinker_cookbook.rl.types.EnvGroupBuilder`
+            (``rollout_strategy()``); for the model default, use
+            :func:`~tinker_cookbook.rl.rollout_presets.default_rollout_strategy_for_model`.
         """
-        if self.rollout_error_tolerance is None:
-            return default_rollout_strategy_for_model(self.model_name)
-        return rollout_strategy_from_config(self.rollout_error_tolerance)
+        warn_deprecated(
+            "Config.effective_rollout_strategy",
+            removal_version="0.9.0",
+            message="Use default_rollout_strategy_for_model(model_name).",
+        )
+        return _default_rollout_strategy(self)
+
+
+# TODO(remove in 0.9.0): drop Config.rollout_error_tolerance and
+# Config.termination. The two helpers below then return the model defaults.
+def _default_rollout_strategy(config: Config) -> RolloutStrategy:
+    """The rollout strategy for env group builders that set none.
+
+    The model default (``MinViableGroup`` for ``thinkingmachines/Inkling``
+    models, ``FailFast`` otherwise), unless the deprecated
+    ``Config.rollout_error_tolerance`` is set.
+    """
+    if config.rollout_error_tolerance is not None:
+        return rollout_strategy_from_config(config.rollout_error_tolerance)
+    return default_rollout_strategy_for_model(config.model_name)
+
+
+def _default_termination(config: Config) -> TerminationRewardPolicy | None:
+    """The termination policy for env group builders that set none.
+
+    The model default (the agentic grade-then-clamp policy for
+    ``thinkingmachines/Inkling`` models, none otherwise), unless the
+    deprecated ``Config.termination`` is set.
+    """
+    if config.termination is not None:
+        return config.termination
+    return default_rollout_config_for_model(config.model_name).termination
+
+
+def _warn_deprecated_rollout_overrides(config: Config) -> None:
+    if config.rollout_error_tolerance is not None:
+        warn_deprecated(
+            "Config.rollout_error_tolerance",
+            removal_version="0.9.0",
+            message=(
+                "Configure rollout_strategy() on your EnvGroupBuilder instead, and set "
+                "Config.catch_group_errors to skip groups that fail."
+            ),
+        )
+    if config.termination is not None:
+        warn_deprecated(
+            "Config.termination",
+            removal_version="0.9.0",
+            message="Configure termination_policy() on your EnvGroupBuilder instead.",
+        )
 
 
 def _resolve_end_batch(max_steps: int | None, num_batches: int, num_epochs: int = 1) -> int:
@@ -1092,7 +1193,7 @@ async def do_sync_training_with_stream_minibatch(
     ml_logger: ml_log.Logger,
     tokenizer: Tokenizer,
     error_counter: RolloutErrorCounter | None = None,
-    strategy: RolloutStrategy | None = None,
+    catch_group_errors: bool = False,
     checkpoint_mgr: checkpoint_utils.CheckpointManager | None = None,
     cost_tracker: CostTracker | None = None,
 ):
@@ -1116,13 +1217,13 @@ async def do_sync_training_with_stream_minibatch(
         evaluators (list[SamplingClientEvaluator]): Evaluators to run
             periodically during training.
         dataset (RLDataset): The RL dataset providing batches of
-            ``EnvGroupBuilder`` instances.
+            ``RolloutLoop`` instances.
         ml_logger (ml_log.Logger): Logger for metrics and W&B integration.
         tokenizer (Tokenizer): Tokenizer for decoding rollout tokens.
         error_counter (RolloutErrorCounter | None): Optional counter for
             tracking rollout errors. Defaults to None.
-        strategy (RolloutStrategy | None): Rollout error handling strategy.
-            Defaults to None.
+        catch_group_errors (bool): Whether a group whose rollout raises is
+            skipped instead of failing the run. Defaults to False.
         checkpoint_mgr (checkpoint_utils.CheckpointManager | None): Manager
             for periodic and rolling checkpoint saves.
         cost_tracker (CostTracker | None): Accumulates per-step token counts
@@ -1169,11 +1270,11 @@ async def do_sync_training_with_stream_minibatch(
                 trajectory_groups_queue: asyncio.Queue[
                     WrappedTrajectoryGroup | _Shutdown | None
                 ] = asyncio.Queue()
-                env_group_builders_P = dataset.get_batch(i_batch)
+                rollout_loops_P = dataset.get_batch(i_batch)
 
                 @trace.scope
                 async def trajectory_group_worker_task(
-                    builder: EnvGroupBuilder, enable_logging: bool
+                    builder: RolloutLoop, enable_logging: bool
                 ) -> None:
                     worker_metrics: dict[str, Any] = {}
                     t_start = time.time()
@@ -1185,23 +1286,24 @@ async def do_sync_training_with_stream_minibatch(
                             temperature=config.temperature,
                             do_remove_constant_reward_groups=False,
                             enable_logging=enable_logging,
-                            strategy=strategy,
-                            termination=config.effective_termination(),
+                            catch_group_errors=catch_group_errors,
                         )
+                    # Ingest error info (safe: same event loop thread). This comes
+                    # before the constant-reward filter, so a filtered group is
+                    # not counted as skipped for a rollout error.
+                    if error_counter is not None:
+                        error_counter.ingest(trajectory_group)
                     trajectory_group = drop_constant_reward_group(
                         trajectory_group, config, cost_tracker, discarded_log, i_batch
                     )
                     worker_metrics["time/trajectory_group_worker_loop/total"] = (
                         time.time() - t_start
                     )
-                    # Ingest error info (safe: same event loop thread)
-                    if error_counter is not None:
-                        error_counter.ingest(trajectory_group)
                     if trajectory_group is not None:
                         trajectory_groups_queue.put_nowait(
                             WrappedTrajectoryGroup(
                                 trajectory_group=trajectory_group,
-                                env_group_builder=builder,
+                                rollout_loop=builder,
                                 sampling_client_step=i_batch,
                                 metrics=worker_metrics,
                             )
@@ -1211,7 +1313,7 @@ async def do_sync_training_with_stream_minibatch(
 
                 # Sample all trajectories asynchronously. If we have multiple minibatches,
                 # then sampling can overlap with training.
-                for i, builder in enumerate(env_group_builders_P):
+                for i, builder in enumerate(rollout_loops_P):
                     asyncio.create_task(
                         trajectory_group_worker_task(
                             builder, enable_logging=i < config.num_groups_to_log
@@ -1248,7 +1350,7 @@ async def do_sync_training_with_stream_minibatch(
                 groups_P=[
                     RolloutSummaryGroup(
                         trajectory_group=group.trajectory_group,
-                        tags=group.env_group_builder.logging_tags(),
+                        tags=group.rollout_loop.logging_tags(),
                         sampling_client_step=group.sampling_client_step,
                     )
                     for group in full_batch_wrapped_trajectory_groups
@@ -1296,7 +1398,7 @@ class WrappedTrajectoryGroup:
 
     Attributes:
         trajectory_group (TrajectoryGroup): The collected trajectory group.
-        env_group_builder (EnvGroupBuilder): The builder that produced this
+        rollout_loop (RolloutLoop): The rollout loop that produced this
             group (used for logging tags).
         sampling_client_step (int): The training step at which the sampling
             client was created for this rollout.
@@ -1305,7 +1407,7 @@ class WrappedTrajectoryGroup:
     """
 
     trajectory_group: TrajectoryGroup
-    env_group_builder: EnvGroupBuilder
+    rollout_loop: RolloutLoop
     # The step that produced this trajectory group.
     sampling_client_step: int
     metrics: dict[str, Any] = chz.field(default_factory=dict)
@@ -1348,7 +1450,7 @@ async def do_async_training(
     ml_logger: ml_log.Logger,
     tokenizer: Tokenizer,
     error_counter: RolloutErrorCounter | None = None,
-    strategy: RolloutStrategy | None = None,
+    catch_group_errors: bool = False,
     checkpoint_mgr: checkpoint_utils.CheckpointManager | None = None,
     cost_tracker: CostTracker | None = None,
 ):
@@ -1357,7 +1459,7 @@ async def do_async_training(
     Launches three concurrent coroutine groups that communicate via async
     queues:
 
-    1. **Dataloader loop** -- feeds ``EnvGroupBuilder`` items into a queue.
+    1. **Dataloader loop** -- feeds ``RolloutLoop`` items into a queue.
     2. **Trajectory worker loops** (one per rollout slot) -- take a
        slot, run a rollout, and push the ``WrappedTrajectoryGroup`` result.
     3. **Training loop** -- trains on batches of completed groups, oldest
@@ -1384,13 +1486,13 @@ async def do_async_training(
         evaluators (list[SamplingClientEvaluator]): Evaluators to run
             periodically during training.
         dataset (RLDataset): The RL dataset providing batches of
-            ``EnvGroupBuilder`` instances.
+            ``RolloutLoop`` instances.
         ml_logger (ml_log.Logger): Logger for metrics and W&B integration.
         tokenizer (Tokenizer): Tokenizer for decoding rollout tokens.
         error_counter (RolloutErrorCounter | None): Optional counter for
             tracking rollout errors. Defaults to None.
-        strategy (RolloutStrategy | None): Rollout error handling strategy.
-            Defaults to None.
+        catch_group_errors (bool): Whether a group whose rollout raises is
+            skipped instead of failing the run. Defaults to False.
         checkpoint_mgr (checkpoint_utils.CheckpointManager | None): Manager
             for periodic and rolling checkpoint saves.
         cost_tracker (CostTracker | None): Accumulates per-step token counts
@@ -1411,7 +1513,7 @@ async def do_async_training(
         return coordinates
 
     # Buffer up to groups_per_batch builders ahead of the rollout workers.
-    env_group_builders_queue = asyncio.Queue[EnvGroupBuilder | _Shutdown](
+    rollout_loops_queue = asyncio.Queue[RolloutLoop | _Shutdown](
         maxsize=config.async_config.groups_per_batch
     )
     trajectory_groups_queue = asyncio.Queue[WrappedTrajectoryGroup | _Shutdown | None]()
@@ -1430,7 +1532,7 @@ async def do_async_training(
 
     # Shutdown coordination when the dataset runs out — cascading sequence:
     # 1. Dataloader exhausts data → enqueues one _Shutdown sentinel per worker into
-    #    env_group_builders_queue.
+    #    rollout_loops_queue.
     # 2. Each trajectory worker receives its _Shutdown sentinel → exits and decrements
     #    worker_alive_counter. The last worker enqueues a _Shutdown into trajectory_groups_queue.
     # 3. Training loop receives _Shutdown from trajectory_groups_queue → trains any remaining
@@ -1522,15 +1624,15 @@ async def do_async_training(
         """Gets the next set of env builders to run"""
         i_batch = start_batch
         while i_batch < end_batch:
-            env_group_builders_P = dataset.get_batch(i_batch)
-            for env_group_builder in env_group_builders_P:
-                await env_group_builders_queue.put(env_group_builder)
+            rollout_loops_P = dataset.get_batch(i_batch)
+            for rollout_loop in rollout_loops_P:
+                await rollout_loops_queue.put(rollout_loop)
             i_batch += 1
 
         # Enqueue shutdown sentinels — one per worker — to cascade the shutdown
         logger.info("[dataloader_loop] No more data, shutting down trajectory group workers")
         for _ in range(num_rollout_workers):
-            await env_group_builders_queue.put(_Shutdown())
+            await rollout_loops_queue.put(_Shutdown())
         logger.info("[dataloader_loop] Terminated")
 
     @trace.scope
@@ -1538,8 +1640,8 @@ async def do_async_training(
         """Generates trajectories for a single env builder"""
         nonlocal num_slots_held
         while True:
-            env_group_builder = await env_group_builders_queue.get()
-            if isinstance(env_group_builder, _Shutdown):
+            rollout_loop = await rollout_loops_queue.get()
+            if isinstance(rollout_loop, _Shutdown):
                 logger.info("[trajectory_group_worker_loop] Received shutdown signal")
                 break
 
@@ -1555,20 +1657,21 @@ async def do_async_training(
             async with trace.scope_span("trajectory_group_worker"):
                 trajectory_group = await do_group_rollout_and_filter_constant_reward(
                     rollout_sampling_client,
-                    env_group_builder,
+                    rollout_loop,
                     max_tokens=config.max_tokens,
                     temperature=config.temperature,
                     do_remove_constant_reward_groups=False,
-                    strategy=strategy,
-                    termination=config.effective_termination(),
+                    catch_group_errors=catch_group_errors,
                 )
+            # Ingest error info (safe: same event loop thread). This comes before
+            # the constant-reward filter, so a filtered group is not counted as
+            # skipped for a rollout error.
+            if error_counter is not None:
+                error_counter.ingest(trajectory_group)
             trajectory_group = drop_constant_reward_group(
                 trajectory_group, config, cost_tracker, discarded_log, sampling_client_step_copy
             )
             worker_metrics["time/trajectory_group_worker_loop/total"] = time.time() - t_start
-            # Ingest error info (safe: same event loop thread)
-            if error_counter is not None:
-                error_counter.ingest(trajectory_group)
             if trajectory_group is None:
                 # Filtered out (e.g. constant reward): it will never be trained.
                 num_slots_held -= 1
@@ -1578,7 +1681,7 @@ async def do_async_training(
                 trajectory_groups_queue.put_nowait(
                     WrappedTrajectoryGroup(
                         trajectory_group=trajectory_group,
-                        env_group_builder=env_group_builder,
+                        rollout_loop=rollout_loop,
                         sampling_client_step=sampling_client_step_copy,
                         metrics=worker_metrics,
                     )
@@ -1685,7 +1788,7 @@ async def do_async_training(
                     groups_P=[
                         RolloutSummaryGroup(
                             trajectory_group=group.trajectory_group,
-                            tags=group.env_group_builder.logging_tags(),
+                            tags=group.rollout_loop.logging_tags(),
                             sampling_client_step=group.sampling_client_step,
                         )
                         for group in full_batch_wrapped_trajectory_groups
@@ -1728,7 +1831,7 @@ async def do_async_training(
                         checkpoint_mgr,
                         kl_reference_client,
                         tokenizer,
-                        [g.env_group_builder for g in wrapped_trajectory_groups],
+                        [g.rollout_loop for g in wrapped_trajectory_groups],
                         [g.trajectory_group for g in wrapped_trajectory_groups],
                         cost_tracker=cost_tracker,
                         sampling_client_reuse=sampling_client_reuse,
@@ -1745,7 +1848,7 @@ async def do_async_training(
                     groups_P=[
                         RolloutSummaryGroup(
                             trajectory_group=group.trajectory_group,
-                            tags=group.env_group_builder.logging_tags(),
+                            tags=group.rollout_loop.logging_tags(),
                             sampling_client_step=group.sampling_client_step,
                         )
                         for group in wrapped_trajectory_groups
@@ -2004,7 +2107,7 @@ async def save_checkpoint_and_get_sampling_client(
 
 @trace.scope
 async def prepare_minibatch(
-    env_group_builders_P: Sequence[EnvGroupBuilder],
+    rollout_loops_P: Sequence[RolloutLoop],
     trajectory_groups_P: list[TrajectoryGroup],
     tokenizer: Tokenizer,
     kl_reference_client: tinker.SamplingClient | None,
@@ -2019,7 +2122,7 @@ async def prepare_minibatch(
     KL penalty against a reference policy.
 
     Args:
-        env_group_builders_P (Sequence[EnvGroupBuilder]): Builders that
+        rollout_loops_P (Sequence[RolloutLoop]): Rollout loops that
             produced each trajectory group (used for logging tags).
         trajectory_groups_P (list[TrajectoryGroup]): Collected trajectory
             groups to convert.
@@ -2043,7 +2146,7 @@ async def prepare_minibatch(
 
     # Compute trajectory metrics
     metrics = {}
-    taglist_P = [env_group_builder.logging_tags() for env_group_builder in env_group_builders_P]
+    taglist_P = [rollout_loop.logging_tags() for rollout_loop in rollout_loops_P]
     metrics.update(compute_trajectory_metrics(trajectory_groups_P, taglist_P))
     usage = rollout_usage(trajectory_groups_P)
 
@@ -2303,7 +2406,7 @@ async def do_train_step_streaming_and_get_sampling_client(
                 continue
 
             data_D, prepare_minibatch_metrics, minibatch_usage = await prepare_minibatch(
-                [g.env_group_builder for g in wrapped_trajectory_groups],
+                [g.rollout_loop for g in wrapped_trajectory_groups],
                 [g.trajectory_group for g in wrapped_trajectory_groups],
                 tokenizer,
                 kl_reference_client,
@@ -2374,7 +2477,7 @@ async def do_train_step_streaming_and_get_sampling_client(
     metrics.update(
         compute_trajectory_metrics(
             [g.trajectory_group for g in all_wrapped_trajectory_groups],
-            [g.env_group_builder.logging_tags() for g in all_wrapped_trajectory_groups],
+            [g.rollout_loop.logging_tags() for g in all_wrapped_trajectory_groups],
         )
     )
     (
@@ -2405,7 +2508,7 @@ async def do_train_step_and_get_sampling_client(
     checkpoint_mgr: checkpoint_utils.CheckpointManager,
     kl_reference_client: tinker.SamplingClient | None,
     tokenizer: Tokenizer,
-    env_group_builders_P: Sequence[EnvGroupBuilder],
+    rollout_loops_P: Sequence[RolloutLoop],
     trajectory_groups_P: list[TrajectoryGroup],
     cost_tracker: CostTracker | None = None,
     sampling_client_reuse: SamplingClientReuse | None = None,
@@ -2425,7 +2528,7 @@ async def do_train_step_and_get_sampling_client(
         kl_reference_client (tinker.SamplingClient | None): Sampling client
             for the KL reference model, or None if KL penalty is disabled.
         tokenizer (Tokenizer): Tokenizer for decoding tokens during logging.
-        env_group_builders_P (Sequence[EnvGroupBuilder]): Builders that
+        rollout_loops_P (Sequence[RolloutLoop]): Rollout loops that
             produced each trajectory group.
         trajectory_groups_P (list[TrajectoryGroup]): Collected trajectory
             groups for this iteration.
@@ -2443,7 +2546,7 @@ async def do_train_step_and_get_sampling_client(
 
     metrics = {}
     data_D, prepare_minibatch_metrics, usage = await prepare_minibatch(
-        env_group_builders_P,
+        rollout_loops_P,
         trajectory_groups_P,
         tokenizer,
         kl_reference_client,
@@ -2508,7 +2611,7 @@ async def do_sync_training(
     ml_logger: ml_log.Logger,
     tokenizer: Tokenizer,
     error_counter: RolloutErrorCounter | None = None,
-    strategy: RolloutStrategy | None = None,
+    catch_group_errors: bool = False,
     checkpoint_mgr: checkpoint_utils.CheckpointManager | None = None,
     cost_tracker: CostTracker | None = None,
 ):
@@ -2532,13 +2635,13 @@ async def do_sync_training(
         evaluators (list[SamplingClientEvaluator]): Evaluators to run
             periodically during training.
         dataset (RLDataset): The RL dataset providing batches of
-            ``EnvGroupBuilder`` instances.
+            ``RolloutLoop`` instances.
         ml_logger (ml_log.Logger): Logger for metrics and W&B integration.
         tokenizer (Tokenizer): Tokenizer for decoding rollout tokens.
         error_counter (RolloutErrorCounter | None): Optional counter for
             tracking rollout errors. Defaults to None.
-        strategy (RolloutStrategy | None): Rollout error handling strategy.
-            Defaults to None.
+        catch_group_errors (bool): Whether a group whose rollout raises is
+            skipped instead of failing the run. Defaults to False.
         checkpoint_mgr (checkpoint_utils.CheckpointManager | None): Manager
             for periodic and rolling checkpoint saves.
         cost_tracker (CostTracker | None): Accumulates per-step token counts
@@ -2572,7 +2675,7 @@ async def do_sync_training(
             )
 
             # Get batch and sample trajectories
-            env_group_builders_P = dataset.get_batch(i_batch)
+            rollout_loops_P = dataset.get_batch(i_batch)
 
             # Initialize logtree trace for this iteration if logging is enabled
             iter_dir = iteration_dir(config.log_path, i_batch)
@@ -2596,10 +2699,9 @@ async def do_sync_training(
                                 temperature=config.temperature,
                                 do_remove_constant_reward_groups=False,
                                 enable_logging=i < config.num_groups_to_log,
-                                strategy=strategy,
-                                termination=config.effective_termination(),
+                                catch_group_errors=catch_group_errors,
                             )
-                            for i, builder in enumerate(env_group_builders_P)
+                            for i, builder in enumerate(rollout_loops_P)
                         ),
                         desc=f"Sampling batch {i_batch}",
                     )
@@ -2612,14 +2714,14 @@ async def do_sync_training(
             # Filter out None results (from errored or fully-failed groups)
             successful = [
                 (builder, tg)
-                for builder, tg in safezip(env_group_builders_P, results_P)
+                for builder, tg in safezip(rollout_loops_P, results_P)
                 if tg is not None
             ]
             batch_skipped = not successful
             if batch_skipped:
                 logger.warning(f"Batch {i_batch}: all groups failed or filtered, skipping batch")
             else:
-                env_group_builders_P = [s[0] for s in successful]
+                rollout_loops_P = [s[0] for s in successful]
                 trajectory_groups_P: list[TrajectoryGroup] = [s[1] for s in successful]
 
                 _maybe_export_rollout_summary_jsonl(
@@ -2630,11 +2732,11 @@ async def do_sync_training(
                     groups_P=[
                         RolloutSummaryGroup(
                             trajectory_group=trajectory_group,
-                            tags=env_group_builder.logging_tags(),
+                            tags=rollout_loop.logging_tags(),
                             sampling_client_step=i_batch,
                         )
-                        for env_group_builder, trajectory_group in safezip(
-                            env_group_builders_P, trajectory_groups_P
+                        for rollout_loop, trajectory_group in safezip(
+                            rollout_loops_P, trajectory_groups_P
                         )
                     ],
                     store=ml_logger.store,
@@ -2657,7 +2759,7 @@ async def do_sync_training(
                     checkpoint_mgr,
                     kl_reference_client,
                     tokenizer,
-                    env_group_builders_P,
+                    rollout_loops_P,
                     trajectory_groups_P,
                     cost_tracker=cost_tracker,
                 )
@@ -2722,9 +2824,10 @@ async def main(
 
     Raises:
         ConfigurationError: If ``kl_penalty_coef > 0`` but
-            ``kl_reference_config`` is not set, or if the loss is
+            ``kl_reference_config`` is not set, if the loss is
             ``stable_reinforce`` with ``kl_penalty_coef > 0`` and
-            ``kl_discount_factor > 0``.
+            ``kl_discount_factor > 0``, or if ``renderer_name`` disagrees with
+            ``dataset_builder.get_renderer_name()``.
 
     Example::
 
@@ -2765,6 +2868,8 @@ async def main(
             "(the AsyncConfig default); set kl_discount_factor=0 or choose another "
             "loss_fn."
         )
+    renderer_name = config.effective_renderer_name()
+    _warn_deprecated_rollout_overrides(config)
     if rollout_executor is not None:
         set_rollout_executor(rollout_executor)
     ml_logger = ml_log.setup_logging(
@@ -2839,13 +2944,13 @@ async def main(
         user_metadata: dict[str, str] = {}
         if wandb_link := ml_logger.get_logger_url():
             user_metadata["wandb_link"] = wandb_link
-        checkpoint_utils.add_renderer_name_to_user_metadata(user_metadata, config.renderer_name)
-        model_info.warn_if_renderer_not_recommended(config.model_name, config.renderer_name)
+        checkpoint_utils.add_renderer_name_to_user_metadata(user_metadata, renderer_name)
+        model_info.warn_if_renderer_not_recommended(config.model_name, renderer_name)
 
         if resume_info:
             # Resuming interrupted training - load optimizer state for proper continuation
             await checkpoint_utils.check_renderer_name_for_checkpoint_async(
-                service_client, resume_info.state_path, config.renderer_name
+                service_client, resume_info.state_path, renderer_name
             )
             training_client = await service_client.create_training_client_from_state_with_optimizer(
                 resume_info.state_path, user_metadata=user_metadata
@@ -2854,7 +2959,7 @@ async def main(
         elif config.load_checkpoint_path:
             # Starting fresh from a checkpoint - load weights only (fresh optimizer)
             await checkpoint_utils.check_renderer_name_for_checkpoint_async(
-                service_client, config.load_checkpoint_path, config.renderer_name
+                service_client, config.load_checkpoint_path, renderer_name
             )
             training_client = await service_client.create_training_client_from_state(
                 config.load_checkpoint_path, user_metadata=user_metadata
@@ -2870,17 +2975,27 @@ async def main(
 
         # Create dataset from thunk
         dataset, maybe_test_dataset = await config.dataset_builder()
-        # Build rollout strategy and error counter from config
-        strategy = config.effective_rollout_strategy()
-        error_counter = RolloutErrorCounter() if strategy.catches_group_errors else None
+        # Env group builders that set no rollout strategy or termination policy
+        # of their own get the model's defaults.
+        default_strategy = _default_rollout_strategy(config)
+        # FailFast is what a builder with no strategy runs anyway, so only a
+        # different default needs filling in.
+        strategy_to_fill = None if default_strategy == FailFast() else default_strategy
+        dataset = with_default_rollout_settings(
+            dataset, strategy=strategy_to_fill, termination=_default_termination(config)
+        )
+        catch_group_errors = config.effective_catch_group_errors()
+        # Always on: a builder's own strategy can record rollout errors even
+        # when group-level errors are not caught.
+        error_counter = RolloutErrorCounter()
 
         evaluators = [evaluator() for evaluator in config.evaluator_builders]
         if maybe_test_dataset is not None:
             evaluators.append(
                 RLTestSetEvaluator(
-                    maybe_test_dataset,
+                    with_default_rollout_settings(maybe_test_dataset, strategy=strategy_to_fill),
                     max_tokens=config.max_tokens,
-                    strategy=strategy,
+                    catch_group_errors=catch_group_errors,
                 )
             )
 
@@ -2931,7 +3046,7 @@ async def main(
             ml_logger=ml_logger,
             tokenizer=tokenizer,
             error_counter=error_counter,
-            strategy=strategy,
+            catch_group_errors=catch_group_errors,
             checkpoint_mgr=checkpoint_mgr,
             cost_tracker=cost_tracker,
         )

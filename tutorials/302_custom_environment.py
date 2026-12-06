@@ -405,7 +405,7 @@ async def _(
         for builder in env_group_builders:
             traj_group = await do_group_rollout_and_filter_constant_reward(
                 sampling_client=sampling_client,
-                env_group_builder=builder,
+                rollout_loop=builder,
                 max_tokens=MAX_TOKENS,
                 temperature=TEMPERATURE,
                 do_remove_constant_reward_groups=True,

@@ -9,10 +9,21 @@ from typing import Any
 
 import pytest
 import tinker
+import torch
 from tinker.lib.public_interfaces.api_future import AwaitableConcurrentFuture
-from tinker.types import SampledSequence, SampleResponse
+from tinker.types import (
+    PromptProvenanceSpan,
+    SampledProvenanceSpan,
+    SampledSequence,
+    SampleResponse,
+)
 
-from tinker_cookbook.completers import TinkerTokenCompleter, TokenCompleter
+from tinker_cookbook.completers import TinkerTokenCompleter, TokenCompleter, TokensWithLogprobs
+from tinker_cookbook.rl.data_processing import assemble_training_data
+from tinker_cookbook.rl.metric_util import compute_trajectory_metrics
+from tinker_cookbook.rl.train import rollout_usage
+from tinker_cookbook.rl.types import Trajectory, TrajectoryGroup, Transition
+from tinker_cookbook.utils.cost_estimation import CostTracker, TokenCostRates, TokenUsage
 
 
 @dataclass
@@ -139,3 +150,146 @@ class TestTinkerTokenCompleterSampleResponseFields:
         assert result.prompt_cache_hit_tokens == cache_hits
         assert result.sequence_id == "seq-0"
         assert result.tokens == [1, 2]
+
+
+class TestTokensWithLogprobsFromSampleResponse:
+    @pytest.mark.parametrize("stop_reason", ["stop", "length"])
+    @pytest.mark.parametrize("cache_hits", [0, 12])
+    def test_copies_all_fields_from_sample_response(
+        self, stop_reason: tinker.StopReason, cache_hits: int
+    ):
+        sequence = SampledSequence(
+            stop_reason=stop_reason,
+            sequence_id="seq-42",
+            _tokens_list=[10, 20, 30],
+            _logprobs_list=[-0.1, -0.2, -0.3],
+        )
+        response = SampleResponse(sequences=[sequence], prompt_cache_hit_tokens=cache_hits)
+
+        result = TokensWithLogprobs.from_sample_response(response)
+
+        assert result.tokens == [10, 20, 30]
+        assert result.maybe_logprobs == [-0.1, -0.2, -0.3]
+        assert result.logprobs == [-0.1, -0.2, -0.3]
+        assert result.stop_reason == stop_reason
+        assert result.sequence_id == "seq-42"
+        assert result.prompt_cache_hit_tokens == cache_hits
+
+    def test_empty_completion_with_empty_logprobs_is_accepted(self):
+        sequence = SampledSequence(
+            stop_reason="stop",
+            sequence_id="seq-empty",
+            _tokens_list=[],
+            _logprobs_list=[],
+        )
+        response = SampleResponse(sequences=[sequence], prompt_cache_hit_tokens=4)
+
+        result = TokensWithLogprobs.from_sample_response(response)
+
+        assert result.tokens == []
+        assert result.logprobs == []
+        assert result.sequence_id == "seq-empty"
+        assert result.prompt_cache_hit_tokens == 4
+
+    def test_missing_sequence_raises(self):
+        response = SampleResponse(sequences=[])
+        with pytest.raises(ValueError, match="Expected a single sampled sequence, got 0"):
+            TokensWithLogprobs.from_sample_response(response)
+
+    def test_multiple_sequences_raises(self):
+        seq = SampledSequence(
+            stop_reason="stop",
+            sequence_id="seq-0",
+            _tokens_list=[1],
+            _logprobs_list=[-0.1],
+        )
+        response = SampleResponse(sequences=[seq, seq])
+        with pytest.raises(ValueError, match="Expected a single sampled sequence, got 2"):
+            TokensWithLogprobs.from_sample_response(response)
+
+    def test_missing_logprobs_raises(self):
+        sequence = SampledSequence(
+            stop_reason="stop",
+            sequence_id="seq-no-lp",
+            _tokens_list=[1, 2],
+            _logprobs_list=None,
+        )
+        response = SampleResponse(sequences=[sequence])
+        with pytest.raises(ValueError, match="logprobs"):
+            TokensWithLogprobs.from_sample_response(response)
+
+    def test_from_sample_response_flows_into_metrics_cost_and_provenance(self):
+        turn1_resp = SampleResponse(
+            sequences=[
+                SampledSequence(
+                    stop_reason="stop",
+                    sequence_id="seq-turn-1",
+                    _tokens_list=[10, 11],
+                    _logprobs_list=[-0.1, -0.2],
+                )
+            ],
+            prompt_cache_hit_tokens=0,
+        )
+        turn2_resp = SampleResponse(
+            sequences=[
+                SampledSequence(
+                    stop_reason="stop",
+                    sequence_id="seq-turn-2",
+                    _tokens_list=[12, 13, 14],
+                    _logprobs_list=[-0.3, -0.4, -0.5],
+                )
+            ],
+            prompt_cache_hit_tokens=6,
+        )
+        transitions = [
+            Transition(
+                ob=tinker.ModelInput.from_ints([1, 2, 3, 4]),
+                ac=TokensWithLogprobs.from_sample_response(turn1_resp),
+                reward=0.0,
+                episode_done=False,
+            ),
+            Transition(
+                ob=tinker.ModelInput.from_ints([1, 2, 3, 4, 10, 11, 5, 6]),
+                ac=TokensWithLogprobs.from_sample_response(turn2_resp),
+                reward=1.0,
+                episode_done=True,
+            ),
+        ]
+        traj = Trajectory(transitions=transitions, final_ob=tinker.ModelInput.empty())
+        group = TrajectoryGroup(trajectories_G=[traj], final_rewards_G=[0.0], metrics_G=[{}])
+
+        traj_metrics = compute_trajectory_metrics([group], [[]])
+        assert traj_metrics["env/all/total_ob_tokens"] == 12
+        assert traj_metrics["env/all/total_cached_ob_tokens"] == 6
+        assert traj_metrics["env/all/total_ac_tokens"] == 5
+
+        usage = rollout_usage([group])
+        assert usage == TokenUsage(sampled=5, prefill_cached=6, prefill_uncached=6)
+
+        rates = TokenCostRates(
+            prefill_usd_per_million=1.0,
+            cached_prefill_usd_per_million=0.2,
+            sample_usd_per_million=2.0,
+            train_usd_per_million=3.0,
+        )
+        step_metrics = CostTracker(rates).record_step(usage)
+        assert step_metrics["tokens/sampled"] == 5
+        assert step_metrics["tokens/prefill_cached"] == 6
+        assert step_metrics["tokens/prefill_uncached"] == 6
+        assert step_metrics["cost/step_usd"] == pytest.approx((6 * 1.0 + 6 * 0.2 + 5 * 2.0) / 1e6)
+
+        data_D, _ = assemble_training_data([group], [torch.tensor([1.0])])
+        assert len(data_D) == 1
+        datum = data_D[0]
+        assert datum.model_input_spans == [
+            PromptProvenanceSpan(sequence_id="seq-turn-1", offset=0, length=4),
+            SampledProvenanceSpan(sequence_id="seq-turn-1", offset=0, length=2),
+            PromptProvenanceSpan(sequence_id="seq-turn-2", offset=6, length=2),
+            SampledProvenanceSpan(sequence_id="seq-turn-2", offset=0, length=2),
+        ]
+        assert datum.loss_fn_input_spans == [
+            PromptProvenanceSpan(sequence_id="seq-turn-1", offset=1, length=3),
+            SampledProvenanceSpan(sequence_id="seq-turn-1", offset=0, length=2),
+            PromptProvenanceSpan(sequence_id="seq-turn-2", offset=6, length=2),
+            SampledProvenanceSpan(sequence_id="seq-turn-2", offset=0, length=3),
+        ]

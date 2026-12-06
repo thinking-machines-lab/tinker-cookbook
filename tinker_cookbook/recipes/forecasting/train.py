@@ -16,6 +16,9 @@ from tinker.types import LossFnType
 
 from tinker_cookbook import checkpoint_utils, cli_utils
 from tinker_cookbook.rl import train
+from tinker_cookbook.rl.rollout_presets import default_rollout_strategy_for_model
+from tinker_cookbook.rl.rollout_settings import with_default_rollout_settings
+from tinker_cookbook.rl.rollout_strategy import FailFast
 from tinker_cookbook.stores.storage import storage_from_uri
 from tinker_cookbook.stores.training_store import TrainingRunStore
 
@@ -77,6 +80,20 @@ async def _validation_dataset(builder: ProphetArenaRLDatasetBuilder) -> Forecast
     return validation_dataset
 
 
+def _forecast_evaluator(
+    validation_dataset: ForecastRLDataset, *, model_name: str, max_tokens: int
+) -> ForecastEvaluator:
+    """Validation evaluator that rolls out with the model's default strategy, as training does."""
+    strategy = default_rollout_strategy_for_model(model_name)
+    return ForecastEvaluator(
+        with_default_rollout_settings(
+            validation_dataset, strategy=None if strategy == FailFast() else strategy
+        ),
+        max_tokens=max_tokens,
+        catch_group_errors=strategy.catches_group_errors,
+    )
+
+
 async def _evaluate_final_checkpoint(
     train_config: train.Config,
     dataset_builder: ProphetArenaRLDatasetBuilder,
@@ -99,10 +116,10 @@ async def _evaluate_final_checkpoint(
         return
 
     validation_dataset = await _validation_dataset(dataset_builder)
-    evaluator = ForecastEvaluator(
+    evaluator = _forecast_evaluator(
         validation_dataset,
+        model_name=train_config.model_name,
         max_tokens=train_config.max_tokens,
-        strategy=train_config.effective_rollout_strategy(),
     )
     sampling_client = (
         tinker.ServiceClient(base_url=train_config.base_url)
@@ -174,12 +191,11 @@ async def cli_main(cfg: Config) -> None:
         kl_penalty_coef=0.0,
         compute_post_kl=False,
     )
-    strategy = train_config.effective_rollout_strategy()
     train_config = chz.replace(
         train_config,
         evaluator_builders=[
-            lambda: ForecastEvaluator(
-                validation_dataset, max_tokens=cfg.max_tokens, strategy=strategy
+            lambda: _forecast_evaluator(
+                validation_dataset, model_name=cfg.model_name, max_tokens=cfg.max_tokens
             )
         ],
     )

@@ -338,7 +338,7 @@ def test_streaming_step_sums_the_usage_of_its_minibatches(monkeypatch):
         queue.put_nowait(
             SimpleNamespace(
                 trajectory_group=f"group{i}",
-                env_group_builder=SimpleNamespace(logging_tags=lambda: []),
+                rollout_loop=SimpleNamespace(logging_tags=lambda: []),
                 sampling_client_step=0,
                 metrics={},
             )

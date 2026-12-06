@@ -42,14 +42,16 @@ def download(*, tinker_path: str, output_dir: str, base_url: str | None = None) 
       age-encrypted export keep their ``.age`` suffix; decrypt them with
       ``age -d`` before you use them.
     - ``tinker://<run_id>/weights/<name>``, as returned by
-      ``TrainingClient.save_state()``: the checkpoint is loaded into a new
+      ``TrainingClient.save_state()``, or
+      ``tinker://<run_id>/sampler_weights/<name>``, as returned by
+      ``TrainingClient.save_weights_for_sampler()``: the checkpoint is loaded into a new
       training run and saved with ``save_weights_external()``, encrypted to a
       key generated for this download. The files are downloaded and decrypted,
       and then the export is deleted. This starts a training session on the
       checkpoint's base model.
 
-    Sampler checkpoints (``tinker://<run_id>/sampler_weights/<name>``) cannot
-    be downloaded. Save a training checkpoint or external weights instead.
+    Prefer a ``weights/`` or ``sampler_weights/`` path: its export is encrypted
+    to a key that never leaves this process, and is decrypted and deleted for you.
 
     File paths are validated before they are written (rejects path traversal).
 
@@ -72,19 +74,13 @@ def download(*, tinker_path: str, output_dir: str, base_url: str | None = None) 
 
         from tinker_cookbook import weights
 
-        tinker_path = training_client.save_weights_external("final").result().path
+        tinker_path = training_client.save_weights_for_sampler("final").result().path
         adapter_dir = weights.download(tinker_path=tinker_path, output_dir="./adapter")
     """
     try:
         parsed_path = tinker.ParsedCheckpointTinkerPath.from_tinker_path(tinker_path)
     except ValueError as e:
         raise WeightsDownloadError(f"Invalid tinker path: {tinker_path!r}") from e
-    if parsed_path.checkpoint_type == "sampler":
-        raise WeightsDownloadError(
-            f"Sampler checkpoints cannot be downloaded: {tinker_path!r}. Download a training "
-            "checkpoint (tinker://<run_id>/weights/<name>) or external weights saved with "
-            "TrainingClient.save_weights_external() instead."
-        )
 
     kwargs: dict = {}
     if base_url is not None:
@@ -104,7 +100,7 @@ def download(*, tinker_path: str, output_dir: str, base_url: str | None = None) 
         if parsed_path.checkpoint_type == "external":
             _download_external_weights(rc, tinker_path, out)
         else:
-            _download_training_weights(sc, rc, tinker_path, out)
+            _download_through_export(sc, rc, tinker_path, out)
         status = "success"
     finally:
         try:
@@ -114,10 +110,10 @@ def download(*, tinker_path: str, output_dir: str, base_url: str | None = None) 
     return output_dir
 
 
-def _download_training_weights(
+def _download_through_export(
     sc: tinker.ServiceClient, rc: RestClient, tinker_path: str, output_dir: Path
 ) -> None:
-    """Download a training checkpoint through a temporary external weights export.
+    """Download a training or sampler checkpoint through a temporary external weights export.
 
     ``save_weights_external()`` needs a training client, so the checkpoint is
     loaded into a new training run.
