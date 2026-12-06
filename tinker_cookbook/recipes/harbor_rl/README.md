@@ -4,7 +4,7 @@ RL training on Harbor formatted tasks (e.g., Terminal Bench 2.0) with sandboxed 
 
 ## Train through a Harbor server
 
-Run these commands from the cookbook root with Python 3.12+. The training loop process and Harbor server can share a virtual environment. If you run them separately, the server needs access to the tasks at the same absolute paths as the training loop. Claude Code runs in a Modal sandbox by default; set `harbor_environment` to run it in another Harbor environment (see below).
+Run these commands from the cookbook root with Python 3.12+. The training loop process and Harbor server can share a virtual environment. If you run them separately, the server needs access to the tasks at the same absolute paths as the training loop.
 
 **Training loop setup**
 
@@ -51,10 +51,16 @@ To see two concurrent jobs share a relay session, set `groups_per_batch=2`.
 The training loop joins Harbor rewards to Tinker's sampled tokens and log probabilities
 by rollout ID. Captures are stored under `<log_path>/capture`.
 
-Harbor runs each rollout in a Modal sandbox by default. To use another Harbor environment
-type, install it on the Harbor server in terminal 2 (for example
-`uv pip install 'harbor[daytona]>=0.26.0'` plus that provider's credentials) and pass
-`harbor_environment`, for example `harbor_environment=daytona`, to the training command.
+By default, Harbor runs each rollout in a Modal sandbox, where the open-source
+[`pi`](https://github.com/earendil-works/pi) agent works on the task and samples every
+model turn from your Tinker model. Two options on the training command change this:
+
+- `harbor_agent` selects the Harbor agent, for example `harbor_agent=claude-code`. The agent
+  must support the Anthropic Messages API and a `max_turns` argument; Harbor rejects the job
+  otherwise.
+- `harbor_environment` selects the Harbor environment type, for example
+  `harbor_environment=daytona`. Install it on the Harbor server in terminal 2 first (for
+  example `uv pip install 'harbor[daytona]>=0.26.0'` plus that provider's credentials).
 
 With `harbor_server_url` set, the Harbor server runs the sandboxes, the agent's tools and
 the grader. `sandbox_timeout`, `command_timeout`, `grader_timeout`, `max_trajectory_tokens`,
