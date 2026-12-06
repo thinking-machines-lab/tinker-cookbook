@@ -10,6 +10,8 @@ import pytest
 
 pytest.importorskip("websockets")
 
+from websockets.asyncio.server import ServerConnection, serve
+
 from tinker_cookbook.recipes.harbor_rl import connector as connector_module
 from tinker_cookbook.recipes.harbor_rl.connector import (
     Connector,
@@ -70,6 +72,32 @@ async def test_forwarding_failure_is_logged_with_its_rollout_and_request_ids(
     assert record.levelno == logging.WARNING
     assert record.getMessage() == "Proxy forwarding failed for rollout rollout-1 request req-1"
     assert record.exc_info is not None and isinstance(record.exc_info[1], error_type)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api_version", ["2099-01-01", None])
+async def test_relay_handshake_carries_the_api_version_only_when_one_is_set(
+    api_version: str | None,
+) -> None:
+    api_versions: list[str | None] = []
+
+    async def relay(connection: ServerConnection) -> None:
+        assert connection.request is not None
+        api_versions.append(connection.request.headers.get("Harbor-API-Version"))
+        await connection.wait_closed()
+
+    async with serve(relay, "127.0.0.1", 0) as server:
+        port = next(iter(server.sockets)).getsockname()[1]
+        connector = Connector(
+            f"http://127.0.0.1:{port}", "http://proxy.test", api_version=api_version
+        )
+        connection = asyncio.create_task(connector.run())
+        await asyncio.wait_for(connector.ready.wait(), 5)
+        connection.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await connection
+
+    assert api_versions == [api_version]
 
 
 @pytest.mark.asyncio

@@ -26,7 +26,6 @@ from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 logger = logging.getLogger(__name__)
-HARBOR_API_VERSION = "2026-10-30"
 MAX_REQUEST_BYTES = 16 * 1024 * 1024
 MAX_REQUESTS = 8092
 IDLE_TIMEOUT = 1800
@@ -190,6 +189,7 @@ class Connector:
         *,
         session_id: str | None = None,
         api_key: str | None = None,
+        api_version: str | None = None,
     ) -> None:
         if session_id is None:
             session_id = str(uuid4())
@@ -211,11 +211,15 @@ class Connector:
         if not path.endswith("/r") and "/r/" not in path:
             self.proxy_url += "/r"
         self.api_key = api_key
+        # Sent as Harbor-API-Version; without it the relay assumes its own version.
+        self.api_version = api_version
         self.ready = asyncio.Event()
 
     async def run(self) -> None:
         """Run until cancelled; reconnect without replaying requests."""
-        headers = {"Harbor-API-Version": HARBOR_API_VERSION}
+        headers: dict[str, str] = {}
+        if self.api_version is not None:
+            headers["Harbor-API-Version"] = self.api_version
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
         async with httpx.AsyncClient(

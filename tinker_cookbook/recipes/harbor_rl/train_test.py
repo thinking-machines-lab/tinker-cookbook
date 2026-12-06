@@ -4,6 +4,7 @@ import sys
 import types
 from collections.abc import Awaitable, Callable
 from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, Mock
@@ -784,6 +785,37 @@ def _install_fake_harbor(
     monkeypatch.setattr(asyncio, "sleep", lambda _delay: orig_sleep(0))
     sampler = Mock(sample=AsyncMock(return_value=_sample_response([7], "seq")))
     return TinkerTokenCompleter(sampler, max_tokens=8)
+
+
+@pytest.mark.asyncio
+async def test_relay_connection_sends_the_installed_harbor_api_version(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    pytest.importorskip("websockets")
+    from websockets.asyncio.server import ServerConnection, serve
+
+    constants = types.ModuleType("harbor.constants")
+    monkeypatch.setattr(constants, "HARBOR_API_VERSION", "2099-01-01", raising=False)
+    monkeypatch.setitem(sys.modules, "harbor.constants", constants)
+    monkeypatch.setattr(harbor_train, "get_tokenizer", Mock())
+    monkeypatch.setattr(harbor_train, "get_renderer", Mock())
+    api_versions: list[str | None] = []
+
+    async def relay(connection: ServerConnection) -> None:
+        assert connection.request is not None
+        api_versions.append(connection.request.headers.get("Harbor-API-Version"))
+        await connection.wait_closed()
+
+    session = RelaySession(TinkerTokenCompleter(Mock(), max_tokens=8))
+    async with serve(relay, "127.0.0.1", 0) as server:
+        port = next(iter(server.sockets)).getsockname()[1]
+        group = replace(_relay_group(tmp_path), harbor_server_url=f"http://127.0.0.1:{port}")
+        serving = asyncio.create_task(harbor_train._serve_session(session, group))
+        await asyncio.wait_for(session.ready.wait(), 5)
+        session.finished.set()
+        await serving
+
+    assert api_versions == ["2099-01-01"]
 
 
 def _relay_group(tmp_path: Path) -> HarborRelayGroupBuilder:
