@@ -101,6 +101,37 @@ class CLIConfig:
     max_steps: int | None = None
 
 
+# With harbor_server_url, the Harbor server runs the sandboxes, the agent's tools and
+# context, and the grader, so the training loop has nowhere to apply these options.
+_DIRECT_MODE_OPTIONS = (
+    "sandbox_timeout",
+    "command_timeout",
+    "grader_timeout",
+    "max_trajectory_tokens",
+    "max_generation_tokens",
+    "context_overflow_reward",
+)
+
+
+def _reject_direct_mode_options(
+    cli_config: CLIConfig, sandbox_factory: SandboxFactory | None
+) -> None:
+    defaults = CLIConfig()
+    unsupported = [
+        name
+        for name in _DIRECT_MODE_OPTIONS
+        if getattr(cli_config, name) != getattr(defaults, name)
+    ]
+    if sandbox_factory is not None:
+        unsupported.append("sandbox_factory")
+    if unsupported:
+        raise ValueError(
+            f"{', '.join(unsupported)} cannot be set together with harbor_server_url: the "
+            "Harbor server runs the sandboxes, tools and grading. Remove these options, or "
+            "unset harbor_server_url to run sandboxes from the training loop."
+        )
+
+
 async def cli_main(
     cli_config: CLIConfig,
     tasks: list[HarborTask],
@@ -128,6 +159,7 @@ async def cli_main(
 
     dataset_builder: RLDatasetBuilder
     if cli_config.harbor_server_url:
+        _reject_direct_mode_options(cli_config, sandbox_factory)
         dataset_builder = HarborRelayDatasetBuilder(
             tasks=tasks,
             batch_size=cli_config.groups_per_batch,
