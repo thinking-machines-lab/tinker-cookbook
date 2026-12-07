@@ -90,6 +90,8 @@ class CLIConfig:
 
     # Service configuration
     harbor_server_url: str | None = None
+    # Harbor environment type that jobs submitted to harbor_server_url run in.
+    harbor_environment: str = "modal"
     base_url: str | None = None
     behavior_if_log_dir_exists: cli_utils.LogdirBehavior = "ask"
 
@@ -166,10 +168,17 @@ async def cli_main(
             group_size=cli_config.group_size,
             model_name=cli_config.model_name,
             harbor_server_url=cli_config.harbor_server_url,
+            harbor_environment=cli_config.harbor_environment,
             renderer_name=renderer_name,
             max_turns=cli_config.max_turns,
         )
     else:
+        if cli_config.harbor_environment != CLIConfig().harbor_environment:
+            raise ValueError(
+                "harbor_environment only applies together with harbor_server_url. Without a "
+                "Harbor server, pass a sandbox_factory to cli_main() to change the sandbox "
+                "backend."
+            )
         dataset_builder = HarborDatasetBuilder(
             tasks=tasks,
             batch_size=cli_config.groups_per_batch,
@@ -308,6 +317,7 @@ class HarborRelayGroupBuilder(RolloutLoop):
     max_turns: int
     group_size: int
     harbor_server_url: str
+    harbor_environment: str = "modal"
 
     @asynccontextmanager
     async def _session(self, policy: TinkerTokenCompleter) -> AsyncIterator[RelaySession]:
@@ -368,6 +378,7 @@ class HarborRelayDatasetBuilder(RLDatasetBuilder):
     group_size: int
     model_name: str
     harbor_server_url: str
+    harbor_environment: str = "modal"
     renderer_name: str | None = None
     max_turns: int = 10
 
@@ -380,6 +391,7 @@ class HarborRelayDatasetBuilder(RLDatasetBuilder):
                 max_turns=self.max_turns,
                 group_size=group_size,
                 harbor_server_url=self.harbor_server_url,
+                harbor_environment=self.harbor_environment,
             )
             for task in self.tasks
         ]
@@ -439,7 +451,7 @@ async def _run_job(
                     "kwargs": {"max_turns": group.max_turns},
                 }
             ],
-            "environment": {"type": "modal", "delete": True},
+            "environment": {"type": group.harbor_environment, "delete": True},
             "n_attempts": group.group_size,
             "n_concurrent_trials": group.group_size,
             "retry": {"max_retries": 0},

@@ -723,6 +723,7 @@ class _FakeHarborJob:
         self.summaries = summaries
         self.poll = poll
         self.cancel_error = cancel_error
+        self.submitted: list[dict[str, Any]] = []
         self.cancelled: list[str] = []
         self.sessions: list[RelaySession] = []
         self.jobs = self.rollouts = self
@@ -736,7 +737,8 @@ class _FakeHarborJob:
     async def submit(
         self, payload: dict[str, Any], *, relay_inference: bool, session_id: str
     ) -> types.SimpleNamespace:
-        del payload, relay_inference, session_id
+        del relay_inference, session_id
+        self.submitted.append(payload)
         return types.SimpleNamespace(job_id="job-1")
 
     async def get(self, job_id: str) -> types.SimpleNamespace:
@@ -967,3 +969,61 @@ async def test_direct_mode_options_apply_without_a_harbor_server_and_relay_defau
     } == _DIRECT_MODE_OVERRIDES
     assert direct_builder.sandbox_factory is default_sandbox_factory
     assert isinstance(relay_call.args[0].dataset_builder, HarborRelayDatasetBuilder)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("cli_overrides", "environment"),
+    [({}, "modal"), ({"harbor_environment": "daytona"}, "daytona")],
+)
+async def test_harbor_environment_reaches_the_submitted_job(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    cli_overrides: dict[str, str],
+    environment: str,
+) -> None:
+    main = AsyncMock()
+    monkeypatch.setattr(harbor_train, "main", main)
+    monkeypatch.setattr(
+        "tinker_cookbook.capture.store.capture_to_store", lambda *a, **kw: nullcontext()
+    )
+    task = HarborTask(task_name="task-0", instruction="Solve it", task_dir=tmp_path)
+
+    await cli_main(
+        chz.replace(_relay_cli_config(tmp_path), group_size=2, **cli_overrides), tasks=[task]
+    )
+    (call,) = main.await_args_list
+    train_dataset, eval_dataset = await call.args[0].dataset_builder()
+    assert eval_dataset is not None
+
+    async def poll() -> str:
+        return "finished"
+
+    for dataset, group_size in [(train_dataset, 2), (eval_dataset, 1)]:
+        harbor = _FakeHarborJob(_summaries([1.0] * group_size), poll)
+        policy = _install_fake_harbor(monkeypatch, harbor)
+        (group,) = dataset.get_batch(0)
+        async with _relay_sessions():
+            await group.run(policy)
+        (payload,) = harbor.submitted
+        assert payload["environment"] == {"type": environment, "delete": True}
+        assert payload["n_attempts"] == group_size
+
+
+@pytest.mark.asyncio
+async def test_harbor_environment_requires_a_harbor_server(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    main = AsyncMock()
+    monkeypatch.setattr(harbor_train, "main", main)
+    task = HarborTask(task_name="task-0", instruction="Solve it", task_dir=tmp_path)
+    direct_config = chz.replace(
+        _relay_cli_config(tmp_path), harbor_server_url=None, harbor_environment="daytona"
+    )
+
+    with pytest.raises(
+        ValueError, match=r"^harbor_environment only applies together with harbor_server_url"
+    ):
+        await cli_main(direct_config, tasks=[task])
+
+    main.assert_not_awaited()

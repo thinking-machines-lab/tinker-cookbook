@@ -4,7 +4,7 @@ RL training on Harbor formatted tasks (e.g., Terminal Bench 2.0) with sandboxed 
 
 ## Train through a Harbor server
 
-Run these commands from the cookbook root with Python 3.12+. The training loop process and Harbor server can share a virtual environment. If you run them separately, the server needs access to the tasks at the same absolute paths as the training loop. Claude Code runs in a Modal sandbox.
+Run these commands from the cookbook root with Python 3.12+. The training loop process and Harbor server can share a virtual environment. If you run them separately, the server needs access to the tasks at the same absolute paths as the training loop. Claude Code runs in a Modal sandbox by default; set `harbor_environment` to run it in another Harbor environment (see below).
 
 **Training loop setup**
 
@@ -51,6 +51,11 @@ To see two concurrent jobs share a relay session, set `groups_per_batch=2`.
 The training loop joins Harbor rewards to Tinker's sampled tokens and log probabilities
 by rollout ID. Captures are stored under `<log_path>/capture`.
 
+Harbor runs each rollout in a Modal sandbox by default. To use another Harbor environment
+type, install it on the Harbor server in terminal 2 (for example
+`uv pip install 'harbor[daytona]>=0.26.0'` plus that provider's credentials) and pass
+`harbor_environment`, for example `harbor_environment=daytona`, to the training command.
+
 With `harbor_server_url` set, the Harbor server runs the sandboxes, the agent's tools and
 the grader. `sandbox_timeout`, `command_timeout`, `grader_timeout`, `max_trajectory_tokens`,
 `max_generation_tokens`, `context_overflow_reward` and a custom `sandbox_factory` only apply
@@ -61,7 +66,7 @@ together with `harbor_server_url` raises a `ValueError`.
 sequenceDiagram
     participant L as Training loop
     participant H as Harbor server and relay
-    participant A as Agent in Modal
+    participant A as Agent in sandbox
     participant C as Connector
     participant P as Capture proxy
     participant T as Tinker
