@@ -971,17 +971,10 @@ async def test_direct_mode_options_apply_without_a_harbor_server_and_relay_defau
     assert isinstance(relay_call.args[0].dataset_builder, HarborRelayDatasetBuilder)
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("cli_overrides", "environment"),
-    [({}, "modal"), ({"harbor_environment": "daytona"}, "daytona")],
-)
-async def test_harbor_environment_reaches_the_submitted_job(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    cli_overrides: dict[str, str],
-    environment: str,
-) -> None:
+async def _submitted_jobs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, cli_overrides: dict[str, str]
+) -> list[dict[str, Any]]:
+    """Run one training group and one eval group through cli_main and return their jobs."""
     main = AsyncMock()
     monkeypatch.setattr(harbor_train, "main", main)
     monkeypatch.setattr(
@@ -999,6 +992,7 @@ async def test_harbor_environment_reaches_the_submitted_job(
     async def poll() -> str:
         return "finished"
 
+    payloads = []
     for dataset, group_size in [(train_dataset, 2), (eval_dataset, 1)]:
         harbor = _FakeHarborJob(_summaries([1.0] * group_size), poll)
         policy = _install_fake_harbor(monkeypatch, harbor)
@@ -1006,23 +1000,67 @@ async def test_harbor_environment_reaches_the_submitted_job(
         async with _relay_sessions():
             await group.run(policy)
         (payload,) = harbor.submitted
-        assert payload["environment"] == {"type": environment, "delete": True}
         assert payload["n_attempts"] == group_size
+        payloads.append(payload)
+    return payloads
 
 
 @pytest.mark.asyncio
-async def test_harbor_environment_requires_a_harbor_server(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize(
+    ("cli_overrides", "environment"),
+    [({}, "modal"), ({"harbor_environment": "daytona"}, "daytona")],
+)
+async def test_harbor_environment_reaches_the_submitted_job(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    cli_overrides: dict[str, str],
+    environment: str,
+) -> None:
+    for payload in await _submitted_jobs(monkeypatch, tmp_path, cli_overrides):
+        assert payload["environment"] == {"type": environment, "delete": True}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("cli_overrides", "agent"),
+    [({}, "pi"), ({"harbor_agent": "claude-code"}, "claude-code")],
+)
+async def test_harbor_agent_reaches_the_submitted_job(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    cli_overrides: dict[str, str],
+    agent: str,
+) -> None:
+    config = _relay_cli_config(tmp_path)
+
+    for payload in await _submitted_jobs(monkeypatch, tmp_path, cli_overrides):
+        assert payload["agents"] == [
+            {
+                "name": agent,
+                "model_name": config.model_name,
+                "model_api_format": "anthropic_messages",
+                "skip_model_parsing": True,
+                "kwargs": {"max_turns": config.max_turns},
+            }
+        ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("option", "value"), [("harbor_environment", "daytona"), ("harbor_agent", "claude-code")]
+)
+async def test_harbor_job_options_require_a_harbor_server(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, option: str, value: str
 ) -> None:
     main = AsyncMock()
     monkeypatch.setattr(harbor_train, "main", main)
     task = HarborTask(task_name="task-0", instruction="Solve it", task_dir=tmp_path)
     direct_config = chz.replace(
-        _relay_cli_config(tmp_path), harbor_server_url=None, harbor_environment="daytona"
+        _relay_cli_config(tmp_path), harbor_server_url=None, **{option: value}
     )
 
     with pytest.raises(
-        ValueError, match=r"^harbor_environment only applies together with harbor_server_url"
+        ValueError, match=rf"^{option} only applies together with harbor_server_url"
     ):
         await cli_main(direct_config, tasks=[task])
 

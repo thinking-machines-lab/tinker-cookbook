@@ -92,6 +92,8 @@ class CLIConfig:
     harbor_server_url: str | None = None
     # Harbor environment type that jobs submitted to harbor_server_url run in.
     harbor_environment: str = "modal"
+    # Harbor agent that runs each rollout of those jobs.
+    harbor_agent: str = "pi"
     base_url: str | None = None
     behavior_if_log_dir_exists: cli_utils.LogdirBehavior = "ask"
 
@@ -169,6 +171,7 @@ async def cli_main(
             model_name=cli_config.model_name,
             harbor_server_url=cli_config.harbor_server_url,
             harbor_environment=cli_config.harbor_environment,
+            harbor_agent=cli_config.harbor_agent,
             renderer_name=renderer_name,
             max_turns=cli_config.max_turns,
         )
@@ -178,6 +181,11 @@ async def cli_main(
                 "harbor_environment only applies together with harbor_server_url. Without a "
                 "Harbor server, pass a sandbox_factory to cli_main() to change the sandbox "
                 "backend."
+            )
+        if cli_config.harbor_agent != CLIConfig().harbor_agent:
+            raise ValueError(
+                "harbor_agent only applies together with harbor_server_url. Without a Harbor "
+                "server, the training loop runs its own agent loop."
             )
         dataset_builder = HarborDatasetBuilder(
             tasks=tasks,
@@ -318,6 +326,7 @@ class HarborRelayGroupBuilder(RolloutLoop):
     group_size: int
     harbor_server_url: str
     harbor_environment: str = "modal"
+    harbor_agent: str = "pi"
 
     @asynccontextmanager
     async def _session(self, policy: TinkerTokenCompleter) -> AsyncIterator[RelaySession]:
@@ -379,6 +388,7 @@ class HarborRelayDatasetBuilder(RLDatasetBuilder):
     model_name: str
     harbor_server_url: str
     harbor_environment: str = "modal"
+    harbor_agent: str = "pi"
     renderer_name: str | None = None
     max_turns: int = 10
 
@@ -392,6 +402,7 @@ class HarborRelayDatasetBuilder(RLDatasetBuilder):
                 group_size=group_size,
                 harbor_server_url=self.harbor_server_url,
                 harbor_environment=self.harbor_environment,
+                harbor_agent=self.harbor_agent,
             )
             for task in self.tasks
         ]
@@ -445,8 +456,10 @@ async def _run_job(
             "tasks": [{"path": str(group.task.task_dir.resolve())}],
             "agents": [
                 {
-                    "name": "claude-code",
+                    "name": group.harbor_agent,
                     "model_name": group.model_name,
+                    # pi has no default API format for a relayed endpoint.
+                    "model_api_format": "anthropic_messages",
                     "skip_model_parsing": True,
                     "kwargs": {"max_turns": group.max_turns},
                 }
