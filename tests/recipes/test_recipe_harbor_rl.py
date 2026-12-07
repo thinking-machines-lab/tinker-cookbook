@@ -66,9 +66,11 @@ class _InProcessHarborRelay:
         self.pending: dict[str, asyncio.Future[tuple[int, bytes]]] = {}
         self.jobs: dict[str, _FakeJob] = {}
         self.job_counter = 0
+        self.api_versions: list[str | None] = []
 
     async def handle_ws(self, request: web.Request) -> web.WebSocketResponse:
         session_id = request.query["session_id"]
+        self.api_versions.append(request.headers.get("Harbor-API-Version"))
         ws = web.WebSocketResponse()
         await ws.prepare(request)
         self.sessions[session_id] = ws
@@ -239,6 +241,9 @@ async def test_harbor_rl_relay_async_stable_reinforce(
     harbor_mod = types.ModuleType("harbor")
     monkeypatch.setattr(harbor_mod, "AsyncHarbor", _fake_async_harbor(relay), raising=False)
     monkeypatch.setitem(sys.modules, "harbor", harbor_mod)
+    constants_mod = types.ModuleType("harbor.constants")
+    monkeypatch.setattr(constants_mod, "HARBOR_API_VERSION", "smoke-test", raising=False)
+    monkeypatch.setitem(sys.modules, "harbor.constants", constants_mod)
 
     app = web.Application()
     app.router.add_get("/connect", relay.handle_ws)
@@ -322,6 +327,9 @@ async def test_harbor_rl_relay_async_stable_reinforce(
         await cli_main(cli_config, tasks)
     finally:
         await runner.cleanup()
+
+    # The relay connection announces the installed Harbor client's API version.
+    assert relay.api_versions == ["smoke-test"]
 
     # Verify inflight weight publication with stability info and stable_reinforce with provenance.
     assert len(observed_saves) >= 2

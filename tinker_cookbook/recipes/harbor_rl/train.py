@@ -415,6 +415,8 @@ class HarborRelayDatasetBuilder(RLDatasetBuilder):
 
 
 async def _serve_session(session: RelaySession, group: HarborRelayGroupBuilder) -> None:
+    from harbor.constants import HARBOR_API_VERSION  # pyright: ignore[reportMissingImports]
+
     from tinker_cookbook.capture.proxy.app import ProxyDeps, make_app
     from tinker_cookbook.recipes.harbor_rl.connector import Connector
 
@@ -434,6 +436,8 @@ async def _serve_session(session: RelaySession, group: HarborRelayGroupBuilder) 
             f"http://127.0.0.1:{port}",
             session_id=session.session_id,
             api_key=os.getenv("HARBOR_API_KEY"),
+            # The version AsyncHarbor sends; a Harbor server rejects any other.
+            api_version=HARBOR_API_VERSION,
         )
         async with asyncio.TaskGroup() as tg:
             connection = tg.create_task(connector.run())
