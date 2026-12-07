@@ -2,6 +2,7 @@ import asyncio
 import pickle
 import sys
 import types
+from collections.abc import Awaitable, Callable
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
@@ -691,3 +692,184 @@ async def test_cli_main_renderer_name_reaches_rl_config_through_dataset_builder(
     assert relay_explicit_cfg.effective_renderer_name() == "qwen3_5_disable_thinking"
     assert relay_default_cfg.effective_renderer_name() == "qwen3_5"
     assert direct_cfg.effective_renderer_name() == "qwen3_5_disable_thinking"
+
+
+@pytest.mark.asyncio
+async def test_sample_outside_a_rollout_scope_reports_the_missing_rollout_id() -> None:
+    sampler = Mock(sample=AsyncMock())
+    session = RelaySession(TinkerTokenCompleter(sampler, max_tokens=8))
+
+    with pytest.raises(ValueError, match="Inference request is missing its Harbor rollout ID"):
+        await session.sample(tinker.ModelInput.from_ints([1]), 1, tinker.SamplingParams())
+
+    sampler.sample.assert_not_awaited()
+    assert session.turns == {}
+
+
+class _FakeHarborJob:
+    """Fake Harbor client for one job whose rollouts each sample a turn on the first poll."""
+
+    def __init__(
+        self,
+        summaries: list[Mock],
+        poll: Callable[[], Awaitable[str]],
+        cancel_error: Exception | None = None,
+    ) -> None:
+        self.summaries = summaries
+        self.poll = poll
+        self.cancel_error = cancel_error
+        self.cancelled: list[str] = []
+        self.sessions: list[RelaySession] = []
+        self.jobs = self.rollouts = self
+
+    async def __aenter__(self) -> "_FakeHarborJob":
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        return None
+
+    async def submit(
+        self, payload: dict[str, Any], *, relay_inference: bool, session_id: str
+    ) -> types.SimpleNamespace:
+        del payload, relay_inference, session_id
+        return types.SimpleNamespace(job_id="job-1")
+
+    async def get(self, job_id: str) -> types.SimpleNamespace:
+        del job_id
+        (session,) = self.sessions
+        for summary in self.summaries:
+            if str(summary.id) not in session.turns:
+                with capture(rollout_id=str(summary.id)):
+                    await session.sample(
+                        tinker.ModelInput.from_ints([1]), 1, tinker.SamplingParams()
+                    )
+        return types.SimpleNamespace(state=await self.poll())
+
+    async def cancel(self, job_id: str) -> None:
+        self.cancelled.append(job_id)
+        if self.cancel_error is not None:
+            raise self.cancel_error
+
+    async def list(self, *, job_ids: list[str], page_token: str) -> types.SimpleNamespace:
+        del job_ids
+        # One summary per page, so every caller has to follow next_page_token.
+        index = int(page_token or 0)
+        next_token = str(index + 1) if index + 1 < len(self.summaries) else ""
+        return types.SimpleNamespace(items=[self.summaries[index]], next_page_token=next_token)
+
+
+def _install_fake_harbor(
+    monkeypatch: pytest.MonkeyPatch, harbor: _FakeHarborJob
+) -> TinkerTokenCompleter:
+    """Send relay groups to ``harbor`` and return a policy their rollouts can sample from."""
+
+    async def fake_serve_session(session: RelaySession, group: HarborRelayGroupBuilder) -> None:
+        del group
+        harbor.sessions.append(session)
+        session.ready.set()
+        await session.finished.wait()
+
+    monkeypatch.setattr(harbor_train, "_serve_session", fake_serve_session)
+    harbor_mod = types.ModuleType("harbor")
+    monkeypatch.setattr(harbor_mod, "AsyncHarbor", lambda base_url: harbor, raising=False)
+    monkeypatch.setitem(sys.modules, "harbor", harbor_mod)
+    orig_sleep = asyncio.sleep
+    monkeypatch.setattr(asyncio, "sleep", lambda _delay: orig_sleep(0))
+    sampler = Mock(sample=AsyncMock(return_value=_sample_response([7], "seq")))
+    return TinkerTokenCompleter(sampler, max_tokens=8)
+
+
+def _relay_group(tmp_path: Path) -> HarborRelayGroupBuilder:
+    return HarborRelayGroupBuilder(
+        task=HarborTask(task_name="t", instruction="do it", task_dir=tmp_path),
+        model_name="Qwen/Qwen3.5-4B",
+        renderer_name="qwen3_5",
+        max_turns=2,
+        group_size=2,
+        harbor_server_url="http://127.0.0.1:8390",
+    )
+
+
+def _summaries(rewards: list[float | None]) -> list[Mock]:
+    return [Mock(id=uuid4(), rewards={"reward": reward}, error_type=None) for reward in rewards]
+
+
+@pytest.mark.asyncio
+async def test_incomplete_rollout_discards_the_whole_groups_turns(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    async def poll() -> str:
+        return "finished"
+
+    # The rollout without a reward is listed first, so the complete one is never finished.
+    harbor = _FakeHarborJob(_summaries([None, 1.0]), poll)
+    policy = _install_fake_harbor(monkeypatch, harbor)
+    group = _relay_group(tmp_path)
+
+    async with _relay_sessions():
+        with pytest.raises(ValueError, match="Incomplete Harbor rollout"):
+            await group.run(policy)
+
+    (session,) = harbor.sessions
+    assert session.turns == {}
+    assert harbor.cancelled == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_error", [None, RuntimeError("cancel failed")])
+async def test_poll_failure_cancels_the_job_and_propagates_the_poll_error(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    cancel_error: Exception | None,
+) -> None:
+    async def poll() -> str:
+        raise ConnectionError("harbor unavailable")
+
+    harbor = _FakeHarborJob(_summaries([1.0, 0.0]), poll, cancel_error)
+    policy = _install_fake_harbor(monkeypatch, harbor)
+    group = _relay_group(tmp_path)
+
+    async with _relay_sessions():
+        with pytest.raises(ConnectionError, match="harbor unavailable"):
+            await group.run(policy)
+
+    assert harbor.cancelled == ["job-1"]
+    (session,) = harbor.sessions
+    cancel_failures = [r for r in caplog.records if "Failed to cancel Harbor job" in r.message]
+    if cancel_error is None:
+        assert session.turns == {}
+        assert cancel_failures == []
+    else:
+        (record,) = cancel_failures
+        assert "job-1" in record.message
+        assert record.exc_info is not None and record.exc_info[1] is cancel_error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_error", [None, RuntimeError("cancel failed")])
+async def test_cancelled_group_cancels_the_job_and_stays_cancelled(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, cancel_error: Exception | None
+) -> None:
+    polled = asyncio.Event()
+
+    async def poll() -> str:
+        polled.set()
+        return "running"
+
+    harbor = _FakeHarborJob(_summaries([1.0, 0.0]), poll, cancel_error)
+    policy = _install_fake_harbor(monkeypatch, harbor)
+    group = _relay_group(tmp_path)
+
+    async with _relay_sessions():
+        run = asyncio.create_task(group.run(policy))
+        await polled.wait()
+        (session,) = harbor.sessions
+        assert len(session.turns) == 2
+        run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run
+
+    assert harbor.cancelled == ["job-1"]
+    if cancel_error is None:
+        assert session.turns == {}

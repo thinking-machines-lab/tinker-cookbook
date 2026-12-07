@@ -159,11 +159,14 @@ async def _proxy_error(response: httpx.Response) -> dict[str, object]:
     return fallback
 
 
-async def _committed_sse(pending: asyncio.Task[httpx.Response], path: str) -> AsyncIterator[bytes]:
+async def _committed_sse(
+    pending: asyncio.Task[httpx.Response], request: httpx.Request, path: str
+) -> AsyncIterator[bytes]:
     """The heartbeat already committed HTTP 200 and an uncompressed SSE body."""
     try:
         response = await pending
     except httpx.HTTPError as exc:
+        logger.warning("Proxy forwarding failed for %s", request.url.path, exc_info=True)
         error = {"type": "api_error", "message": f"Proxy forwarding failed ({type(exc).__name__})."}
     else:
         if response.status_code == 200 and _media_type(response) == "text/event-stream":
@@ -332,7 +335,7 @@ class Connector:
             if _requests_sse(request, path) and await self._send_heartbeats(
                 socket, request_id, pending
             ):
-                chunks = _committed_sse(pending, path)
+                chunks = _committed_sse(pending, request, path)
             else:
                 response = await pending
                 headers = [
@@ -387,6 +390,12 @@ class Connector:
                 )
                 await self._proxy_stream(socket, message.request_id, client, request, target.path)
             except (httpx.HTTPError, ValueError) as exc:
+                logger.warning(
+                    "Proxy forwarding failed for rollout %s request %s",
+                    message.rollout_id,
+                    message.request_id,
+                    exc_info=True,
+                )
                 await self._send(
                     socket,
                     message.request_id,
