@@ -18,6 +18,7 @@ import tinker
 from tinker_cookbook.capture import capture
 from tinker_cookbook.completers import TinkerTokenCompleter
 from tinker_cookbook.recipes.harbor_rl import harbor_env
+from tinker_cookbook.recipes.harbor_rl import relay as harbor_relay
 from tinker_cookbook.recipes.harbor_rl import train as harbor_train
 from tinker_cookbook.recipes.harbor_rl.harbor_env import (
     HarborDatasetBuilder,
@@ -25,6 +26,7 @@ from tinker_cookbook.recipes.harbor_rl.harbor_env import (
     default_sandbox_factory,
     hold_out_eval_tasks,
 )
+from tinker_cookbook.recipes.harbor_rl.hub import HARBOR_HUB_URL
 from tinker_cookbook.recipes.harbor_rl.relay import RelayError, RelayKey
 from tinker_cookbook.recipes.harbor_rl.relay_test import (
     _FakeRelay,
@@ -809,3 +811,130 @@ def test_terminal_bench_script_holds_out_num_eval_tasks_for_eval(
     assert cli_config.seed == 7
     assert (len(train_tasks), len(eval_tasks)) == (10 - num_eval_tasks, num_eval_tasks)
     assert (train_tasks, eval_tasks) == hold_out_eval_tasks(tasks, num_eval_tasks)
+
+
+def _hub_cli_config(tmp_path: Path) -> CLIConfig:
+    return chz.replace(_relay_cli_config(tmp_path), harbor_server_url=None, harbor_hub=True)
+
+
+@pytest.mark.asyncio
+async def test_harbor_hub_builds_relay_groups_for_the_hub_api(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("HARBOR_API_KEY", "sk-harbor-test")
+    main = AsyncMock()
+    monkeypatch.setattr(harbor_train, "main", main)
+    monkeypatch.setattr(
+        "tinker_cookbook.capture.store.capture_to_store", lambda *a, **kw: nullcontext()
+    )
+    task = HarborTask(task_name="task-0", instruction="Solve it", task_dir=tmp_path)
+
+    await cli_main(_hub_cli_config(tmp_path), tasks=[task])
+
+    (call,) = main.await_args_list
+    builder = call.args[0].dataset_builder
+    assert isinstance(builder, HarborRelayDatasetBuilder)
+    assert builder.harbor_hub
+    assert builder.harbor_server_url == HARBOR_HUB_URL
+    train_dataset, _ = await builder()
+    (group,) = train_dataset.get_batch(0)
+    assert isinstance(group, HarborRelayGroupBuilder)
+    assert group.harbor_hub
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        (
+            {"harbor_environment": "daytona"},
+            "^harbor_environment cannot be set together with harbor_hub",
+        ),
+        (
+            {"sandbox_timeout": 7200},
+            "^sandbox_timeout cannot be set together with harbor_server_url or harbor_hub",
+        ),
+    ],
+)
+async def test_hub_mode_rejects_options_harbor_decides(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, overrides: dict[str, Any], message: str
+) -> None:
+    monkeypatch.setenv("HARBOR_API_KEY", "sk-harbor-test")
+    main = AsyncMock()
+    monkeypatch.setattr(harbor_train, "main", main)
+    task = HarborTask(task_name="task-0", instruction="Solve it", task_dir=tmp_path)
+
+    with pytest.raises(ValueError, match=message):
+        await cli_main(chz.replace(_hub_cli_config(tmp_path), **overrides), tasks=[task])
+
+    main.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_hub_mode_needs_a_harbor_api_key(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv("HARBOR_API_KEY", raising=False)
+    main = AsyncMock()
+    monkeypatch.setattr(harbor_train, "main", main)
+    task = HarborTask(task_name="task-0", instruction="Solve it", task_dir=tmp_path)
+
+    with pytest.raises(ValueError, match="HARBOR_API_KEY"):
+        await cli_main(_hub_cli_config(tmp_path), tasks=[task])
+
+    main.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_hub_group_registers_its_session_and_submits_the_registry_task(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    async def poll() -> str:
+        return "finished"
+
+    harbor = _FakeHarborJob(_summaries([1.0, 0.0]), poll)
+    policy = _install_fake_harbor(monkeypatch, harbor)
+    registered: list[tuple[str, str]] = []
+    job_clients: list[str] = []
+
+    class _FakeHubSessions:
+        def __init__(self, base_url: str) -> None:
+            self.base_url = base_url
+            self.sessions = self
+
+        async def __aenter__(self) -> "_FakeHubSessions":
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def create(self, session_id: str) -> types.SimpleNamespace:
+            registered.append((self.base_url, session_id))
+            return types.SimpleNamespace(relay_url="https://relay.example/s/abc")
+
+    def hub_job_client(base_url: str) -> _FakeHarborJob:
+        job_clients.append(base_url)
+        return harbor
+
+    monkeypatch.setattr(harbor_relay, "HarborHub", _FakeHubSessions)
+    monkeypatch.setattr(harbor_train, "HarborHub", hub_job_client)
+    group = replace(
+        _relay_group(tmp_path),
+        task=HarborTask(
+            task_name="task-0", instruction="do it", task_dir=tmp_path / "my-org" / "task-0"
+        ),
+        harbor_server_url=HARBOR_HUB_URL,
+        harbor_hub=True,
+    )
+
+    trajectories = await group.run(policy)
+
+    (session_id,) = harbor.session_ids
+    assert registered == [(HARBOR_HUB_URL, session_id)]
+    assert harbor.relay.connectors[session_id].relay_url == "https://relay.example/s/abc"
+    assert job_clients == [HARBOR_HUB_URL]
+    (payload,) = harbor.submitted
+    assert payload["tasks"] == [{"name": "my-org/task-0"}]
+    assert "environment" not in payload
+    assert payload["agents"][0]["name"] == "pi"
+    assert trajectories.final_rewards_G == [1.0, 0.0]

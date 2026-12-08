@@ -1,0 +1,116 @@
+import json
+from collections.abc import Callable
+
+import httpx
+import pytest
+
+from tinker_cookbook.recipes.harbor_rl.hub import HARBOR_HUB_URL, HarborHub
+
+
+def _hub(
+    monkeypatch: pytest.MonkeyPatch, handler: Callable[[httpx.Request], httpx.Response]
+) -> HarborHub:
+    monkeypatch.setenv("HARBOR_API_KEY", "sk-harbor-test")
+    return HarborHub(transport=httpx.MockTransport(handler))
+
+
+@pytest.mark.asyncio
+async def test_relay_job_calls_reach_the_hub_api(monkeypatch: pytest.MonkeyPatch) -> None:
+    requests: list[httpx.Request] = []
+    responses = {
+        "POST /v1/sessions": {
+            "session_id": "session-1",
+            "relay_url": "https://relay.example/s/abc",
+            "session_websocket_url": "wss://relay.example/s/abc/connect",
+        },
+        "POST /v1/jobs/submit": {"job_id": "job-1", "session_id": "session-1"},
+        "GET /v1/jobs/job-1": {"job": {"id": "job-1", "state": "running"}},
+        "POST /v1/jobs/job-1/cancel": {"job": {"id": "job-1", "state": "cancelling"}},
+        "GET /v1/rollouts": {
+            "items": [
+                {"id": "rollout-1", "rewards": {"reward": 1}, "error_type": None},
+                {"id": "rollout-2", "rewards": None, "error_type": "AgentTimeoutError"},
+            ],
+            "total": 2,
+            "next_cursor": None,
+        },
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        path = request.url.path.removeprefix(httpx.URL(HARBOR_HUB_URL).path)
+        return httpx.Response(200, json=responses[f"{request.method} {path}"])
+
+    async with _hub(monkeypatch, handler) as client:
+        session = await client.sessions.create("session-1")
+        job = await client.jobs.submit(
+            {"tasks": [{"name": "org/task"}]}, relay_inference=True, session_id="session-1"
+        )
+        detail = await client.jobs.get(job.job_id)
+        await client.jobs.cancel(job.job_id)
+        page = await client.rollouts.list(job_ids=[job.job_id])
+
+    assert session.relay_url == "https://relay.example/s/abc"
+    assert detail.state == "running"
+    assert [(r.id, r.rewards, r.error_type) for r in page.items] == [
+        ("rollout-1", {"reward": 1.0}, None),
+        ("rollout-2", None, "AgentTimeoutError"),
+    ]
+    assert page.next_page_token == ""
+
+    create, submit, _, cancel, rollouts = requests
+    assert str(create.url) == f"{HARBOR_HUB_URL}/v1/sessions?session_id=session-1"
+    assert json.loads(submit.content) == {
+        "config": {"tasks": [{"name": "org/task"}]},
+        "relay_inference": True,
+        "session_id": "session-1",
+    }
+    assert json.loads(cancel.content) == {"force": True}
+    assert rollouts.url.params["job_ids"] == "job-1"
+    assert "cursor" not in rollouts.url.params
+    for request in requests:
+        assert request.headers["Authorization"] == "Bearer sk-harbor-test"
+        assert request.headers["Harbor-API-Version"].startswith("2026-")
+        assert ("Idempotency-Key" in request.headers) == (request.method == "POST")
+    assert submit.headers["Idempotency-Key"] != cancel.headers["Idempotency-Key"]
+
+
+@pytest.mark.asyncio
+async def test_rollout_pages_follow_the_hub_cursor(monkeypatch: pytest.MonkeyPatch) -> None:
+    cursors: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        cursor = request.url.params.get("cursor")
+        cursors.append(cursor)
+        return httpx.Response(
+            200,
+            json={
+                "items": [{"id": "rollout-2" if cursor else "rollout-1"}],
+                "next_cursor": None if cursor else "page-2",
+            },
+        )
+
+    async with _hub(monkeypatch, handler) as client:
+        first = await client.rollouts.list(job_ids=["job-1"], page_token="")
+        second = await client.rollouts.list(job_ids=["job-1"], page_token=first.next_page_token)
+
+    assert cursors == [None, "page-2"]
+    assert [first.items[0].id, second.items[0].id] == ["rollout-1", "rollout-2"]
+    assert second.next_page_token == ""
+
+
+@pytest.mark.asyncio
+async def test_failed_call_reports_the_status_and_detail(monkeypatch: pytest.MonkeyPatch) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={"detail": "Unknown task org/task"})
+
+    async with _hub(monkeypatch, handler) as client:
+        with pytest.raises(RuntimeError, match=r"POST jobs/submit failed with HTTP 400.*org/task"):
+            await client.jobs.submit({}, relay_inference=True, session_id="session-1")
+
+
+def test_harbor_hub_client_needs_an_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("HARBOR_API_KEY", raising=False)
+
+    with pytest.raises(ValueError, match="HARBOR_API_KEY"):
+        HarborHub()

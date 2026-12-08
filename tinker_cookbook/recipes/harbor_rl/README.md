@@ -2,7 +2,33 @@
 
 RL training on Harbor formatted tasks (e.g., Terminal Bench 2.0) with sandboxed code execution. An agent gets a bash tool inside a sandboxed container, attempts a task, and receives reward based on test results.
 
-## Train through a Harbor server
+## Train through Harbor Hub
+
+[Harbor Hub](https://docs.harborframework.com/hosted-harbor/relay-inference) runs the sandboxes and relays each model turn back to your training loop, so one terminal is enough. Run these commands from the cookbook root with Python 3.12+.
+
+```bash
+uv venv --python 3.12
+source .venv/bin/activate
+uv pip install -e '.[harbor]'
+harbor datasets download terminal-bench@2.0 -o ~/.cache/harbor/tasks/terminal-bench-2.0/
+
+export TINKER_API_KEY="<your-tinker-api-key>"
+export HARBOR_API_KEY="<your-harbor-hub-api-key>"
+python -m tinker_cookbook.recipes.harbor_rl.scripts.train_terminal_bench \
+  harbor_hub=true \
+  model_name=Qwen/Qwen3.5-4B \
+  groups_per_batch=1 group_size=1 max_steps=2
+```
+
+Create the key in [Harbor Hub](https://docs.harborframework.com/hosted-harbor/api-key). Rollouts run
+under that account.
+
+Harbor Hub looks up each task in its registry as `<organization>/<task name>`, the last two
+parts of the downloaded task's path, so the tasks must be published there. Terminal-Bench 2.0
+is. Harbor Hub also chooses the sandbox, so `harbor_environment` does not apply. The rest of
+the next section, from the test settings to the diagram, applies to both setups.
+
+## Train through your own Harbor server
 
 Run these commands from the cookbook root with Python 3.12+. The training loop process and Harbor server can share a virtual environment. If you run them separately, the server needs access to the tasks at the same absolute paths as the training loop.
 
@@ -62,11 +88,11 @@ model turn from your Tinker model. Two options on the training command change th
   `harbor_environment=daytona`. Install it on the Harbor server in terminal 2 first (for
   example `uv pip install 'harbor[daytona]>=0.26.0'` plus that provider's credentials).
 
-With `harbor_server_url` set, the Harbor server runs the sandboxes, the agent's tools and
-the grader. `sandbox_timeout`, `command_timeout`, `grader_timeout`, `max_trajectory_tokens`,
+With `harbor_server_url` or `harbor_hub` set, Harbor runs the sandboxes, the agent's tools
+and the grader. `sandbox_timeout`, `command_timeout`, `grader_timeout`, `max_trajectory_tokens`,
 `max_generation_tokens`, `context_overflow_reward` and a custom `sandbox_factory` only apply
 when you [run without a Harbor server](#run-without-a-harbor-server), so setting any of them
-together with `harbor_server_url` raises a `ValueError`.
+together with either one raises a `ValueError`.
 
 ```mermaid
 sequenceDiagram

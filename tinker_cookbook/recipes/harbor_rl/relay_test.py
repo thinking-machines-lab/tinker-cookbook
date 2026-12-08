@@ -16,6 +16,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from tinker_cookbook.capture import capture
 from tinker_cookbook.capture.proxy.app import ProxyDeps, make_app
 from tinker_cookbook.recipes.harbor_rl import relay as harbor_relay
+from tinker_cookbook.recipes.harbor_rl.hub import HARBOR_HUB_URL
 from tinker_cookbook.recipes.harbor_rl.relay import (
     RelayError,
     RelayKey,
@@ -790,3 +791,57 @@ async def test_relay_connection_sends_the_installed_harbor_api_version(
         await session.close()
 
     assert api_versions == ["2099-01-01"]
+
+
+@pytest.mark.asyncio
+async def test_hub_session_connects_to_the_address_harbor_hub_registers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("websockets")
+    from websockets.asyncio.server import ServerConnection, serve
+
+    _stub_harbor_install(monkeypatch)
+    monkeypatch.setenv("HARBOR_API_KEY", "sk-harbor-test")
+    handshakes: list[tuple[str, str | None, str | None]] = []
+    registered: list[tuple[str, str]] = []
+
+    async def relay(connection: ServerConnection) -> None:
+        assert connection.request is not None
+        headers = connection.request.headers
+        handshakes.append(
+            (
+                connection.request.path,
+                headers.get("Authorization"),
+                headers.get("Harbor-API-Version"),
+            )
+        )
+        await connection.wait_closed()
+
+    async with serve(relay, "127.0.0.1", 0) as server:
+        port = next(iter(server.sockets)).getsockname()[1]
+
+        class _FakeHarborHub:
+            def __init__(self, base_url: str) -> None:
+                self.base_url = base_url
+                self.sessions = self
+
+            async def __aenter__(self) -> "_FakeHarborHub":
+                return self
+
+            async def __aexit__(self, *args: object) -> None:
+                return None
+
+            async def create(self, session_id: str) -> types.SimpleNamespace:
+                registered.append((self.base_url, session_id))
+                return types.SimpleNamespace(relay_url=f"http://127.0.0.1:{port}/s/abc")
+
+        monkeypatch.setattr(harbor_relay, "HarborHub", _FakeHarborHub)
+        key = replace(_key(Mock(), harbor_server_url=HARBOR_HUB_URL), harbor_hub=True)
+        session = RelaySession(key)
+        await session.start()
+        await session.close()
+
+    assert registered == [(HARBOR_HUB_URL, session.session_id)]
+    assert handshakes == [
+        (f"/s/abc/connect?session_id={session.session_id}", "Bearer sk-harbor-test", None)
+    ]

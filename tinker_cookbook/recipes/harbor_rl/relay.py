@@ -23,6 +23,7 @@ from aiohttp import web
 
 from tinker_cookbook.capture import current_scope
 from tinker_cookbook.completers import TokensWithLogprobs
+from tinker_cookbook.recipes.harbor_rl.hub import HarborHub
 from tinker_cookbook.renderers import get_renderer
 from tinker_cookbook.rl.types import Trajectory, Transition
 from tinker_cookbook.tokenizer_utils import get_tokenizer
@@ -55,6 +56,7 @@ class RelayKey:
     harbor_server_url: str
     model_name: str
     renderer_name: str
+    harbor_hub: bool = False
 
 
 class RelaySession:
@@ -73,12 +75,11 @@ class RelaySession:
         Raises ``RelayError`` if the connector fails or does not connect in time. Call
         ``close()`` afterwards either way.
         """
-        from harbor.constants import HARBOR_API_VERSION  # pyright: ignore[reportMissingImports]
-
         from tinker_cookbook.capture.proxy.app import ProxyDeps, make_app
         from tinker_cookbook.recipes.harbor_rl.connector import Connector
 
         key = self.key
+        relay_url, api_version = await self._relay_address()
         renderer = get_renderer(
             key.renderer_name, get_tokenizer(key.model_name), model_name=key.model_name
         )
@@ -87,12 +88,11 @@ class RelaySession:
         await web.TCPSite(self._runner, "127.0.0.1", 0).start()
         port = self._runner.addresses[0][1]
         connector = Connector(
-            key.harbor_server_url,
+            relay_url,
             f"http://127.0.0.1:{port}",
             session_id=self.session_id,
             api_key=os.getenv("HARBOR_API_KEY"),
-            # The version AsyncHarbor sends; a Harbor server rejects any other.
-            api_version=HARBOR_API_VERSION,
+            api_version=api_version,
         )
         running = self._connector = asyncio.create_task(connector.run())
         connected = asyncio.create_task(connector.ready.wait())
@@ -106,6 +106,19 @@ class RelaySession:
             raise self._error("failed to connect")
         if not connector.ready.is_set():
             raise self._error(f"did not connect within {CONNECT_TIMEOUT}s")
+
+    async def _relay_address(self) -> tuple[str, str | None]:
+        """Return the URL the connector attaches to and the API version it sends."""
+        key = self.key
+        if key.harbor_hub:
+            # Harbor Hub's relay is a separate service that only admits registered sessions
+            # and does not read the API version.
+            async with HarborHub(key.harbor_server_url) as client:
+                return (await client.sessions.create(self.session_id)).relay_url, None
+        from harbor.constants import HARBOR_API_VERSION  # pyright: ignore[reportMissingImports]
+
+        # The version AsyncHarbor sends; a Harbor server rejects any other.
+        return key.harbor_server_url, HARBOR_API_VERSION
 
     async def close(self) -> None:
         """Stop the connector, then the proxy. Safe to call again or after a failed start."""
