@@ -6,7 +6,7 @@ Competitive programming problems are a common testbed for RL with LLMs. The rece
 
 ### Sandboxing
 
-Sandboxing is essential for safely executing generated code during training and evaluation. Two sandbox backends are supported:
+Sandboxing is essential for safely executing generated code during training and evaluation. Three sandbox backends are supported:
 
 #### SandboxFusion (Default)
 
@@ -47,6 +47,30 @@ Optional environment variables for Modal:
 
 - `MODAL_POOL_SIZE`: Number of concurrent sandboxes (default: 32)
 - `MODAL_CREATION_RATE_LIMIT`: Max sandboxes created per second (default: 4)
+
+#### boxd (Alternative)
+
+[boxd](https://boxd.sh?ref=tinker-cookbook) runs each grading call in its own isolated cloud VM, without local Docker setup. To use boxd:
+
+1. Install the boxd extra and set your API key:
+```bash
+uv pip install 'tinker-cookbook[boxd] @ git+https://github.com/thinking-machines-lab/tinker-cookbook.git@nightly'
+export BOXD_API_KEY=...
+```
+
+2. Set the sandbox backend in your training command:
+```bash
+python -m tinker_cookbook.recipes.code_rl.train \
+    sandbox_backend=boxd \
+    ...
+```
+
+Each machine grades one solution and is then deleted. New machines install numpy before they join the pool. Because every grading uses a fresh machine, the pool grades at most about `BOXD_CREATION_RATE_LIMIT` solutions per second once it is warm; raise it together with `BOXD_POOL_SIZE` (within your org's machine limit) for large batches. Optional environment variables for boxd:
+
+- `BOXD_POOL_SIZE`: Number of concurrent sandboxes (default: 32)
+- `BOXD_CREATION_RATE_LIMIT`: Max sandbox creations started per second (default: 4)
+- `BOXD_SNAPSHOT`: Snapshot to start grading machines from instead of installing numpy on each one (it must have numpy)
+- `BOXD_ORG`, `BOXD_REGION`: Org and region to create machines in
 
 ### Example command
 
