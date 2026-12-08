@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import random
 import tomllib
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
@@ -81,6 +82,34 @@ def load_harbor_tasks(dataset: str) -> list[HarborTask]:
         )
     tasks.sort(key=lambda t: t.task_name)
     return tasks
+
+
+def hold_out_eval_tasks(
+    tasks: list[HarborTask], num_eval_tasks: int
+) -> tuple[list[HarborTask], list[HarborTask]]:
+    """Split ``tasks`` into ``(train_tasks, eval_tasks)``, holding out ``num_eval_tasks``.
+
+    The held-out tasks are a random draw with a fixed seed, so every run over the same
+    tasks evaluates on the same ones, whatever its training seed. Both lists keep the
+    order of ``tasks``.
+
+    Raises:
+        ValueError: If ``num_eval_tasks`` is negative or leaves no task to train on.
+    """
+    if num_eval_tasks < 0 or (num_eval_tasks > 0 and num_eval_tasks >= len(tasks)):
+        raise ValueError(
+            "num_eval_tasks must be at least 0 and smaller than the number of tasks "
+            f"({len(tasks)}), so that some tasks are left to train on; got {num_eval_tasks}"
+        )
+    held_out = set(random.Random(0).sample(range(len(tasks)), num_eval_tasks))
+    train_tasks = [task for i, task in enumerate(tasks) if i not in held_out]
+    eval_tasks = [task for i, task in enumerate(tasks) if i in held_out]
+    return train_tasks, eval_tasks
+
+
+def shuffled_tasks(tasks: list[HarborTask], seed: int) -> list[HarborTask]:
+    """Return a copy of ``tasks`` in a random order fixed by ``seed``."""
+    return random.Random(seed).sample(tasks, len(tasks))
 
 
 def _initial_messages(
@@ -206,12 +235,19 @@ class HarborDataset(RLDataset):
 
 @chz.chz
 class HarborDatasetBuilder(RLDatasetBuilder):
-    """Build an RL dataset over Harbor tasks."""
+    """Build an RL dataset over Harbor tasks.
+
+    Training batches take ``tasks`` in a random order fixed by ``seed``. With
+    ``eval_tasks``, the second dataset rolls out each of them once, in the order given;
+    without, there is no eval dataset.
+    """
 
     tasks: list[HarborTask]
     batch_size: int
     group_size: int
     model_name: str
+    eval_tasks: list[HarborTask] | None = None
+    seed: int = 0
     renderer_name: str | None = None
     max_turns: int = 10
     sandbox_timeout: int = 600
@@ -223,7 +259,9 @@ class HarborDatasetBuilder(RLDatasetBuilder):
     sandbox_factory: SandboxFactory | None = None
     reward_fn: RewardFn | None = None
 
-    def _make_env_group_builders(self, group_size: int) -> list[HarborEnvGroupBuilder]:
+    def _make_env_group_builders(
+        self, tasks: list[HarborTask], group_size: int
+    ) -> list[HarborEnvGroupBuilder]:
         return [
             HarborEnvGroupBuilder(
                 task=task,
@@ -240,16 +278,20 @@ class HarborDatasetBuilder(RLDatasetBuilder):
                 sandbox_factory=self.sandbox_factory,
                 reward_fn=self.reward_fn,
             )
-            for task in self.tasks
+            for task in tasks
         ]
 
     async def __call__(self) -> tuple[RLDataset, RLDataset | None]:
         train_dataset = HarborDataset(
-            env_group_builders=self._make_env_group_builders(self.group_size),
+            env_group_builders=self._make_env_group_builders(
+                shuffled_tasks(self.tasks, self.seed), self.group_size
+            ),
             batch_size=self.batch_size,
         )
+        if not self.eval_tasks:
+            return train_dataset, None
         eval_dataset = HarborDataset(
-            env_group_builders=self._make_env_group_builders(group_size=1),
+            env_group_builders=self._make_env_group_builders(self.eval_tasks, group_size=1),
             batch_size=self.batch_size,
         )
         return train_dataset, eval_dataset

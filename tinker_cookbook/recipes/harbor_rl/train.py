@@ -2,50 +2,32 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
-import os
-from collections import defaultdict
-from collections.abc import AsyncIterator, Iterable
-from contextlib import asynccontextmanager
-from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
-from uuid import UUID, uuid4
+from uuid import UUID
 
 import chz
-import tinker
-from aiohttp import web
 from typing_extensions import override
 
 from tinker_cookbook import cli_utils, model_info
-from tinker_cookbook.capture import current_scope
-from tinker_cookbook.completers import TinkerTokenCompleter, TokenCompleter, TokensWithLogprobs
+from tinker_cookbook.completers import TinkerTokenCompleter, TokenCompleter
 from tinker_cookbook.recipes.harbor_rl.harbor_env import (
     HarborDataset,
     HarborDatasetBuilder,
     HarborTask,
     SandboxFactory,
+    shuffled_tasks,
 )
-from tinker_cookbook.renderers import get_renderer
+from tinker_cookbook.recipes.harbor_rl.relay import RelayKey, RelaySession, relay_pool
 from tinker_cookbook.rl.train import AsyncConfig, Config, main
-from tinker_cookbook.rl.types import (
-    RLDataset,
-    RLDatasetBuilder,
-    RolloutLoop,
-    Trajectory,
-    TrajectoryGroup,
-    Transition,
-)
-from tinker_cookbook.tokenizer_utils import get_tokenizer
+from tinker_cookbook.rl.types import RLDataset, RLDatasetBuilder, RolloutLoop, TrajectoryGroup
 
 if TYPE_CHECKING:
     from harbor import AsyncHarbor  # pyright: ignore[reportMissingImports]
     from harbor.server.models import RolloutSummary  # pyright: ignore[reportMissingImports]
-
-    from tinker_cookbook.capture.proxy.app import SampleResponseLike
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +59,7 @@ class CLIConfig:
     learning_rate: float = 1e-5
     kl_penalty_coef: float = 0.0
     num_substeps: int = 1
+    seed: int = 0  # Random seed for shuffling the training tasks
 
     # Logging / eval / checkpoints
     log_path: str | None = None
@@ -140,7 +123,12 @@ async def cli_main(
     cli_config: CLIConfig,
     tasks: list[HarborTask],
     sandbox_factory: SandboxFactory | None = None,
+    eval_tasks: list[HarborTask] | None = None,
 ) -> None:
+    """Train on ``tasks`` and, every ``eval_every`` steps, evaluate on ``eval_tasks``.
+
+    Without ``eval_tasks`` the run has no periodic evaluation.
+    """
     renderer_name = cli_config.renderer_name or model_info.get_recommended_renderer_name(
         cli_config.model_name
     )
@@ -166,6 +154,8 @@ async def cli_main(
         _reject_direct_mode_options(cli_config, sandbox_factory)
         dataset_builder = HarborRelayDatasetBuilder(
             tasks=tasks,
+            eval_tasks=eval_tasks,
+            seed=cli_config.seed,
             batch_size=cli_config.groups_per_batch,
             group_size=cli_config.group_size,
             model_name=cli_config.model_name,
@@ -189,6 +179,8 @@ async def cli_main(
             )
         dataset_builder = HarborDatasetBuilder(
             tasks=tasks,
+            eval_tasks=eval_tasks,
+            seed=cli_config.seed,
             batch_size=cli_config.groups_per_batch,
             group_size=cli_config.group_size,
             model_name=cli_config.model_name,
@@ -240,79 +232,7 @@ async def cli_main(
         from tinker_cookbook.capture.store import capture_to_store
 
         with capture_to_store(run_name, data_dir=Path(log_path) / "capture"):
-            async with _relay_sessions():
-                await main(config)
-
-
-class RelaySession:
-    """Share one policy sampler and connector across active Harbor jobs."""
-
-    def __init__(self, policy: TinkerTokenCompleter):
-        self.session_id = str(uuid4())
-        self.ready = asyncio.Event()
-        self.finished = asyncio.Event()
-        self.jobs = 0
-        self.policy = policy
-        self.turns: dict[str, list[Transition]] = defaultdict(list)
-
-    async def sample(
-        self, prompt: tinker.ModelInput, num_samples: int, sampling_params: tinker.SamplingParams
-    ) -> SampleResponseLike:
-        rollout_id = current_scope().get("rollout_id")
-        if not isinstance(rollout_id, str):
-            raise ValueError("Inference request is missing its Harbor rollout ID")
-        params = sampling_params.model_copy(
-            update={
-                "max_tokens": min(
-                    sampling_params.max_tokens or self.policy.max_tokens, self.policy.max_tokens
-                ),
-                "temperature": self.policy.temperature,
-            }
-        )
-        response = await self.policy.sampling_client.sample(prompt, num_samples, params)
-        action = TokensWithLogprobs.from_sample_response(response)
-        self.turns[rollout_id].append(Transition(prompt, action, reward=0, episode_done=False))
-        # Pyright cannot match the SDK's cached tokens property to the proxy protocol.
-        return cast("SampleResponseLike", response)
-
-    def finish_rollout(self, rollout: RolloutSummary) -> tuple[Trajectory, float]:
-        """Return the rollout's captured trajectory and Harbor's reward for the episode."""
-        reward = (rollout.rewards or {}).get("reward")
-        turns = self.turns.pop(str(rollout.id), [])
-        if reward is None or not turns:
-            raise ValueError(
-                f"Incomplete Harbor rollout {rollout.id}: error_type={rollout.error_type}, "
-                f"reward_present={reward is not None}, captured_turns={len(turns)}"
-            )
-        turns[-1].episode_done = True
-        logger.info("Harbor rollout %s: reward=%s, samples=%d", rollout.id, reward, len(turns))
-        return Trajectory(turns, final_ob=tinker.ModelInput.empty()), float(reward)
-
-    def discard_rollouts(self, rollouts: Iterable[RolloutSummary]) -> None:
-        """Drop the captured turns of rollouts that will not be trained on."""
-        for rollout in rollouts:
-            self.turns.pop(str(rollout.id), None)
-
-
-@dataclass
-class RelaySessions:
-    connectors: asyncio.TaskGroup
-    active: dict[tuple[tinker.SamplingClient, int, float], RelaySession] = field(
-        default_factory=dict
-    )
-
-
-_relays = ContextVar[RelaySessions]("harbor_relay_sessions")
-
-
-@asynccontextmanager
-async def _relay_sessions() -> AsyncIterator[None]:
-    async with asyncio.TaskGroup() as connectors:
-        token = _relays.set(RelaySessions(connectors))
-        try:
-            yield
-        finally:
-            _relays.reset(token)
+            await main(config)
 
 
 @dataclass(frozen=True)
@@ -328,31 +248,22 @@ class HarborRelayGroupBuilder(RolloutLoop):
     harbor_environment: str = "modal"
     harbor_agent: str = "pi"
 
-    @asynccontextmanager
-    async def _session(self, policy: TinkerTokenCompleter) -> AsyncIterator[RelaySession]:
-        # The training loop wraps the same sampling client in a new completer for each group.
-        key = (policy.sampling_client, policy.max_tokens, policy.temperature)
-        relays = _relays.get()
-        session = relays.active.get(key)
-        if session is None:
-            session = relays.active[key] = RelaySession(policy)
-            relays.connectors.create_task(_serve_session(session, self))
-        session.jobs += 1
-        try:
-            await session.ready.wait()
-            yield session
-        finally:
-            session.jobs -= 1
-            if session.jobs == 0:
-                del relays.active[key]
-                session.finished.set()
-
     @override
     async def run(self, policy: TokenCompleter) -> TrajectoryGroup:
         from harbor import AsyncHarbor  # pyright: ignore[reportMissingImports]
 
+        policy = cast(TinkerTokenCompleter, policy)
+        key = RelayKey(
+            sampling_client=policy.sampling_client,
+            max_tokens=policy.max_tokens,
+            temperature=policy.temperature,
+            harbor_server_url=self.harbor_server_url,
+            model_name=self.model_name,
+            renderer_name=self.renderer_name
+            or model_info.get_recommended_renderer_name(self.model_name),
+        )
         async with (
-            self._session(cast(TinkerTokenCompleter, policy)) as session,
+            relay_pool().acquire(key) as session,
             AsyncHarbor(base_url=self.harbor_server_url) as client,
         ):
             summaries = await _run_job(client, session, self)
@@ -380,19 +291,28 @@ class HarborRelayGroupBuilder(RolloutLoop):
 
 @chz.chz
 class HarborRelayDatasetBuilder(RLDatasetBuilder):
-    """Build an RL dataset whose rollout groups run as Harbor server jobs."""
+    """Build an RL dataset whose rollout groups run as Harbor server jobs.
+
+    Training batches take ``tasks`` in a random order fixed by ``seed``. With
+    ``eval_tasks``, the second dataset runs each of them as a one-rollout job, in the
+    order given; without, there is no eval dataset.
+    """
 
     tasks: list[HarborTask]
     batch_size: int
     group_size: int
     model_name: str
     harbor_server_url: str
+    eval_tasks: list[HarborTask] | None = None
+    seed: int = 0
     harbor_environment: str = "modal"
     harbor_agent: str = "pi"
     renderer_name: str | None = None
     max_turns: int = 10
 
-    def _make_group_builders(self, group_size: int) -> list[HarborRelayGroupBuilder]:
+    def _make_group_builders(
+        self, tasks: list[HarborTask], group_size: int
+    ) -> list[HarborRelayGroupBuilder]:
         return [
             HarborRelayGroupBuilder(
                 task=task,
@@ -404,51 +324,20 @@ class HarborRelayDatasetBuilder(RLDatasetBuilder):
                 harbor_environment=self.harbor_environment,
                 harbor_agent=self.harbor_agent,
             )
-            for task in self.tasks
+            for task in tasks
         ]
 
     async def __call__(self) -> tuple[RLDataset, RLDataset | None]:
-        return (
-            HarborDataset(self._make_group_builders(self.group_size), self.batch_size),
-            HarborDataset(self._make_group_builders(group_size=1), self.batch_size),
+        train_dataset = HarborDataset(
+            self._make_group_builders(shuffled_tasks(self.tasks, self.seed), self.group_size),
+            self.batch_size,
         )
-
-
-async def _serve_session(session: RelaySession, group: HarborRelayGroupBuilder) -> None:
-    from harbor.constants import HARBOR_API_VERSION  # pyright: ignore[reportMissingImports]
-
-    from tinker_cookbook.capture.proxy.app import ProxyDeps, make_app
-    from tinker_cookbook.recipes.harbor_rl.connector import Connector
-
-    renderer = get_renderer(
-        group.renderer_name or model_info.get_recommended_renderer_name(group.model_name),
-        get_tokenizer(group.model_name),
-        model_name=group.model_name,
-    )
-    app = make_app(ProxyDeps(renderer, session, group.model_name))
-    runner = web.AppRunner(app)
-    await runner.setup()
-    try:
-        await web.TCPSite(runner, "127.0.0.1", 0).start()
-        port = runner.addresses[0][1]
-        connector = Connector(
-            group.harbor_server_url,
-            f"http://127.0.0.1:{port}",
-            session_id=session.session_id,
-            api_key=os.getenv("HARBOR_API_KEY"),
-            # The version AsyncHarbor sends; a Harbor server rejects any other.
-            api_version=HARBOR_API_VERSION,
+        if not self.eval_tasks:
+            return train_dataset, None
+        eval_dataset = HarborDataset(
+            self._make_group_builders(self.eval_tasks, group_size=1), self.batch_size
         )
-        async with asyncio.TaskGroup() as tg:
-            connection = tg.create_task(connector.run())
-            try:
-                await asyncio.wait_for(connector.ready.wait(), 30)
-                session.ready.set()
-                await session.finished.wait()
-            finally:
-                connection.cancel()
-    finally:
-        await runner.cleanup()
+        return train_dataset, eval_dataset
 
 
 async def _run_job(
@@ -479,7 +368,7 @@ async def _run_job(
     logger.info("Harbor job %s using relay session %s", job.job_id, session.session_id)
     try:
         while (await client.jobs.get(job.job_id)).state not in {"finished", "cancelled"}:
-            await asyncio.sleep(1)
+            await session.wait(1)
     except BaseException:
         # A failure here must not replace the error or cancellation being handled.
         try:

@@ -107,7 +107,10 @@ def test_programmatic_factory_reaches_runtime_builder(boundary: _Boundary) -> No
     asyncio.run(recipe.cli_main(config, TASKS))
     builder = _captured_builder(boundary)
     assert builder.sandbox_factory is custom_factory
-    assert builder._make_env_group_builders(config.group_size)[0].sandbox_factory is custom_factory
+    assert (
+        builder._make_env_group_builders(TASKS, config.group_size)[0].sandbox_factory
+        is custom_factory
+    )
     boundary.task_loader.assert_not_called()
     boundary.log_dir_check.assert_called_once_with("synthetic-output", behavior_if_exists="ask")
 
@@ -123,14 +126,17 @@ def test_falsey_factory_reaches_runtime_builder(
         asyncio.run(recipe.cli_main(config, TASKS))
     builder = _captured_builder(boundary)
     assert builder.sandbox_factory is FALSEY_FACTORY
-    assert builder._make_env_group_builders(builder.group_size)[0].sandbox_factory is FALSEY_FACTORY
+    assert (
+        builder._make_env_group_builders(TASKS, builder.group_size)[0].sandbox_factory
+        is FALSEY_FACTORY
+    )
 
 
 def test_existing_two_argument_call_keeps_default_backend(boundary: _Boundary) -> None:
     config = recipe.CLIConfig(log_path="synthetic-output")
     asyncio.run(recipe.cli_main(config, TASKS))
     builder = _captured_builder(boundary)
-    runtime_builder = builder._make_env_group_builders(config.group_size)[0]
+    runtime_builder = builder._make_env_group_builders(TASKS, config.group_size)[0]
     assert runtime_builder.sandbox_factory is harbor_env.default_sandbox_factory
 
 
@@ -140,7 +146,10 @@ def test_real_entrypoint_accepts_an_annotated_async_factory(
     _run_entrypoint(monkeypatch, f"sandbox_factory={__name__}:custom_factory")
     builder = _captured_builder(boundary)
     assert builder.sandbox_factory is custom_factory
-    assert builder._make_env_group_builders(builder.group_size)[0].sandbox_factory is custom_factory
+    assert (
+        builder._make_env_group_builders(TASKS, builder.group_size)[0].sandbox_factory
+        is custom_factory
+    )
     boundary.task_loader.assert_called_once_with("terminal-bench-2.0")
     boundary.log_dir_check.assert_called_once_with("synthetic-output", behavior_if_exists="ask")
 
@@ -151,7 +160,7 @@ def test_real_entrypoint_preserves_default_backend(
 ) -> None:
     _run_entrypoint(monkeypatch, *(["sandbox_factory=None"] if explicit_none else []))
     builder = _captured_builder(boundary)
-    runtime_builder = builder._make_env_group_builders(builder.group_size)[0]
+    runtime_builder = builder._make_env_group_builders(TASKS, builder.group_size)[0]
     assert runtime_builder.sandbox_factory is harbor_env.default_sandbox_factory
     boundary.task_loader.assert_called_once_with("terminal-bench-2.0")
 
@@ -241,3 +250,28 @@ def test_noncallable_cli_factory_fails_before_task_or_training_work(
     boundary.renderer_resolver.assert_not_awaited()
     boundary.log_dir_check.assert_not_called()
     boundary.train_main.assert_not_awaited()
+
+
+def test_distillation_builder_shuffles_training_tasks_and_has_no_eval_dataset() -> None:
+    tasks = [
+        harbor_env.HarborTask(f"synthetic-{i:02d}", "complete the task", Path("synthetic-task"))
+        for i in range(20)
+    ]
+    builder = HarborDistillationDatasetBuilder(
+        tasks=tasks,
+        batch_size=len(tasks),
+        group_size=2,
+        model_name="moonshotai/Kimi-K2.6",
+        reward_fn=zero_reward,
+    )
+
+    train_dataset, eval_dataset = asyncio.run(builder())
+
+    assert eval_dataset is None
+    names = []
+    for group in train_dataset.get_batch(0):
+        assert isinstance(group, harbor_env.HarborEnvGroupBuilder)
+        assert group.reward_fn is zero_reward
+        names.append(group.task.task_name)
+    assert sorted(names) == [task.task_name for task in tasks]
+    assert names != [task.task_name for task in tasks]

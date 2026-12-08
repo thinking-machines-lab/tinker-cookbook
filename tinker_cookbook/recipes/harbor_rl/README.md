@@ -41,7 +41,7 @@ export HARBOR_API_KEY="<your-harbor-key>"  # Same value as terminal 2
 python -m tinker_cookbook.recipes.harbor_rl.scripts.train_terminal_bench \
   harbor_server_url=http://127.0.0.1:8390 \
   model_name=Qwen/Qwen3.5-4B \
-  groups_per_batch=1 group_size=1 max_steps=2 eval_every=0
+  groups_per_batch=1 group_size=1 max_steps=2
 ```
 
 This tests the relay with one rollout per round, two rollouts total. For a
@@ -97,6 +97,36 @@ sequenceDiagram
     L->>L: Match rewards to captured turns by rollout ID
     L->>T: Run training update
 ```
+
+## Task order and held-out evaluation
+
+Training takes the tasks in a random order fixed by `seed` (default `0`): the same `seed`
+gives the same batches on every run, and another `seed` gives another order.
+
+No tasks are evaluated during training unless you hold some out. `num_eval_tasks=N` on the
+training command holds `N` Terminal-Bench tasks out of training and evaluates the model on
+them every `eval_every` steps and at the end of training, with one rollout per task:
+
+```bash
+python -m tinker_cookbook.recipes.harbor_rl.scripts.train_terminal_bench \
+  harbor_server_url=http://127.0.0.1:8390 \
+  model_name=Qwen/Qwen3.5-4B \
+  num_eval_tasks=10 eval_every=5
+```
+
+The same tasks are held out on every run, whatever the `seed`, so held-out reward
+(`test/env/all/reward/total`) is comparable between runs. Eval rollouts run the same way as
+training rollouts: as Harbor server jobs with `harbor_server_url`, and in sandboxes created
+by the training loop without it.
+
+To choose the split yourself, pass both lists to `cli_main()` from your own script:
+
+```python
+asyncio.run(cli_main(cli_config, train_tasks, eval_tasks=eval_tasks))
+```
+
+`HarborDatasetBuilder` and `HarborRelayDatasetBuilder` take the same `tasks`, `eval_tasks`
+and `seed`.
 
 ## HarborTask
 Harbor offers a standardized format for SWE/Terminal-Bench style task.

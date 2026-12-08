@@ -2,7 +2,7 @@
 
 Exercises the full training-loop-side Harbor relay stack against Tinker without requiring
 an external Harbor server or Modal sandbox:
-  cli_main -> capture_to_store -> HarborRelayGroupBuilder.run -> _serve_session ->
+  cli_main -> capture_to_store -> HarborRelayGroupBuilder.run -> RelayPool.acquire ->
   Connector (WebSocket) -> capture/proxy (HTTP) -> RelaySession ->
   Tinker SamplingClient (inflight, record_stability_info=True) ->
   assemble_training_data -> forward_backward(loss_fn="stable_reinforce") ->
