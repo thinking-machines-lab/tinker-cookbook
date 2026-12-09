@@ -2,7 +2,10 @@ name: integration-tests
 
 on:
   push:
-    branches: [main]
+    branches: [main, staging]
+  schedule:
+    # tests/integration checks the live Tinker model list, which can change on days without a push.
+    - cron: "0 5 * * *"  # daily at 5am UTC
   workflow_dispatch:
 
 jobs:
@@ -29,7 +32,7 @@ jobs:
           TINKER_API_KEY: ${{ secrets.TINKER_API_KEY }}
 
   weights:
-    if: github.repository == 'thinking-machines-lab/tinker-cookbook'
+    if: github.repository == 'thinking-machines-lab/tinker-cookbook' && github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
@@ -73,7 +76,7 @@ jobs:
 
   # The publish tests share one HF repo, so they run in one job, one run at a time.
   publish:
-    if: github.repository == 'thinking-machines-lab/tinker-cookbook'
+    if: github.repository == 'thinking-machines-lab/tinker-cookbook' && github.event_name != 'schedule'
     runs-on: ubuntu-latest
     # Holds HF_TOKEN, which can write to the test repo; the environment admits only main.
     environment: hf-integration-tests

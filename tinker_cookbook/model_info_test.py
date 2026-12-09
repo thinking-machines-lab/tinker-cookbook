@@ -54,6 +54,29 @@ class TestQwen3_8:
         assert attrs.is_audio_in is False
 
 
+class TestQwen4:
+    """Qwen4 has its own chat format, so it must not get the qwen3_5 renderer."""
+
+    @pytest.mark.parametrize("suffix", ["", ":peft:262144"])
+    def test_qwen4_uses_qwen4_renderers(self, suffix: str):
+        assert get_recommended_renderer_names("Qwen/Qwen4-35B-A3B" + suffix) == [
+            "qwen4_high_reasoning",
+            "qwen4_xhigh_reasoning",
+            "qwen4_low_reasoning",
+            "qwen4_disable_thinking",
+            "qwen4_strip_thinking_history",
+        ]
+
+    def test_qwen4_attributes(self):
+        attrs = get_model_attributes("Qwen/Qwen4-35B-A3B")
+        assert attrs.organization == "Qwen"
+        assert attrs.version_str == "4"
+        assert attrs.size_str == "35B-A3B"
+        assert attrs.is_chat is True
+        assert attrs.is_vl is True
+        assert attrs.is_audio_in is False
+
+
 class TestNemotron3:
     def test_lightning_uses_ultra_format_renderer(self):
         assert (

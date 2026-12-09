@@ -20,6 +20,10 @@
 | `qwen3_8_medium_reasoning` | Qwen3.8 VL | Thinking enabled, reasoning effort medium |
 | `qwen3_8_low_reasoning` | Qwen3.8 VL | Thinking enabled, reasoning effort low |
 | `qwen3_8_disable_thinking` | Qwen3.8 VL | Thinking disabled |
+| `qwen4_high_reasoning` | Qwen4 VL | Thinking enabled, reasoning effort high (default) |
+| `qwen4_xhigh_reasoning` | Qwen4 VL | Thinking enabled, reasoning effort xhigh |
+| `qwen4_low_reasoning` | Qwen4 VL | Thinking enabled, reasoning effort low |
+| `qwen4_disable_thinking` | Qwen4 VL | Thinking disabled |
 | `deepseekv3` | DeepSeek V3 | Defaults to non-thinking |
 | `deepseekv3_thinking` | DeepSeek V3 | Thinking mode |
 | `deepseekv4_1` | DeepSeek V4.1 | Thinking enabled, reasoning effort high (default) |
@@ -116,6 +120,7 @@ register_renderer("my_renderer", my_renderer_factory)
 - `tinker_cookbook/renderers/base.py` — Renderer base class, Message, ContentPart types
 - `tinker_cookbook/renderers/qwen3.py` — Qwen3 renderers
 - `tinker_cookbook/renderers/qwen3_5.py` — Qwen3.5 renderers
+- `tinker_cookbook/renderers/qwen4.py` — Qwen4 renderer
 - `tinker_cookbook/renderers/llama3.py` — Llama3 renderer
 - `tinker_cookbook/renderers/deepseek_v3.py` — DeepSeek renderers
 - `tinker_cookbook/renderers/kimi_k2.py`, `kimi_k26.py`, `kimi_k31_pro.py` — Kimi renderers

@@ -141,6 +141,11 @@ def get_renderer(
             - ``"qwen3_8_medium_reasoning"``: Qwen3.8 with thinking, reasoning effort medium
             - ``"qwen3_8_low_reasoning"``: Qwen3.8 with thinking, reasoning effort low
             - ``"qwen3_8_disable_thinking"``: Qwen3.8 with thinking disabled
+            - ``"qwen4_high_reasoning"``: Qwen4 with thinking (reasoning effort high, the default)
+            - ``"qwen4_xhigh_reasoning"``: Qwen4 with thinking, reasoning effort xhigh
+            - ``"qwen4_low_reasoning"``: Qwen4 with thinking, reasoning effort low
+            - ``"qwen4_disable_thinking"``: Qwen4 with thinking disabled
+            - ``"qwen4_strip_thinking_history"``: Qwen4 with thinking; reasoning before the last user message is dropped (encoder ``preserve_thinking=False``)
             - ``"deepseekv3"``: DeepSeek V3 (defaults to non-thinking mode)
             - ``"deepseekv3_disable_thinking"``: DeepSeek V3 non-thinking (alias)
             - ``"deepseekv3_thinking"``: DeepSeek V3 thinking mode
@@ -255,6 +260,7 @@ def get_renderer(
     )
     from tinker_cookbook.renderers.qwen3_5 import Qwen3_5DisableThinkingRenderer, Qwen3_5Renderer
     from tinker_cookbook.renderers.qwen3_8 import Qwen3_8DisableThinkingRenderer, Qwen3_8Renderer
+    from tinker_cookbook.renderers.qwen4 import Qwen4Renderer
     from tinker_cookbook.renderers.role_colon import RoleColonRenderer
     from tinker_cookbook.renderers.tml_v0 import TmlV0Renderer
 
@@ -293,6 +299,16 @@ def get_renderer(
         )
     elif name == "qwen3_8_disable_thinking":
         renderer = Qwen3_8DisableThinkingRenderer(tokenizer, image_processor=image_processor)
+    elif name == "qwen4_high_reasoning":
+        renderer = Qwen4Renderer(tokenizer, reasoning_effort="high")
+    elif name == "qwen4_xhigh_reasoning":
+        renderer = Qwen4Renderer(tokenizer, reasoning_effort="xhigh")
+    elif name == "qwen4_low_reasoning":
+        renderer = Qwen4Renderer(tokenizer, reasoning_effort="low")
+    elif name == "qwen4_disable_thinking":
+        renderer = Qwen4Renderer(tokenizer, support_thinking=False)
+    elif name == "qwen4_strip_thinking_history":
+        renderer = Qwen4Renderer(tokenizer, strip_thinking_from_history=True)
     elif name == "deepseekv3":
         # Default to non-thinking mode (matches HF template default behavior)
         renderer = DeepSeekV3DisableThinkingRenderer(tokenizer)

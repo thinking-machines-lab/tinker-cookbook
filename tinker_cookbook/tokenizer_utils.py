@@ -102,7 +102,7 @@ class SupportsTmlTokenizer(Protocol):
     tml_tokenizer: TmlTokenizer
 
 
-TmlTokenizerFamily: TypeAlias = Literal["o200k_base_chat", "h200k_base_chat", "kimi_k3"]
+TmlTokenizerFamily: TypeAlias = Literal["o200k_base_chat", "h200k_base_chat", "kimi_k3", "qwen4"]
 
 
 def _tml_tokenizer_family(model_name: str) -> TmlTokenizerFamily | None:
@@ -115,6 +115,9 @@ def _tml_tokenizer_family(model_name: str) -> TmlTokenizerFamily | None:
     # Kimi K3.1-Pro uses the tokenizer of the K3 renderer family.
     if base_model_name.startswith("moonshotai/Kimi-K3.1-Pro"):
         return "kimi_k3"
+    # Qwen4 uses the Qwen3.5 vocabulary, but its tokenizer skips the NFC step.
+    if base_model_name == "Qwen/Qwen4-35B-A3B":
+        return "qwen4"
     return None
 
 
@@ -133,6 +136,8 @@ def _load_tml_tokenizer(family: TmlTokenizerFamily) -> TmlTokenizer:
             return tokenizers.H200kBaseChatTokenizer()
         case "kimi_k3":
             return tokenizers.KimiK3Tokenizer()
+        case "qwen4":
+            return tokenizers.Qwen4Tokenizer()
 
 
 class TmlRenderersTokenizerAdapter:

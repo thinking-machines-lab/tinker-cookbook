@@ -28,6 +28,13 @@ _QWEN3_8 = (
     "qwen3_8_medium_reasoning",
     "qwen3_8_low_reasoning",
 )
+_QWEN4 = (
+    "qwen4_high_reasoning",
+    "qwen4_xhigh_reasoning",
+    "qwen4_low_reasoning",
+    "qwen4_disable_thinking",
+    "qwen4_strip_thinking_history",
+)
 _DEEPSEEKV3 = ("deepseekv3", "deepseekv3_thinking")
 _DEEPSEEKV4_1 = (
     "deepseekv4_1",
@@ -153,6 +160,9 @@ def get_qwen_info() -> dict[str, ModelAttributes]:
         # its chat template adds reasoning-effort instructions and preserves thinking
         # in history by default, so it gets its own qwen3_8 renderer family.
         "Qwen3.8-27B": ModelAttributes(org, "3.8", "27B", True, _QWEN3_8, is_vl=True),
+        # Qwen4 has a new chat format (effort as its own system turn, one tool turn per
+        # result), so it renders through tml-renderers instead of the qwen3_5 renderer.
+        "Qwen4-35B-A3B": ModelAttributes(org, "4", "35B-A3B", True, _QWEN4, is_vl=True),
     }
 
 

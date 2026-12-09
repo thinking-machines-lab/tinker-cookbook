@@ -167,6 +167,7 @@ _LORA_PARAMS_PER_RANK_BY_COMPONENT: dict[str, dict[str, int]] = {
     "Qwen/Qwen3.6-27B": {"mlp": 4_325_376, "attn": 2_965_504, "unembed": 253_440},
     "Qwen/Qwen3.6-35B-A3B": {"mlp": 16_281_600, "attn": 1_013_760, "unembed": 250_368},
     "Qwen/Qwen3.8-27B": {"mlp": 4_325_376, "attn": 2_965_504, "unembed": 253_440},
+    "Qwen/Qwen4-35B-A3B": {"mlp": 16_281_600, "attn": 1_013_760, "unembed": 250_368},
     "deepseek-ai/DeepSeek-V3.1": {"mlp": 94_307_328, "attn": 2_440_000, "unembed": 136_448},
     "deepseek-ai/DeepSeek-V3.1-Base": {"mlp": 94_307_328, "attn": 2_440_000, "unembed": 136_448},
     "deepseek-ai/DeepSeek-V4.1-Flash": {"mlp": 107_673_600, "attn": 1_013_760, "unembed": 134_400},

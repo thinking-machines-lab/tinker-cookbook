@@ -230,6 +230,15 @@ _REFERENCE_PARAMS_PER_RANK: dict[str, dict[tuple[bool, bool, bool], int]] = {
         (False, True, False): 1_013_760,
         (False, False, True): 250_368,
     },
+    "Qwen/Qwen4-35B-A3B": {
+        (True, True, True): 17_545_728,
+        (True, True, False): 17_295_360,
+        (True, False, True): 16_531_968,
+        (True, False, False): 16_281_600,
+        (False, True, True): 1_264_128,
+        (False, True, False): 1_013_760,
+        (False, False, True): 250_368,
+    },
     "deepseek-ai/DeepSeek-V3.1": {
         (True, True, True): 96_883_776,
         (True, True, False): 96_747_328,

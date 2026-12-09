@@ -450,6 +450,7 @@ Never hardcode renderer names. Each model family has specific token formats, and
 |-------------|-------------------|----------------------|-------|
 | Qwen3 | `qwen3` | `qwen3_disable_thinking` | Default is thinking-enabled. `qwen3_instruct` for instruction-only. |
 | Qwen3.5 | `qwen3_5` | `qwen3_5_disable_thinking` | Hybrid attention; also has VL variants. |
+| Qwen4 | `qwen4_high_reasoning` | `qwen4_disable_thinking` | Default reasoning effort is high; `qwen4_xhigh_reasoning`/`qwen4_low_reasoning` select other efforts. Renders through `tml-renderers`, not the `qwen3_5` renderer. |
 | DeepSeek V3 | `deepseekv3_thinking` | `deepseekv3` | Default is non-thinking. Thinking adds `<think>` prefill. |
 | DeepSeek V4.1 | `deepseekv4_1` | `deepseekv4_1_disable_thinking` | Default is thinking, reasoning effort high; `deepseekv4_1_low_reasoning`/`deepseekv4_1_max_reasoning` select other efforts. |
 | Kimi K2.6 | `kimi_k26` | `kimi_k26_disable_thinking` | Vision-capable. |
@@ -505,7 +506,7 @@ else:
     print(f"  Cookbook length: {len(cookbook_tokens)}, HF length: {len(hf_tokens)}")
 ```
 
-**Models rendered by `tml-renderers`** (Inkling and Kimi K3.1-Pro; `tokenizer_utils.is_tml_renderers_model` returns `True`): `get_tokenizer` returns a `TmlRenderersTokenizerAdapter`, which has no `apply_chat_template`. Compare against the `tml-renderers` wheel instead:
+**Models rendered by `tml-renderers`** (Inkling, Kimi K3.1-Pro, and Qwen4; `tokenizer_utils.is_tml_renderers_model` returns `True`): `get_tokenizer` returns a `TmlRenderersTokenizerAdapter`, which has no `apply_chat_template`. Compare against the `tml-renderers` wheel instead:
 
 ```python
 from importlib import import_module
@@ -526,7 +527,7 @@ wheel_tokens = import_module("tml_renderers.tinker").token_spans_to_tinker_model
 
 ### Step 3: Check thinking mode handling
 
-For models with thinking capabilities (Qwen3, Qwen3.5/Qwen3.6, DeepSeek V3, Kimi K2.6, Kimi K3.1-Pro, Nemotron3):
+For models with thinking capabilities (Qwen3, Qwen3.5/Qwen3.6, Qwen4, DeepSeek V3, Kimi K2.6, Kimi K3.1-Pro, Nemotron3):
 
 - Use the `_disable_thinking` renderer variant if you don't want `<think>` blocks
 - Historical assistant messages may have thinking stripped by default (depends on renderer)

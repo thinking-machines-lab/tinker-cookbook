@@ -101,7 +101,7 @@ for i, messages in enumerate(test_cases):
 
 ## Thinking mode
 
-Models with thinking capabilities (Qwen3, Qwen3.5/Qwen3.6, DeepSeek V3, Kimi K2.6, Kimi K3.1-Pro, Nemotron3) have two renderer variants:
+Models with thinking capabilities (Qwen3, Qwen3.5/Qwen3.6, Qwen4, DeepSeek V3, Kimi K2.6, Kimi K3.1-Pro, Nemotron3) have two renderer variants:
 - **With thinking** (`qwen3`, `qwen3_5`, `deepseekv3_thinking`): Model produces `<think>...</think>` blocks before responding
 - **Without thinking** (`qwen3_disable_thinking`, `qwen3_5_disable_thinking`, `deepseekv3`): Thinking is suppressed
 
@@ -157,6 +157,7 @@ Use `get_recommended_renderer_name()` — never hardcode:
 - **Llama 3.x**: `llama3`
 - **Qwen3**: `qwen3`, `qwen3_disable_thinking`, `qwen3_instruct`, `qwen3_vl`, `qwen3_vl_instruct`
 - **Qwen3.5**: `qwen3_5`, `qwen3_5_disable_thinking`
+- **Qwen4**: `qwen4_high_reasoning`, `qwen4_xhigh_reasoning`, `qwen4_low_reasoning`, `qwen4_disable_thinking`
 - **DeepSeek V3**: `deepseekv3` (no thinking), `deepseekv3_thinking`
 - **Kimi K2.6**: `kimi_k26`, `kimi_k26_disable_thinking`
 - **Kimi K3.1-Pro**: `kimi_k31_pro_max_reasoning`, `kimi_k31_pro_high_reasoning`, `kimi_k31_pro_low_reasoning`, `kimi_k31_pro_disable_thinking`, `kimi_k31_pro_no_reasoning_effort`

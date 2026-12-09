@@ -101,6 +101,13 @@ class BenchmarkResultDict(TypedDict):
 # per request via context_window so prompt + max_tokens never exceeds it.
 # See https://tinker-docs.thinkingmachines.ai/tinker/models/
 _MODEL_EVAL_DEFAULTS: dict[str, dict[str, int | float]] = {
+    # Qwen4 — Hybrid (thinking), 64K context
+    "Qwen/Qwen4-35B-A3B": {"max_tokens": 65536, "context_window": 65536, "timeout_seconds": 1800},
+    "Qwen/Qwen4-35B-A3B:peft:262144": {
+        "max_tokens": 262144,
+        "context_window": 262144,
+        "timeout_seconds": 1800,
+    },
     # Qwen3.6 — Hybrid (thinking), 64K context
     "Qwen/Qwen3.6-35B-A3B": {
         "max_tokens": 65536,

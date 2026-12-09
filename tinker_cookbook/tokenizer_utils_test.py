@@ -108,6 +108,8 @@ def test_tml_renderers_source_dir_rolls_back_failed_sys_path_insert(
         ("thinkingmachines/Inkling-2-Mini", True),
         ("moonshotai/Kimi-K3.1-Pro:peft:262144", True),
         ("moonshotai/Kimi-K2.6", False),
+        ("Qwen/Qwen4-35B-A3B:peft:262144", True),
+        ("Qwen/Qwen3.6-35B-A3B", False),
     ],
 )
 def test_is_tml_renderers_model(model_name: str, expected: bool) -> None:

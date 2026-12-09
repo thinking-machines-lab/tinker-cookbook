@@ -268,6 +268,8 @@ def _(mo):
     | `qwen3_5_preserve_thinking` | Qwen3.5 / Qwen3.6 (incl. VL) | Thinking enabled, earlier reasoning kept in history (multi-turn RL) |
     | `qwen3_8_xhigh_reasoning` | Qwen3.8 (incl. VL) | Thinking enabled, reasoning effort xhigh (default) |
     | `qwen3_8_disable_thinking` | Qwen3.8 (incl. VL) | Thinking disabled |
+    | `qwen4_high_reasoning` | Qwen4 (incl. VL) | Thinking enabled, reasoning effort high (default) |
+    | `qwen4_disable_thinking` | Qwen4 (incl. VL) | Thinking disabled |
     | `glm5_3_max_reasoning` | GLM-5.3 / GLM-5.3-Flash | Max reasoning effort (default) |
     | `glm5_3_low_reasoning` | GLM-5.3 / GLM-5.3-Flash | Low reasoning effort (thinking cannot be disabled) |
     | `deepseekv3` | DeepSeek V3 | Non-thinking mode (default) |
