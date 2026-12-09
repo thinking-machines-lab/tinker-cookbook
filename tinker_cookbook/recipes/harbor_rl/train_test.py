@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import pickle
 import runpy
 import sys
@@ -19,6 +20,7 @@ import tinker
 
 from tinker_cookbook.capture import capture
 from tinker_cookbook.completers import TinkerTokenCompleter
+from tinker_cookbook.exceptions import AllTrajectoriesFailedError
 from tinker_cookbook.recipes.harbor_rl import harbor_env
 from tinker_cookbook.recipes.harbor_rl import relay as harbor_relay
 from tinker_cookbook.recipes.harbor_rl import train as harbor_train
@@ -405,23 +407,47 @@ def _summaries(rewards: list[float | None]) -> list[Mock]:
 
 
 @pytest.mark.asyncio
-async def test_incomplete_rollout_discards_the_whole_groups_turns(
+async def test_group_below_the_floor_is_dropped_with_all_of_its_turns(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     async def poll() -> str:
         return "finished"
 
-    # The rollout without a reward is listed first, so the complete one is never finished.
-    harbor = _FakeHarborJob(_summaries([None, 1.0]), poll)
+    harbor = _FakeHarborJob(_summaries([None, 1.0, None, 0.0]), poll)
     policy = _install_fake_harbor(monkeypatch, harbor)
-    group = _relay_group(tmp_path)
+    group = replace(_relay_group(tmp_path), group_size=4)
 
-    with pytest.raises(ValueError, match="Incomplete Harbor rollout"):
+    with pytest.raises(AllTrajectoriesFailedError, match=r"Only 2/4 rollouts of task t finished"):
         await group.run(policy)
 
     (session,) = harbor.relay.sessions.values()
     assert session.turns == {}
     assert harbor.cancelled == []
+
+
+@pytest.mark.asyncio
+async def test_group_keeps_its_finished_rollouts_when_one_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def poll() -> str:
+        return "finished"
+
+    summaries = _summaries([1.0, None, 0.0, 1.0])
+    summaries[1].error_type = "AgentTimeoutError"
+    harbor = _FakeHarborJob(summaries, poll)
+    policy = _install_fake_harbor(monkeypatch, harbor)
+    group = replace(_relay_group(tmp_path), group_size=4)
+
+    with caplog.at_level(logging.WARNING, logger=harbor_train.__name__):
+        trajectories = await group.run(policy)
+
+    assert trajectories.final_rewards_G == [1.0, 0.0, 1.0]
+    assert len(trajectories.trajectories_G) == 3
+    (warning,) = caplog.messages
+    assert f"skipping Incomplete Harbor rollout {summaries[1].id}" in warning
+    assert "error_type=AgentTimeoutError" in warning
+    (session,) = harbor.relay.sessions.values()
+    assert session.turns == {}
 
 
 @pytest.mark.asyncio

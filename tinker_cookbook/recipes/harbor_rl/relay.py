@@ -42,6 +42,10 @@ class RelayError(RuntimeError):
     """The relay connector could not connect, or stopped while jobs were using it."""
 
 
+class IncompleteRolloutError(ValueError):
+    """Harbor graded a rollout with no reward, or none of its turns reached the relay."""
+
+
 @dataclass(frozen=True)
 class RelayKey:
     """Everything that decides which relay session a rollout group can share.
@@ -182,7 +186,7 @@ class RelaySession:
         reward = (rollout.rewards or {}).get("reward")
         turns = self.turns.pop(str(rollout.id), [])
         if reward is None or not turns:
-            raise ValueError(
+            raise IncompleteRolloutError(
                 f"Incomplete Harbor rollout {rollout.id}: error_type={rollout.error_type}, "
                 f"reward_present={reward is not None}, captured_turns={len(turns)}"
             )

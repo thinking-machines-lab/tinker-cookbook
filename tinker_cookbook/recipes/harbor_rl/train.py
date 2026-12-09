@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -14,6 +15,7 @@ from typing_extensions import override
 
 from tinker_cookbook import cli_utils, model_info
 from tinker_cookbook.completers import TinkerTokenCompleter, TokenCompleter
+from tinker_cookbook.exceptions import AllTrajectoriesFailedError
 from tinker_cookbook.recipes.harbor_rl.harbor_env import (
     HarborDataset,
     HarborDatasetBuilder,
@@ -22,9 +24,20 @@ from tinker_cookbook.recipes.harbor_rl.harbor_env import (
     shuffled_tasks,
 )
 from tinker_cookbook.recipes.harbor_rl.hub import HARBOR_HUB_URL, HarborHub, hub_api_key
-from tinker_cookbook.recipes.harbor_rl.relay import RelayKey, RelaySession, relay_pool
+from tinker_cookbook.recipes.harbor_rl.relay import (
+    IncompleteRolloutError,
+    RelayKey,
+    RelaySession,
+    relay_pool,
+)
 from tinker_cookbook.rl.train import AsyncConfig, Config, main
-from tinker_cookbook.rl.types import RLDataset, RLDatasetBuilder, RolloutLoop, TrajectoryGroup
+from tinker_cookbook.rl.types import (
+    RLDataset,
+    RLDatasetBuilder,
+    RolloutLoop,
+    Trajectory,
+    TrajectoryGroup,
+)
 
 if TYPE_CHECKING:
     from harbor import AsyncHarbor  # pyright: ignore[reportMissingImports]
@@ -34,6 +47,9 @@ logger = logging.getLogger(__name__)
 
 # Tasks per Harbor Hub secrets preflight call.
 _PREFLIGHT_TASKS = 100
+# Share of a group's rollouts that must finish for the rest to be trained on, the default
+# of tinker_cookbook.rl.rollout_strategy.MinViableGroup.
+_MIN_GROUP_FRACTION = 0.75
 
 
 @chz.chz
@@ -300,16 +316,22 @@ class HarborRelayGroupBuilder(RolloutLoop):
             _harbor_client(self) as client,
         ):
             summaries = await _run_job(client, session, self)
+            rollouts: list[tuple[Trajectory, float]] = []
             try:
-                rollouts = [session.finish_rollout(summary) for summary in summaries]
+                for summary in summaries:
+                    try:
+                        rollouts.append(session.finish_rollout(summary))
+                    except IncompleteRolloutError as error:
+                        logger.warning("Task %s: skipping %s", self.task.task_name, error)
             finally:
-                # The session outlives this group, so an incomplete rollout must not
-                # leave the rest of the group's turns behind.
+                # The session outlives this group, so no rollout may leave turns behind.
                 session.discard_rollouts(summaries)
-            if len(rollouts) != self.group_size:
-                raise ValueError(
-                    f"Incomplete Harbor rollout group: expected {self.group_size} rollouts, "
-                    f"received {len(rollouts)}"
+            floor = math.ceil(_MIN_GROUP_FRACTION * self.group_size)
+            if len(rollouts) < floor:
+                raise AllTrajectoriesFailedError(
+                    f"Only {len(rollouts)}/{self.group_size} rollouts of task "
+                    f"{self.task.task_name} finished, below the minimum viable group size "
+                    f"{floor}; dropping the group"
                 )
             return TrajectoryGroup(
                 [trajectory for trajectory, _ in rollouts],
