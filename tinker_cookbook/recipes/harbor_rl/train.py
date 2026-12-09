@@ -50,6 +50,10 @@ _PREFLIGHT_TASKS = 100
 # Share of a group's rollouts that must finish for the rest to be trained on, the default
 # of tinker_cookbook.rl.rollout_strategy.MinViableGroup.
 _MIN_GROUP_FRACTION = 0.75
+# Seconds to wait before each new attempt at rollouts that ended before their first model
+# turn. Together with the attempts they outlast a few minutes of a package registry or
+# sandbox outage.
+_RERUN_DELAYS = (30, 60, 120)
 
 
 @chz.chz
@@ -315,17 +319,39 @@ class HarborRelayGroupBuilder(RolloutLoop):
             relay_pool().acquire(key) as session,
             _harbor_client(self) as client,
         ):
-            summaries = await _run_job(client, session, self)
             rollouts: list[tuple[Trajectory, float]] = []
-            try:
-                for summary in summaries:
-                    try:
-                        rollouts.append(session.finish_rollout(summary))
-                    except IncompleteRolloutError as error:
-                        logger.warning("Task %s: skipping %s", self.task.task_name, error)
-            finally:
-                # The session outlives this group, so no rollout may leave turns behind.
-                session.discard_rollouts(summaries)
+            rerun_delays = iter(_RERUN_DELAYS)
+            n_rollouts = self.group_size
+            while True:
+                summaries = await _run_job(client, session, self, n_rollouts)
+                n_rollouts = 0
+                try:
+                    for summary in summaries:
+                        sampled = bool(session.turns.get(str(summary.id)))
+                        try:
+                            rollouts.append(session.finish_rollout(summary))
+                        except IncompleteRolloutError as error:
+                            if sampled:
+                                logger.warning("Task %s: skipping %s", self.task.task_name, error)
+                            else:
+                                # The policy never acted in it, so a new rollout takes its
+                                # place without favoring the rollouts that go well.
+                                n_rollouts += 1
+                                logger.warning("Task %s: %s", self.task.task_name, error)
+                finally:
+                    # The session outlives this group, so no rollout may leave turns behind.
+                    session.discard_rollouts(summaries)
+                delay = next(rerun_delays, None)
+                if n_rollouts == 0 or delay is None:
+                    break
+                logger.warning(
+                    "Task %s: %d rollouts ended before their first model turn; running them "
+                    "again in %d seconds",
+                    self.task.task_name,
+                    n_rollouts,
+                    delay,
+                )
+                await session.wait(delay)
             floor = math.ceil(_MIN_GROUP_FRACTION * self.group_size)
             if len(rollouts) < floor:
                 raise AllTrajectoriesFailedError(
@@ -453,7 +479,9 @@ async def _check_task_secrets(builder: HarborRelayDatasetBuilder, tasks: list[Ha
             preflight = await hub.secrets.preflight({**_job_config(group), "tasks": names})
             for requirement in preflight.task_requirements:
                 if not requirement.configured:
-                    needed_by.setdefault(requirement.env_var, requirement.sample_tasks[0])
+                    needed_by.setdefault(
+                        requirement.env_var, next(iter(requirement.sample_tasks), "a task")
+                    )
     if needed_by:
         raise ValueError(
             "Harbor Hub has no secret for "
@@ -488,12 +516,11 @@ def _job_config(group: HarborRelayGroupBuilder) -> dict[str, object]:
 
 
 async def _run_job(
-    client: AsyncHarbor, session: RelaySession, group: HarborRelayGroupBuilder
+    client: AsyncHarbor, session: RelaySession, group: HarborRelayGroupBuilder, n_rollouts: int
 ) -> list[RolloutSummary]:
-    """Run one Harbor job to a terminal state and return its rollout summaries."""
-    job = await client.jobs.submit(
-        _job_config(group), relay_inference=True, session_id=session.session_id
-    )
+    """Run ``n_rollouts`` of the group's task as one Harbor job and return their summaries."""
+    config = {**_job_config(group), "n_attempts": n_rollouts, "n_concurrent_trials": n_rollouts}
+    job = await client.jobs.submit(config, relay_inference=True, session_id=session.session_id)
     logger.info("Harbor job %s using relay session %s", job.job_id, session.session_id)
     try:
         while (await client.jobs.get(job.job_id)).state not in {"finished", "cancelled"}:

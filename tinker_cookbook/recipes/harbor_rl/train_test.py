@@ -340,6 +340,8 @@ class _FakeHarborJob:
         self.submitted: list[dict[str, Any]] = []
         self.cancelled: list[str] = []
         self.session_ids: list[str] = []
+        # IDs of rollouts that end before their agent reaches the model.
+        self.never_sampled: set[Any] = set()
         self.jobs = self.rollouts = self
 
     async def __aenter__(self) -> "_FakeHarborJob":
@@ -360,7 +362,7 @@ class _FakeHarborJob:
         del job_id
         session = self.relay.sessions[self.session_ids[-1]]
         for summary in self.summaries:
-            if str(summary.id) not in session.turns:
+            if summary.id not in self.never_sampled and str(summary.id) not in session.turns:
                 with capture(rollout_id=str(summary.id)):
                     await session.sample(
                         tinker.ModelInput.from_ints([1]), 1, tinker.SamplingParams()
@@ -378,6 +380,23 @@ class _FakeHarborJob:
         index = int(page_token or 0)
         next_token = str(index + 1) if index + 1 < len(self.summaries) else ""
         return types.SimpleNamespace(items=[self.summaries[index]], next_page_token=next_token)
+
+
+class _FakeHarborJobs(_FakeHarborJob):
+    """Fake Harbor client whose successive jobs return the listed rollouts."""
+
+    def __init__(self, jobs: list[list[Mock]]) -> None:
+        async def poll() -> str:
+            return "finished"
+
+        super().__init__([], poll)
+        self.remaining = iter(jobs)
+
+    async def submit(
+        self, payload: dict[str, Any], *, relay_inference: bool, session_id: str
+    ) -> types.SimpleNamespace:
+        self.summaries = next(self.remaining)
+        return await super().submit(payload, relay_inference=relay_inference, session_id=session_id)
 
 
 def _install_fake_harbor(
@@ -444,11 +463,55 @@ async def test_group_keeps_its_finished_rollouts_when_one_fails(
 
     assert trajectories.final_rewards_G == [1.0, 0.0, 1.0]
     assert len(trajectories.trajectories_G) == 3
+    assert len(harbor.submitted) == 1
     (warning,) = caplog.messages
     assert f"skipping Incomplete Harbor rollout {summaries[1].id}" in warning
     assert "error_type=AgentTimeoutError" in warning
     (session,) = harbor.relay.sessions.values()
     assert session.turns == {}
+
+
+@pytest.mark.asyncio
+async def test_rollouts_that_end_before_a_model_turn_are_run_again(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(harbor_train, "_RERUN_DELAYS", (0, 0))
+    first, second = _summaries([1.0, None, 0.0]), _summaries([1.0])
+    first[1].error_type = "NonZeroAgentExitCodeError"
+    harbor = _FakeHarborJobs([first, second])
+    harbor.never_sampled = {first[1].id}
+    policy = _install_fake_harbor(monkeypatch, harbor)
+    group = replace(_relay_group(tmp_path), group_size=3)
+
+    with caplog.at_level(logging.WARNING, logger=harbor_train.__name__):
+        trajectories = await group.run(policy)
+
+    assert trajectories.final_rewards_G == [1.0, 0.0, 1.0]
+    assert [(job["n_attempts"], job["n_concurrent_trials"]) for job in harbor.submitted] == [
+        (3, 3),
+        (1, 1),
+    ]
+    assert caplog.messages[-1] == (
+        "Task t: 1 rollouts ended before their first model turn; running them again in 0 seconds"
+    )
+    (session,) = harbor.relay.sessions.values()
+    assert session.turns == {}
+
+
+@pytest.mark.asyncio
+async def test_rollouts_that_never_reach_the_model_are_given_up_after_the_last_rerun(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(harbor_train, "_RERUN_DELAYS", (0, 0))
+    jobs = [_summaries([None, None]) for _ in range(3)]
+    harbor = _FakeHarborJobs(jobs)
+    harbor.never_sampled = {summary.id for job in jobs for summary in job}
+    policy = _install_fake_harbor(monkeypatch, harbor)
+
+    with pytest.raises(AllTrajectoriesFailedError, match=r"Only 0/2 rollouts of task t"):
+        await _relay_group(tmp_path).run(policy)
+
+    assert [job["n_attempts"] for job in harbor.submitted] == [2, 2, 2]
 
 
 @pytest.mark.asyncio
