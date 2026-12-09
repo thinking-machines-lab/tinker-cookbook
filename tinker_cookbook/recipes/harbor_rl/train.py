@@ -371,7 +371,7 @@ def _registry_name(task: HarborTask) -> str:
             f"harbor_hub needs the registry name of task {task.task_name!r}, but "
             f"{task.task_dir / 'task.toml'} has no [task] name. Download the dataset by its "
             "Harbor Hub name, for example "
-            "`harbor datasets download terminal-bench/terminal-bench-2`."
+            "`harbor download terminal-bench/terminal-bench-2`."
         )
     return name
 

@@ -10,7 +10,7 @@ RL training on Harbor formatted tasks (e.g., Terminal Bench 2.0) with sandboxed 
 uv venv --python 3.12
 source .venv/bin/activate
 uv pip install -e '.[harbor]'
-harbor datasets download terminal-bench/terminal-bench-2 -o ~/.cache/harbor/tasks/terminal-bench-2.0/
+harbor download terminal-bench/terminal-bench-2 -o ~/.cache/harbor/tasks/terminal-bench-2.0/
 
 export TINKER_API_KEY="<your-tinker-api-key>"
 export HARBOR_API_KEY="<your-harbor-hub-api-key>"
