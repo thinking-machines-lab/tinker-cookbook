@@ -86,6 +86,10 @@ To see two concurrent jobs share a relay session, set `groups_per_batch=2`.
 The training loop joins Harbor rewards to Tinker's sampled tokens and log probabilities
 by rollout ID. Captures are stored under `<log_path>/capture`.
 
+A rollout that fails before its first model turn, for example while its sandbox cannot
+install the agent, is run again up to three times. A rollout that fails later is left out,
+and its group still trains when at least 75% of the group finished.
+
 By default, Harbor runs each rollout in a Modal sandbox, where the open-source
 [`pi`](https://github.com/earendil-works/pi) agent works on the task and samples every
 model turn from your Tinker model. Two options on the training command change this:
