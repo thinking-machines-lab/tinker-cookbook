@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
 from urllib.parse import quote
 from uuid import uuid4
 
@@ -15,6 +16,42 @@ HARBOR_HUB_URL = "https://api.harborframework.com/functions/v1/api"
 _API_VERSION = "2026-12-07.websocket-trial-summary-relay-url"
 # Seconds to wait before each retry of a call that failed in transit or with 429 or 5xx.
 _RETRY_DELAYS = (1, 2, 4, 8)
+# Longest wait a 429's Retry-After can ask for.
+_MAX_RETRY_AFTER = 60
+# Harbor Hub gives each API key 600 request tokens a minute. Submitting a job takes 10 and
+# any other call 1. This process spends below that, with a smaller burst, so that many jobs
+# polling at once slow down instead of being refused.
+_TOKENS_PER_MINUTE = 540
+_BURST_TOKENS = 270
+_SUBMIT_TOKENS = 10
+
+
+class _RequestBudget:
+    """The Harbor Hub request tokens every client in this process shares."""
+
+    def __init__(self) -> None:
+        self._tokens = float(_BURST_TOKENS)
+        self._updated = time.monotonic()
+
+    async def take(self, tokens: int) -> None:
+        """Wait until ``tokens`` are available. Callers are served in the order they ask."""
+        now = time.monotonic()
+        refilled = (now - self._updated) * _TOKENS_PER_MINUTE / 60
+        self._tokens = min(_BURST_TOKENS, self._tokens + refilled) - tokens
+        self._updated = now
+        if self._tokens < 0:
+            # The balance is owed to this caller and those before it.
+            await asyncio.sleep(-self._tokens * 60 / _TOKENS_PER_MINUTE)
+
+
+_budget = _RequestBudget()
+
+
+def _retry_after(response: httpx.Response) -> float:
+    try:
+        return min(float(response.headers.get("Retry-After", 0)), _MAX_RETRY_AFTER)
+    except ValueError:
+        return 0
 
 
 def hub_api_key() -> str:
@@ -117,10 +154,12 @@ class HarborHub:
         # Harbor Hub requires a key on every write. Retries reuse it, so a write that did
         # land is not repeated.
         headers = {"Idempotency-Key": str(uuid4())} if method == "POST" else None
+        tokens = _SUBMIT_TOKENS if path == "jobs/submit" else 1
         delays = iter(_RETRY_DELAYS)
         unauthorized = False
         while True:
             delay = next(delays, None)
+            await _budget.take(tokens)
             try:
                 response = await self._http.request(
                     method, path, params=params, json=body, headers=headers
@@ -141,6 +180,7 @@ class HarborHub:
                             f"{response.status_code}: {response.text}"
                         )
                     return response.json()
+                delay = max(delay, _retry_after(response))
             await asyncio.sleep(delay)
 
 

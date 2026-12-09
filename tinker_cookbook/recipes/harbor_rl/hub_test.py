@@ -8,6 +8,11 @@ from tinker_cookbook.recipes.harbor_rl import hub
 from tinker_cookbook.recipes.harbor_rl.hub import HARBOR_HUB_URL, HarborHub
 
 
+@pytest.fixture(autouse=True)
+def full_request_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(hub, "_budget", hub._RequestBudget())
+
+
 def _hub(
     monkeypatch: pytest.MonkeyPatch, handler: Callable[[httpx.Request], httpx.Response]
 ) -> HarborHub:
@@ -280,6 +285,52 @@ async def test_a_401_is_tried_once_more_before_it_is_reported(
 
     assert len(attempts) == 2
     assert retry_waits == [1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("retry_after", "wait"), [("7", 7), ("600", 60), ("soon", 1)])
+async def test_a_429_waits_as_long_as_the_hub_asks(
+    monkeypatch: pytest.MonkeyPatch, retry_waits: list[float], retry_after: str, wait: float
+) -> None:
+    responses = iter(
+        [
+            httpx.Response(429, headers={"Retry-After": retry_after}, text="slow down"),
+            httpx.Response(200, json={"job": {"state": "running"}}),
+        ]
+    )
+
+    async with _hub(monkeypatch, lambda request: next(responses)) as client:
+        assert (await client.jobs.get("job-1")).state == "running"
+
+    assert retry_waits == [wait]
+
+
+@pytest.mark.asyncio
+async def test_every_client_draws_on_one_request_budget(
+    monkeypatch: pytest.MonkeyPatch, retry_waits: list[float]
+) -> None:
+    monkeypatch.setattr(hub, "_BURST_TOKENS", 12)
+    monkeypatch.setattr(hub, "_TOKENS_PER_MINUTE", 60)
+    monkeypatch.setattr(hub.time, "monotonic", lambda: 1000.0)
+    monkeypatch.setattr(hub, "_budget", hub._RequestBudget())
+    responses = {
+        "POST": {"job_id": "job-1"},
+        "GET": {"job": {"state": "running"}},
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=responses[request.method])
+
+    async with _hub(monkeypatch, handler) as submitting, _hub(monkeypatch, handler) as polling:
+        await submitting.jobs.submit({}, relay_inference=True, session_id="session-1")
+        await polling.jobs.get("job-1")
+        await polling.jobs.get("job-1")
+        assert retry_waits == []
+        await polling.jobs.get("job-1")
+        await submitting.jobs.submit({}, relay_inference=True, session_id="session-1")
+
+    # One token a second: the third poll is a token short, and the submit after it eleven.
+    assert retry_waits == [1, 11]
 
 
 def test_harbor_hub_needs_an_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
