@@ -817,8 +817,55 @@ def _hub_cli_config(tmp_path: Path) -> CLIConfig:
     return chz.replace(_relay_cli_config(tmp_path), harbor_server_url=None, harbor_hub=True)
 
 
+def _hub_task(tmp_path: Path, name: str) -> HarborTask:
+    """A task downloaded into a dataset folder that is not its Harbor Hub organization."""
+    return HarborTask(
+        task_name=name,
+        instruction="Solve it",
+        task_dir=tmp_path / "dataset-name" / name,
+        config={"task": {"name": f"my-org/{name}"}},
+    )
+
+
+class _FakeHubSessions:
+    """Stands in for the Harbor Hub client that registers relay sessions."""
+
+    registered: list[tuple[str, str]] = []
+
+    def __init__(self, base_url: str) -> None:
+        self.base_url = base_url
+        self.sessions = self
+
+    async def __aenter__(self) -> "_FakeHubSessions":
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        return None
+
+    async def create(self, session_id: str) -> types.SimpleNamespace:
+        self.registered.append((self.base_url, session_id))
+        return types.SimpleNamespace(relay_url="https://relay.example/s/abc")
+
+
+def _install_fake_hub(
+    monkeypatch: pytest.MonkeyPatch, harbor: _FakeHarborJob
+) -> tuple[TinkerTokenCompleter, list[str]]:
+    """Send Harbor Hub groups to ``harbor``; return a policy and the URLs job clients got."""
+    policy = _install_fake_harbor(monkeypatch, harbor)
+    job_clients: list[str] = []
+
+    def hub_job_client(base_url: str) -> _FakeHarborJob:
+        job_clients.append(base_url)
+        return harbor
+
+    monkeypatch.setattr(_FakeHubSessions, "registered", [])
+    monkeypatch.setattr(harbor_relay, "HarborHub", _FakeHubSessions)
+    monkeypatch.setattr(harbor_train, "HarborHub", hub_job_client)
+    return policy, job_clients
+
+
 @pytest.mark.asyncio
-async def test_harbor_hub_builds_relay_groups_for_the_hub_api(
+async def test_harbor_hub_runs_train_and_eval_groups_as_registry_tasks(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setenv("HARBOR_API_KEY", "sk-harbor-test")
@@ -827,19 +874,33 @@ async def test_harbor_hub_builds_relay_groups_for_the_hub_api(
     monkeypatch.setattr(
         "tinker_cookbook.capture.store.capture_to_store", lambda *a, **kw: nullcontext()
     )
-    task = HarborTask(task_name="task-0", instruction="Solve it", task_dir=tmp_path)
+    task, eval_task = _hub_task(tmp_path, "task-0"), _hub_task(tmp_path, "eval-task-0")
 
-    await cli_main(_hub_cli_config(tmp_path), tasks=[task])
+    await cli_main(
+        chz.replace(_hub_cli_config(tmp_path), group_size=2), tasks=[task], eval_tasks=[eval_task]
+    )
 
     (call,) = main.await_args_list
     builder = call.args[0].dataset_builder
     assert isinstance(builder, HarborRelayDatasetBuilder)
-    assert builder.harbor_hub
-    assert builder.harbor_server_url == HARBOR_HUB_URL
-    train_dataset, _ = await builder()
-    (group,) = train_dataset.get_batch(0)
-    assert isinstance(group, HarborRelayGroupBuilder)
-    assert group.harbor_hub
+    train_dataset, eval_dataset = await builder()
+    assert eval_dataset is not None
+
+    async def poll() -> str:
+        return "finished"
+
+    for dataset, job_task, group_size in [(train_dataset, task, 2), (eval_dataset, eval_task, 1)]:
+        (group,) = dataset.get_batch(0)
+        assert isinstance(group, HarborRelayGroupBuilder)
+        assert (group.harbor_hub, group.harbor_server_url) == (True, HARBOR_HUB_URL)
+        harbor = _FakeHarborJob(_summaries([1.0] * group_size), poll)
+        policy, job_clients = _install_fake_hub(monkeypatch, harbor)
+        await group.run(policy)
+        assert job_clients == [HARBOR_HUB_URL]
+        (payload,) = harbor.submitted
+        assert payload["tasks"] == [{"name": f"my-org/{job_task.task_name}"}]
+        assert "environment" not in payload
+        assert payload["n_attempts"] == group_size
 
 
 @pytest.mark.asyncio
@@ -862,10 +923,12 @@ async def test_hub_mode_rejects_options_harbor_decides(
     monkeypatch.setenv("HARBOR_API_KEY", "sk-harbor-test")
     main = AsyncMock()
     monkeypatch.setattr(harbor_train, "main", main)
-    task = HarborTask(task_name="task-0", instruction="Solve it", task_dir=tmp_path)
 
     with pytest.raises(ValueError, match=message):
-        await cli_main(chz.replace(_hub_cli_config(tmp_path), **overrides), tasks=[task])
+        await cli_main(
+            chz.replace(_hub_cli_config(tmp_path), **overrides),
+            tasks=[_hub_task(tmp_path, "task-0")],
+        )
 
     main.assert_not_awaited()
 
@@ -877,52 +940,47 @@ async def test_hub_mode_needs_a_harbor_api_key(
     monkeypatch.delenv("HARBOR_API_KEY", raising=False)
     main = AsyncMock()
     monkeypatch.setattr(harbor_train, "main", main)
-    task = HarborTask(task_name="task-0", instruction="Solve it", task_dir=tmp_path)
 
     with pytest.raises(ValueError, match="HARBOR_API_KEY"):
-        await cli_main(_hub_cli_config(tmp_path), tasks=[task])
+        await cli_main(_hub_cli_config(tmp_path), tasks=[_hub_task(tmp_path, "task-0")])
 
     main.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_hub_group_registers_its_session_and_submits_the_registry_task(
+@pytest.mark.parametrize("unnamed", ["tasks", "eval_tasks"])
+async def test_hub_mode_rejects_a_task_without_a_registry_name_before_training(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, unnamed: str
+) -> None:
+    monkeypatch.setenv("HARBOR_API_KEY", "sk-harbor-test")
+    main = AsyncMock()
+    monkeypatch.setattr(harbor_train, "main", main)
+    named = _hub_task(tmp_path, "task-0")
+    task_lists = {"tasks": [named], "eval_tasks": [named]}
+    task_lists[unnamed] = [replace(named, task_name="legacy-task", config={"metadata": {}})]
+
+    with pytest.raises(ValueError, match=r"registry name of task 'legacy-task'.*task\.toml"):
+        await cli_main(
+            _hub_cli_config(tmp_path),
+            tasks=task_lists["tasks"],
+            eval_tasks=task_lists["eval_tasks"],
+        )
+
+    main.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_hub_group_registers_its_session_and_connects_to_the_returned_address(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     async def poll() -> str:
         return "finished"
 
     harbor = _FakeHarborJob(_summaries([1.0, 0.0]), poll)
-    policy = _install_fake_harbor(monkeypatch, harbor)
-    registered: list[tuple[str, str]] = []
-    job_clients: list[str] = []
-
-    class _FakeHubSessions:
-        def __init__(self, base_url: str) -> None:
-            self.base_url = base_url
-            self.sessions = self
-
-        async def __aenter__(self) -> "_FakeHubSessions":
-            return self
-
-        async def __aexit__(self, *args: object) -> None:
-            return None
-
-        async def create(self, session_id: str) -> types.SimpleNamespace:
-            registered.append((self.base_url, session_id))
-            return types.SimpleNamespace(relay_url="https://relay.example/s/abc")
-
-    def hub_job_client(base_url: str) -> _FakeHarborJob:
-        job_clients.append(base_url)
-        return harbor
-
-    monkeypatch.setattr(harbor_relay, "HarborHub", _FakeHubSessions)
-    monkeypatch.setattr(harbor_train, "HarborHub", hub_job_client)
+    policy, _ = _install_fake_hub(monkeypatch, harbor)
     group = replace(
         _relay_group(tmp_path),
-        task=HarborTask(
-            task_name="task-0", instruction="do it", task_dir=tmp_path / "my-org" / "task-0"
-        ),
+        task=_hub_task(tmp_path, "task-0"),
         harbor_server_url=HARBOR_HUB_URL,
         harbor_hub=True,
     )
@@ -930,25 +988,6 @@ async def test_hub_group_registers_its_session_and_submits_the_registry_task(
     trajectories = await group.run(policy)
 
     (session_id,) = harbor.session_ids
-    assert registered == [(HARBOR_HUB_URL, session_id)]
+    assert _FakeHubSessions.registered == [(HARBOR_HUB_URL, session_id)]
     assert harbor.relay.connectors[session_id].relay_url == "https://relay.example/s/abc"
-    assert job_clients == [HARBOR_HUB_URL]
-    (payload,) = harbor.submitted
-    assert payload["tasks"] == [{"name": "my-org/task-0"}]
-    assert "environment" not in payload
-    assert payload["agents"][0]["name"] == "pi"
     assert trajectories.final_rewards_G == [1.0, 0.0]
-
-
-def test_hub_task_name_comes_from_task_toml_before_the_download_path(tmp_path: Path) -> None:
-    task_dir = tmp_path / "dataset-name" / "python-84"
-    named = HarborTask(
-        task_name="python-84",
-        instruction="fix it",
-        task_dir=task_dir,
-        config={"task": {"name": "bigcode/python-84"}},
-    )
-    unnamed = replace(named, config={"metadata": {}})
-
-    assert harbor_train._registry_name(named) == "bigcode/python-84"
-    assert harbor_train._registry_name(unnamed) == "dataset-name/python-84"

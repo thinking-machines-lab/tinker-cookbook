@@ -10,12 +10,13 @@ RL training on Harbor formatted tasks (e.g., Terminal Bench 2.0) with sandboxed 
 uv venv --python 3.12
 source .venv/bin/activate
 uv pip install -e '.[harbor]'
-harbor datasets download terminal-bench@2.0 -o ~/.cache/harbor/tasks/terminal-bench-2.0/
+harbor datasets download terminal-bench/terminal-bench-2 -o ~/.cache/harbor/tasks/terminal-bench-2.0/
 
 export TINKER_API_KEY="<your-tinker-api-key>"
 export HARBOR_API_KEY="<your-harbor-hub-api-key>"
 python -m tinker_cookbook.recipes.harbor_rl.scripts.train_terminal_bench \
   harbor_hub=true \
+  dataset=terminal-bench-2.0/terminal-bench-2 \
   model_name=Qwen/Qwen3.5-4B \
   groups_per_batch=1 group_size=1 max_steps=2
 ```
@@ -23,11 +24,12 @@ python -m tinker_cookbook.recipes.harbor_rl.scripts.train_terminal_bench \
 Create the key in [Harbor Hub](https://docs.harborframework.com/hosted-harbor/api-key). Rollouts run
 under that account.
 
-Harbor Hub looks up each task in its registry, so the tasks must be published there.
-Terminal-Bench 2.0 is. The registry name is the `name` in the task's `task.toml`, or
-`<organization>/<task name>` from the last two parts of the downloaded path when there is
-none. Harbor Hub also chooses the sandbox, so `harbor_environment` does not apply. The rest of
-the next section, from the test settings to the diagram, applies to both setups.
+Harbor Hub looks up each task in its registry by the `name` in the task's `task.toml`, so
+both the training and the eval tasks must be published there. Download a dataset by its
+Harbor Hub name, as above, to get tasks that carry that name; a task without one raises a
+`ValueError` before training starts. Jobs run the latest published version of each task.
+Harbor Hub also chooses the sandbox, so `harbor_environment` does not apply. The rest of the
+next section, from the test settings to the diagram, applies to both setups.
 
 ## Train through your own Harbor server
 
@@ -132,7 +134,8 @@ gives the same batches on every run, and another `seed` gives another order.
 
 No tasks are evaluated during training unless you hold some out. `num_eval_tasks=N` on the
 training command holds `N` Terminal-Bench tasks out of training and evaluates the model on
-them every `eval_every` steps and at the end of training, with one rollout per task:
+them every `eval_every` steps and at the end of training, with one rollout per task. This
+works the same with `harbor_hub=true` in place of `harbor_server_url`:
 
 ```bash
 python -m tinker_cookbook.recipes.harbor_rl.scripts.train_terminal_bench \
@@ -143,8 +146,8 @@ python -m tinker_cookbook.recipes.harbor_rl.scripts.train_terminal_bench \
 
 The same tasks are held out on every run, whatever the `seed`, so held-out reward
 (`test/env/all/reward/total`) is comparable between runs. Eval rollouts run the same way as
-training rollouts: as Harbor server jobs with `harbor_server_url`, and in sandboxes created
-by the training loop without it.
+training rollouts: as Harbor jobs with `harbor_server_url` or `harbor_hub`, and in sandboxes
+created by the training loop without either.
 
 To choose the split yourself, pass both lists to `cli_main()` from your own script:
 

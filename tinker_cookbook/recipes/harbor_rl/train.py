@@ -161,6 +161,8 @@ async def cli_main(
                 "harbor_environment cannot be set together with harbor_hub: Harbor Hub "
                 "chooses the sandbox for each rollout."
             )
+        for task in [*tasks, *(eval_tasks or [])]:
+            _registry_name(task)
         harbor_server_url = harbor_server_url or HARBOR_HUB_URL
 
     dataset_builder: RLDatasetBuilder
@@ -358,10 +360,20 @@ class HarborRelayDatasetBuilder(RLDatasetBuilder):
 
 
 def _registry_name(task: HarborTask) -> str:
-    """Return the name Harbor Hub knows a downloaded task by."""
+    """Return the name Harbor Hub knows a downloaded task by.
+
+    The download folder is the dataset's name, which need not be the organization the
+    task is published under, so the name has to come from the task itself.
+    """
     name = task.config.get("task", {}).get("name")
-    # Older tasks carry no name; those download into <organization>/<task name>.
-    return name or f"{task.task_dir.parent.name}/{task.task_name}"
+    if not name:
+        raise ValueError(
+            f"harbor_hub needs the registry name of task {task.task_name!r}, but "
+            f"{task.task_dir / 'task.toml'} has no [task] name. Download the dataset by its "
+            "Harbor Hub name, for example "
+            "`harbor datasets download terminal-bench/terminal-bench-2`."
+        )
+    return name
 
 
 def _harbor_client(group: HarborRelayGroupBuilder) -> AsyncHarbor:
