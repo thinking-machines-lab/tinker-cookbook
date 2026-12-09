@@ -29,8 +29,13 @@ Harbor Hub looks up each task in its registry by the `name` in the task's `task.
 both the training and the eval tasks must be published there. Download a dataset by its
 Harbor Hub name, as above, to get tasks that carry that name; a task without one raises a
 `ValueError` before training starts. Jobs run the latest published version of each task.
-Harbor Hub also chooses the sandbox, so `harbor_environment` does not apply. The rest of the
-next section, from the test settings to the diagram, applies to both setups.
+Harbor Hub also chooses the sandbox, so `harbor_environment` does not apply.
+
+Some tasks need secrets in their sandbox or grader, such as an `OPENAI_API_KEY` for a simulated
+user. Store each one with `harbor hub secrets add <NAME>`. Training checks this before the
+first step and stops with the missing names.
+
+The rest of the next section, from the test settings to the diagram, applies to both setups.
 
 ## Train through your own Harbor server
 

@@ -32,6 +32,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Tasks per Harbor Hub secrets preflight call.
+_PREFLIGHT_TASKS = 100
+
 
 @chz.chz
 class CLIConfig:
@@ -192,6 +195,8 @@ async def cli_main(
             renderer_name=renderer_name,
             max_turns=cli_config.max_turns,
         )
+        if cli_config.harbor_hub:
+            await _check_task_secrets(dataset_builder, [*tasks, *(eval_tasks or [])])
     else:
         if cli_config.harbor_environment != CLIConfig().harbor_environment:
             raise ValueError(
@@ -410,11 +415,33 @@ def _harbor_client(group: HarborRelayGroupBuilder) -> AsyncHarbor:
     return AsyncHarbor(base_url=group.harbor_server_url)
 
 
-async def _run_job(
-    client: AsyncHarbor, session: RelaySession, group: HarborRelayGroupBuilder
-) -> list[RolloutSummary]:
-    """Run one Harbor job to a terminal state and return its rollout summaries."""
-    config = {
+async def _check_task_secrets(builder: HarborRelayDatasetBuilder, tasks: list[HarborTask]) -> None:
+    """Stop before training if Harbor Hub lacks a secret that a task or its grader needs.
+
+    Without the secret every rollout of that task fails in its sandbox.
+    """
+    needed_by: dict[str, str] = {}
+    async with HarborHub(
+        builder.harbor_server_url, organization_id=builder.harbor_organization_id
+    ) as hub:
+        for start in range(0, len(tasks), _PREFLIGHT_TASKS):
+            batch = tasks[start : start + _PREFLIGHT_TASKS]
+            (group,) = builder._make_group_builders(batch[:1], builder.group_size)
+            names = [{"name": _registry_name(task)} for task in batch]
+            preflight = await hub.secrets.preflight({**_job_config(group), "tasks": names})
+            for requirement in preflight.task_requirements:
+                if not requirement.configured:
+                    needed_by.setdefault(requirement.env_var, requirement.sample_tasks[0])
+    if needed_by:
+        raise ValueError(
+            "Harbor Hub has no secret for "
+            + ", ".join(f"{env_var} (needed by {task})" for env_var, task in needed_by.items())
+            + ". Add each one with `harbor hub secrets add <NAME>`, then start training again."
+        )
+
+
+def _job_config(group: HarborRelayGroupBuilder) -> dict[str, object]:
+    config: dict[str, object] = {
         "tasks": [{"path": str(group.task.task_dir.resolve())}],
         "agents": [
             {
@@ -435,7 +462,16 @@ async def _run_job(
         # Harbor Hub runs registry tasks in its own sandboxes.
         config["tasks"] = [{"name": _registry_name(group.task)}]
         del config["environment"]
-    job = await client.jobs.submit(config, relay_inference=True, session_id=session.session_id)
+    return config
+
+
+async def _run_job(
+    client: AsyncHarbor, session: RelaySession, group: HarborRelayGroupBuilder
+) -> list[RolloutSummary]:
+    """Run one Harbor job to a terminal state and return its rollout summaries."""
+    job = await client.jobs.submit(
+        _job_config(group), relay_inference=True, session_id=session.session_id
+    )
     logger.info("Harbor job %s using relay session %s", job.job_id, session.session_id)
     try:
         while (await client.jobs.get(job.job_id)).state not in {"finished", "cancelled"}:

@@ -62,6 +62,17 @@ class HubRolloutPage(BaseModel):
         return self.next_cursor or ""
 
 
+class HubTaskRequirement(BaseModel):
+    env_var: str
+    # Whether Harbor Hub holds a secret it can give the tasks for this variable.
+    configured: bool
+    sample_tasks: list[str]
+
+
+class HubSecretPreflight(BaseModel):
+    task_requirements: list[HubTaskRequirement] = []
+
+
 class HarborHub:
     def __init__(
         self,
@@ -84,6 +95,7 @@ class HarborHub:
         self.organizations = _Organizations(self)
         self.sessions = _Sessions(self)
         self.jobs = _Jobs(self)
+        self.secrets = _Secrets(self)
         self.rollouts = _Rollouts(self)
 
     async def __aenter__(self) -> HarborHub:
@@ -169,6 +181,20 @@ class _Jobs:
 
     async def cancel(self, job_id: str) -> None:
         await self._client.request("POST", f"jobs/{job_id}/cancel", body={"force": True})
+
+
+class _Secrets:
+    def __init__(self, client: HarborHub) -> None:
+        self._client = client
+
+    async def preflight(self, config: dict[str, object]) -> HubSecretPreflight:
+        """Report the secrets the tasks of a job ``config`` need, without creating a job."""
+        body: dict[str, object] = {"config": config}
+        if self._client.organization_id is not None:
+            body["organization_id"] = self._client.organization_id
+        return HubSecretPreflight.model_validate(
+            await self._client.request("POST", "secrets/preflight", body=body)
+        )
 
 
 class _Rollouts:

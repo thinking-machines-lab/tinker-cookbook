@@ -1,4 +1,5 @@
 import asyncio
+import json
 import pickle
 import runpy
 import sys
@@ -868,11 +869,29 @@ def _install_fake_hub(
     return policy, job_clients
 
 
+def _install_hub_api(
+    monkeypatch: pytest.MonkeyPatch, handler: Callable[[httpx.Request], httpx.Response]
+) -> None:
+    """Answer the Harbor Hub calls cli_main makes before training with ``handler``."""
+    monkeypatch.setenv("HARBOR_API_KEY", "sk-harbor-test")
+    monkeypatch.setattr(
+        harbor_train,
+        "HarborHub",
+        lambda base_url, **kwargs: HarborHub(
+            base_url, transport=httpx.MockTransport(handler), **kwargs
+        ),
+    )
+
+
+def _no_missing_secrets(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(200, json={"ok": True, "task_requirements": []})
+
+
 @pytest.mark.asyncio
 async def test_harbor_hub_runs_train_and_eval_groups_as_registry_tasks(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    monkeypatch.setenv("HARBOR_API_KEY", "sk-harbor-test")
+    _install_hub_api(monkeypatch, _no_missing_secrets)
     main = AsyncMock()
     monkeypatch.setattr(harbor_train, "main", main)
     monkeypatch.setattr(
@@ -997,20 +1016,6 @@ async def test_hub_group_registers_its_session_and_connects_to_the_returned_addr
     assert trajectories.final_rewards_G == [1.0, 0.0]
 
 
-def _install_hub_api(
-    monkeypatch: pytest.MonkeyPatch, handler: Callable[[httpx.Request], httpx.Response]
-) -> None:
-    """Answer the Harbor Hub calls cli_main makes before training with ``handler``."""
-    monkeypatch.setenv("HARBOR_API_KEY", "sk-harbor-test")
-    monkeypatch.setattr(
-        harbor_train,
-        "HarborHub",
-        lambda base_url, **kwargs: HarborHub(
-            base_url, transport=httpx.MockTransport(handler), **kwargs
-        ),
-    )
-
-
 @pytest.mark.asyncio
 async def test_harbor_organization_is_looked_up_by_name_and_owns_each_job(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -1020,11 +1025,13 @@ async def test_harbor_organization_is_looked_up_by_name_and_owns_each_job(
     monkeypatch.setattr(
         "tinker_cookbook.capture.store.capture_to_store", lambda *a, **kw: nullcontext()
     )
-    lookups: list[str] = []
+    requests: list[httpx.Request] = []
 
     def hub_api(request: httpx.Request) -> httpx.Response:
-        lookups.append(request.url.path.removeprefix(httpx.URL(HARBOR_HUB_URL).path))
-        return httpx.Response(200, json={"id": "org-1", "viewer_role": "member"})
+        requests.append(request)
+        if request.method == "GET":
+            return httpx.Response(200, json={"id": "org-1", "viewer_role": "member"})
+        return _no_missing_secrets(request)
 
     _install_hub_api(monkeypatch, hub_api)
 
@@ -1033,7 +1040,9 @@ async def test_harbor_organization_is_looked_up_by_name_and_owns_each_job(
         tasks=[_hub_task(tmp_path, "task-0")],
     )
 
-    assert lookups == ["/v1/organizations/by-name/my-team"]
+    lookup, preflight = requests
+    assert str(lookup.url) == f"{HARBOR_HUB_URL}/v1/organizations/by-name/my-team"
+    assert json.loads(preflight.content)["organization_id"] == "org-1"
     (call,) = main.await_args_list
     train_dataset, _ = await call.args[0].dataset_builder()
     (group,) = train_dataset.get_batch(0)
@@ -1081,3 +1090,78 @@ async def test_harbor_organization_needs_harbor_hub(
         )
 
     main.assert_not_awaited()
+
+
+def _secret_requirement(env_var: str, phase: str, configured: bool) -> dict[str, Any]:
+    return {
+        "env_var": env_var,
+        "phase": phase,
+        "task_count": 1,
+        "sample_tasks": ["my-org/task-0"],
+        "configured": configured,
+        "supplyable": True,
+        "detail": "configure this secret",
+    }
+
+
+@pytest.mark.asyncio
+async def test_hub_mode_stops_before_training_when_a_task_secret_is_missing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    main = AsyncMock()
+    monkeypatch.setattr(harbor_train, "main", main)
+    requirements = [
+        _secret_requirement("OPENAI_API_KEY", "environment", configured=False),
+        _secret_requirement("OPENAI_API_KEY", "verifier", configured=False),
+        _secret_requirement("OPENAI_BASE_URL", "verifier", configured=False),
+        _secret_requirement("HF_TOKEN", "environment", configured=True),
+    ]
+    _install_hub_api(
+        monkeypatch,
+        lambda request: httpx.Response(200, json={"ok": False, "task_requirements": requirements}),
+    )
+
+    with pytest.raises(ValueError) as raised:
+        await cli_main(_hub_cli_config(tmp_path), tasks=[_hub_task(tmp_path, "task-0")])
+
+    assert str(raised.value) == (
+        "Harbor Hub has no secret for OPENAI_API_KEY (needed by my-org/task-0), "
+        "OPENAI_BASE_URL (needed by my-org/task-0). Add each one with "
+        "`harbor hub secrets add <NAME>`, then start training again."
+    )
+    main.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_secrets_preflight_sends_the_job_config_for_every_train_and_eval_task(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(harbor_train, "main", AsyncMock())
+    monkeypatch.setattr(
+        "tinker_cookbook.capture.store.capture_to_store", lambda *a, **kw: nullcontext()
+    )
+    monkeypatch.setattr(harbor_train, "_PREFLIGHT_TASKS", 2)
+    configs: list[dict[str, Any]] = []
+
+    def hub_api(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith("/v1/secrets/preflight")
+        configs.append(json.loads(request.content)["config"])
+        return _no_missing_secrets(request)
+
+    _install_hub_api(monkeypatch, hub_api)
+    cli_config = _hub_cli_config(tmp_path)
+
+    await cli_main(
+        cli_config,
+        tasks=[_hub_task(tmp_path, f"task-{i}") for i in range(2)],
+        eval_tasks=[_hub_task(tmp_path, "eval-task-0")],
+    )
+
+    assert [config["tasks"] for config in configs] == [
+        [{"name": "my-org/task-0"}, {"name": "my-org/task-1"}],
+        [{"name": "my-org/eval-task-0"}],
+    ]
+    for config in configs:
+        (agent,) = config["agents"]
+        assert (agent["name"], agent["model_name"]) == ("pi", cli_config.model_name)
+        assert "environment" not in config

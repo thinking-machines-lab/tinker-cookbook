@@ -104,6 +104,51 @@ async def test_jobs_go_to_the_organization_the_client_was_given(
 
 
 @pytest.mark.asyncio
+async def test_secrets_preflight_reports_what_the_tasks_of_a_job_config_need(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "ok": False,
+                "task_requirements": [
+                    {
+                        "env_var": "OPENAI_API_KEY",
+                        "phase": "verifier",
+                        "task_count": 1,
+                        "sample_tasks": ["org/task"],
+                        "configured": False,
+                        "supplyable": True,
+                        "detail": "configure this secret",
+                    }
+                ],
+            },
+        )
+
+    monkeypatch.setenv("HARBOR_API_KEY", "sk-harbor-test")
+    transport = httpx.MockTransport(handler)
+    async with HarborHub(organization_id="org-1", transport=transport) as client:
+        preflight = await client.secrets.preflight({"tasks": [{"name": "org/task"}]})
+
+    (requirement,) = preflight.task_requirements
+    assert (requirement.env_var, requirement.configured, requirement.sample_tasks) == (
+        "OPENAI_API_KEY",
+        False,
+        ["org/task"],
+    )
+    (request,) = requests
+    assert str(request.url) == f"{HARBOR_HUB_URL}/v1/secrets/preflight"
+    assert json.loads(request.content) == {
+        "config": {"tasks": [{"name": "org/task"}]},
+        "organization_id": "org-1",
+    }
+
+
+@pytest.mark.asyncio
 async def test_rollout_pages_follow_the_hub_cursor(monkeypatch: pytest.MonkeyPatch) -> None:
     cursors: list[str | None] = []
 
