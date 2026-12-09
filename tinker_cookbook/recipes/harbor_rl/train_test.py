@@ -1270,6 +1270,33 @@ async def test_hub_mode_stops_before_training_when_a_task_secret_is_missing(
 
 
 @pytest.mark.asyncio
+async def test_secrets_check_names_a_secret_without_a_sample_task_and_a_reserved_name(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    main = AsyncMock()
+    monkeypatch.setattr(harbor_train, "main", main)
+    requirements = [
+        {"env_var": "HF_TOKEN", "configured": False},
+        {"env_var": "WANDB_API_KEY", "configured": False, "sample_tasks": []},
+        {**_secret_requirement("HARBOR_API_KEY", "environment", False), "supplyable": False},
+    ]
+    _install_hub_api(
+        monkeypatch,
+        lambda request: httpx.Response(200, json={"ok": False, "task_requirements": requirements}),
+    )
+
+    with pytest.raises(ValueError) as raised:
+        await cli_main(_hub_cli_config(tmp_path), tasks=[_hub_task(tmp_path, "task-0")])
+
+    assert str(raised.value) == (
+        "Harbor Hub has no secret for HF_TOKEN, WANDB_API_KEY. Add each one with "
+        "`harbor hub secrets add <NAME>`, then start training again. Harbor Hub cannot give "
+        "tasks HARBOR_API_KEY (needed by my-org/task-0): the name is reserved."
+    )
+    main.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_secrets_preflight_sends_the_job_config_for_every_train_and_eval_task(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

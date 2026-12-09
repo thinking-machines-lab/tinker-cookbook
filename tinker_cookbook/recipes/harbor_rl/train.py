@@ -473,7 +473,8 @@ async def _check_task_secrets(
     Without the secret every rollout of that task fails in its sandbox. ``organization`` is
     the name of the organization the jobs run in, or None for the personal workspace.
     """
-    needed_by: dict[str, str] = {}
+    missing: dict[str, str] = {}
+    reserved: dict[str, str] = {}
     async with HarborHub(
         builder.harbor_server_url, organization_id=builder.harbor_organization_id
     ) as hub:
@@ -483,19 +484,28 @@ async def _check_task_secrets(
             names = [{"name": _registry_name(task)} for task in batch]
             preflight = await hub.secrets.preflight({**_job_config(group), "tasks": names})
             for requirement in preflight.task_requirements:
-                if not requirement.configured:
-                    needed_by.setdefault(
-                        requirement.env_var, next(iter(requirement.sample_tasks), "a task")
-                    )
-    if needed_by:
+                if requirement.configured and requirement.supplyable:
+                    continue
+                example = "".join(f" (needed by {task})" for task in requirement.sample_tasks[:1])
+                unmet = missing if requirement.supplyable else reserved
+                unmet.setdefault(requirement.env_var, example)
+    problems = []
+    if missing:
         add_secret = "harbor hub secrets add <NAME>" + (
             f" --org {organization}" if organization else ""
         )
-        raise ValueError(
-            "Harbor Hub has no secret for "
-            + ", ".join(f"{env_var} (needed by {task})" for env_var, task in needed_by.items())
-            + f". Add each one with `{add_secret}`, then start training again."
+        problems.append(
+            f"Harbor Hub has no secret for {_listed(missing)}. Add each one with "
+            f"`{add_secret}`, then start training again."
         )
+    if reserved:
+        problems.append(f"Harbor Hub cannot give tasks {_listed(reserved)}: the name is reserved.")
+    if problems:
+        raise ValueError(" ".join(problems))
+
+
+def _listed(examples: dict[str, str]) -> str:
+    return ", ".join(f"{env_var}{example}" for env_var, example in examples.items())
 
 
 def _job_config(group: HarborRelayGroupBuilder) -> dict[str, object]:

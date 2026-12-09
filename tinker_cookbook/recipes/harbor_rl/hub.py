@@ -66,6 +66,8 @@ class HubTaskRequirement(BaseModel):
     env_var: str
     # Whether Harbor Hub holds a secret it can give the tasks for this variable.
     configured: bool
+    # False for a reserved name that Harbor Hub never passes to a task.
+    supplyable: bool = True
     sample_tasks: list[str] = []
 
 
