@@ -47,6 +47,7 @@ from tinker_cookbook.recipes.harbor_rl.train import (
 from tinker_cookbook.rl.data_processing import assemble_training_data, compute_advantages
 from tinker_cookbook.rl.rollouts import do_group_rollout
 from tinker_cookbook.rl.train import Config, _check_provenance
+from tinker_cookbook.utils.ml_log import dump_config
 
 
 @pytest.mark.asyncio
@@ -813,6 +814,39 @@ async def test_cli_main_passes_seed_and_eval_tasks_to_the_dataset_builder(
     assert default_config.eval_every == 5
     assert (await default_builder())[1] is None
     assert (await builder())[1] is not None
+
+
+@pytest.mark.parametrize("relay", [True, False], ids=["relay", "direct"])
+def test_logged_config_records_each_task_by_name_and_folder(tmp_path: Path, relay: bool) -> None:
+    task = HarborTask(
+        task_name="task-0",
+        instruction="Solve it. " * 1000,
+        task_dir=tmp_path / "task-0",
+        config={"task": {"name": "my-org/task-0"}, "verifier": {"timeout_sec": 900}},
+    )
+    builder: HarborRelayDatasetBuilder | HarborDatasetBuilder
+    if relay:
+        builder = HarborRelayDatasetBuilder(
+            tasks=[task],
+            eval_tasks=[task],
+            batch_size=1,
+            group_size=1,
+            model_name="Qwen/Qwen3.5-4B",
+            harbor_server_url="http://127.0.0.1:8390",
+        )
+    else:
+        builder = HarborDatasetBuilder(
+            tasks=[task],
+            eval_tasks=[task],
+            batch_size=1,
+            group_size=1,
+            model_name="Qwen/Qwen3.5-4B",
+        )
+
+    logged = dump_config(builder)
+
+    record = {"task_name": "task-0", "task_dir": str(tmp_path / "task-0")}
+    assert logged["tasks"] == logged["eval_tasks"] == [record]
 
 
 @pytest.mark.parametrize(("args", "num_eval_tasks"), [([], 0), (["num_eval_tasks=3"], 3)])
