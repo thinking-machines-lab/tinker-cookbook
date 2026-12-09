@@ -257,6 +257,31 @@ async def test_a_rejected_call_is_not_retried(
     assert retry_waits == []
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("later_statuses", [[200], [401]], ids=["one-off", "invalid key"])
+async def test_a_401_is_tried_once_more_before_it_is_reported(
+    monkeypatch: pytest.MonkeyPatch, retry_waits: list[float], later_statuses: list[int]
+) -> None:
+    statuses = iter([401, *later_statuses])
+    attempts: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts.append(request)
+        status = next(statuses)
+        body = {"job": {"state": "running"}} if status == 200 else {"detail": "Invalid credentials"}
+        return httpx.Response(status, json=body)
+
+    async with _hub(monkeypatch, handler) as client:
+        if later_statuses == [200]:
+            assert (await client.jobs.get("job-1")).state == "running"
+        else:
+            with pytest.raises(RuntimeError, match=r"HTTP 401.*Invalid credentials"):
+                await client.jobs.get("job-1")
+
+    assert len(attempts) == 2
+    assert retry_waits == [1]
+
+
 def test_harbor_hub_needs_an_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("HARBOR_API_KEY", raising=False)
 

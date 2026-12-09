@@ -66,7 +66,7 @@ class HubTaskRequirement(BaseModel):
     env_var: str
     # Whether Harbor Hub holds a secret it can give the tasks for this variable.
     configured: bool
-    sample_tasks: list[str]
+    sample_tasks: list[str] = []
 
 
 class HubSecretPreflight(BaseModel):
@@ -116,6 +116,7 @@ class HarborHub:
         # land is not repeated.
         headers = {"Idempotency-Key": str(uuid4())} if method == "POST" else None
         delays = iter(_RETRY_DELAYS)
+        unauthorized = False
         while True:
             delay = next(delays, None)
             try:
@@ -127,6 +128,10 @@ class HarborHub:
                     raise RuntimeError(f"Harbor Hub {method} {path} failed: {error!r}") from error
             else:
                 transient = response.status_code == 429 or response.status_code >= 500
+                # Harbor Hub has answered a valid key with a single 401, so the first one
+                # is tried again and only the second is reported.
+                if response.status_code == 401 and not unauthorized:
+                    unauthorized = transient = True
                 if delay is None or not transient:
                     if response.is_error:
                         raise RuntimeError(
