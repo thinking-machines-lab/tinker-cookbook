@@ -77,6 +77,9 @@ class CLIConfig:
     # Run rollouts on Harbor Hub instead of your own Harbor server. Needs HARBOR_API_KEY;
     # harbor_server_url then defaults to the Harbor Hub API.
     harbor_hub: bool = False
+    # Harbor Hub organization that owns the jobs, by name. Defaults to your personal
+    # workspace.
+    harbor_organization: str | None = None
     # Harbor environment type that jobs submitted to harbor_server_url run in.
     harbor_environment: str = "modal"
     # Harbor agent that runs each rollout of those jobs.
@@ -154,6 +157,9 @@ async def cli_main(
     )
 
     harbor_server_url = cli_config.harbor_server_url
+    harbor_organization_id = None
+    if cli_config.harbor_organization and not cli_config.harbor_hub:
+        raise ValueError("harbor_organization only applies together with harbor_hub.")
     if cli_config.harbor_hub:
         hub_api_key()
         if cli_config.harbor_environment != CLIConfig().harbor_environment:
@@ -164,6 +170,9 @@ async def cli_main(
         for task in [*tasks, *(eval_tasks or [])]:
             _registry_name(task)
         harbor_server_url = harbor_server_url or HARBOR_HUB_URL
+        if cli_config.harbor_organization:
+            async with HarborHub(harbor_server_url) as hub:
+                harbor_organization_id = await _organization_id(hub, cli_config.harbor_organization)
 
     dataset_builder: RLDatasetBuilder
     if harbor_server_url:
@@ -177,6 +186,7 @@ async def cli_main(
             model_name=cli_config.model_name,
             harbor_server_url=harbor_server_url,
             harbor_hub=cli_config.harbor_hub,
+            harbor_organization_id=harbor_organization_id,
             harbor_environment=cli_config.harbor_environment,
             harbor_agent=cli_config.harbor_agent,
             renderer_name=renderer_name,
@@ -265,6 +275,7 @@ class HarborRelayGroupBuilder(RolloutLoop):
     harbor_environment: str = "modal"
     harbor_agent: str = "pi"
     harbor_hub: bool = False
+    harbor_organization_id: str | None = None
 
     @override
     async def run(self, policy: TokenCompleter) -> TrajectoryGroup:
@@ -325,6 +336,7 @@ class HarborRelayDatasetBuilder(RLDatasetBuilder):
     harbor_environment: str = "modal"
     harbor_agent: str = "pi"
     harbor_hub: bool = False
+    harbor_organization_id: str | None = None
     renderer_name: str | None = None
     max_turns: int = 10
 
@@ -342,6 +354,7 @@ class HarborRelayDatasetBuilder(RLDatasetBuilder):
                 harbor_environment=self.harbor_environment,
                 harbor_agent=self.harbor_agent,
                 harbor_hub=self.harbor_hub,
+                harbor_organization_id=self.harbor_organization_id,
             )
             for task in tasks
         ]
@@ -376,10 +389,22 @@ def _registry_name(task: HarborTask) -> str:
     return name
 
 
+async def _organization_id(hub: HarborHub, name: str) -> str:
+    organization = await hub.organizations.get(name)
+    if organization.viewer_role is None:
+        raise ValueError(
+            f"harbor_organization: your Harbor Hub account is not a member of {name!r}."
+        )
+    return organization.id
+
+
 def _harbor_client(group: HarborRelayGroupBuilder) -> AsyncHarbor:
     if group.harbor_hub:
         # HarborHub has the AsyncHarbor calls that _run_job and _list_rollouts make.
-        return cast("AsyncHarbor", HarborHub(group.harbor_server_url))
+        return cast(
+            "AsyncHarbor",
+            HarborHub(group.harbor_server_url, organization_id=group.harbor_organization_id),
+        )
     from harbor import AsyncHarbor  # pyright: ignore[reportMissingImports]
 
     return AsyncHarbor(base_url=group.harbor_server_url)

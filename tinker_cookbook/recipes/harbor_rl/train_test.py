@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import chz
+import httpx
 import pytest
 import tinker
 
@@ -26,7 +27,7 @@ from tinker_cookbook.recipes.harbor_rl.harbor_env import (
     default_sandbox_factory,
     hold_out_eval_tasks,
 )
-from tinker_cookbook.recipes.harbor_rl.hub import HARBOR_HUB_URL
+from tinker_cookbook.recipes.harbor_rl.hub import HARBOR_HUB_URL, HarborHub
 from tinker_cookbook.recipes.harbor_rl.relay import RelayError, RelayKey
 from tinker_cookbook.recipes.harbor_rl.relay_test import (
     _FakeRelay,
@@ -849,13 +850,16 @@ class _FakeHubSessions:
 
 def _install_fake_hub(
     monkeypatch: pytest.MonkeyPatch, harbor: _FakeHarborJob
-) -> tuple[TinkerTokenCompleter, list[str]]:
-    """Send Harbor Hub groups to ``harbor``; return a policy and the URLs job clients got."""
-    policy = _install_fake_harbor(monkeypatch, harbor)
-    job_clients: list[str] = []
+) -> tuple[TinkerTokenCompleter, list[tuple[str, str | None]]]:
+    """Send Harbor Hub groups to ``harbor``.
 
-    def hub_job_client(base_url: str) -> _FakeHarborJob:
-        job_clients.append(base_url)
+    Return a policy and the URL and organization each job client was made with.
+    """
+    policy = _install_fake_harbor(monkeypatch, harbor)
+    job_clients: list[tuple[str, str | None]] = []
+
+    def hub_job_client(base_url: str, organization_id: str | None = None) -> _FakeHarborJob:
+        job_clients.append((base_url, organization_id))
         return harbor
 
     monkeypatch.setattr(_FakeHubSessions, "registered", [])
@@ -896,7 +900,7 @@ async def test_harbor_hub_runs_train_and_eval_groups_as_registry_tasks(
         harbor = _FakeHarborJob(_summaries([1.0] * group_size), poll)
         policy, job_clients = _install_fake_hub(monkeypatch, harbor)
         await group.run(policy)
-        assert job_clients == [HARBOR_HUB_URL]
+        assert job_clients == [(HARBOR_HUB_URL, None)]
         (payload,) = harbor.submitted
         assert payload["tasks"] == [{"name": f"my-org/{job_task.task_name}"}]
         assert "environment" not in payload
@@ -991,3 +995,89 @@ async def test_hub_group_registers_its_session_and_connects_to_the_returned_addr
     assert _FakeHubSessions.registered == [(HARBOR_HUB_URL, session_id)]
     assert harbor.relay.connectors[session_id].relay_url == "https://relay.example/s/abc"
     assert trajectories.final_rewards_G == [1.0, 0.0]
+
+
+def _install_hub_api(
+    monkeypatch: pytest.MonkeyPatch, handler: Callable[[httpx.Request], httpx.Response]
+) -> None:
+    """Answer the Harbor Hub calls cli_main makes before training with ``handler``."""
+    monkeypatch.setenv("HARBOR_API_KEY", "sk-harbor-test")
+    monkeypatch.setattr(
+        harbor_train,
+        "HarborHub",
+        lambda base_url, **kwargs: HarborHub(
+            base_url, transport=httpx.MockTransport(handler), **kwargs
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_harbor_organization_is_looked_up_by_name_and_owns_each_job(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    main = AsyncMock()
+    monkeypatch.setattr(harbor_train, "main", main)
+    monkeypatch.setattr(
+        "tinker_cookbook.capture.store.capture_to_store", lambda *a, **kw: nullcontext()
+    )
+    lookups: list[str] = []
+
+    def hub_api(request: httpx.Request) -> httpx.Response:
+        lookups.append(request.url.path.removeprefix(httpx.URL(HARBOR_HUB_URL).path))
+        return httpx.Response(200, json={"id": "org-1", "viewer_role": "member"})
+
+    _install_hub_api(monkeypatch, hub_api)
+
+    await cli_main(
+        chz.replace(_hub_cli_config(tmp_path), harbor_organization="my-team"),
+        tasks=[_hub_task(tmp_path, "task-0")],
+    )
+
+    assert lookups == ["/v1/organizations/by-name/my-team"]
+    (call,) = main.await_args_list
+    train_dataset, _ = await call.args[0].dataset_builder()
+    (group,) = train_dataset.get_batch(0)
+
+    async def poll() -> str:
+        return "finished"
+
+    harbor = _FakeHarborJob(_summaries([1.0] * group.group_size), poll)
+    policy, job_clients = _install_fake_hub(monkeypatch, harbor)
+    await group.run(policy)
+
+    assert job_clients == [(HARBOR_HUB_URL, "org-1")]
+
+
+@pytest.mark.asyncio
+async def test_harbor_organization_must_be_one_the_caller_belongs_to(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    main = AsyncMock()
+    monkeypatch.setattr(harbor_train, "main", main)
+    _install_hub_api(
+        monkeypatch, lambda request: httpx.Response(200, json={"id": "org-1", "viewer_role": None})
+    )
+
+    with pytest.raises(ValueError, match="not a member of 'my-team'"):
+        await cli_main(
+            chz.replace(_hub_cli_config(tmp_path), harbor_organization="my-team"),
+            tasks=[_hub_task(tmp_path, "task-0")],
+        )
+
+    main.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_harbor_organization_needs_harbor_hub(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    main = AsyncMock()
+    monkeypatch.setattr(harbor_train, "main", main)
+
+    with pytest.raises(ValueError, match=r"^harbor_organization only applies together with"):
+        await cli_main(
+            chz.replace(_relay_cli_config(tmp_path), harbor_organization="my-team"),
+            tasks=[HarborTask(task_name="task-0", instruction="Solve it", task_dir=tmp_path)],
+        )
+
+    main.assert_not_awaited()

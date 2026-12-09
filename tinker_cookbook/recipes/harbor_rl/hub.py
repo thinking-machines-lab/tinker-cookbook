@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from urllib.parse import quote
 from uuid import uuid4
 
 import httpx
@@ -24,6 +25,12 @@ def hub_api_key() -> str:
             "(https://hub.harborframework.com)."
         )
     return api_key
+
+
+class HubOrganization(BaseModel):
+    id: str
+    # The caller's role in the organization; None when the caller is not a member.
+    viewer_role: str | None = None
 
 
 class HubSession(BaseModel):
@@ -60,8 +67,11 @@ class HarborHub:
         self,
         base_url: str = HARBOR_HUB_URL,
         *,
+        organization_id: str | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
+        # The organization that owns submitted jobs; None is the caller's personal workspace.
+        self.organization_id = organization_id
         self._http = httpx.AsyncClient(
             base_url=f"{base_url.rstrip('/')}/v1/",
             headers={
@@ -71,6 +81,7 @@ class HarborHub:
             timeout=60,
             transport=transport,
         )
+        self.organizations = _Organizations(self)
         self.sessions = _Sessions(self)
         self.jobs = _Jobs(self)
         self.rollouts = _Rollouts(self)
@@ -114,6 +125,16 @@ class HarborHub:
             await asyncio.sleep(delay)
 
 
+class _Organizations:
+    def __init__(self, client: HarborHub) -> None:
+        self._client = client
+
+    async def get(self, name: str) -> HubOrganization:
+        return HubOrganization.model_validate(
+            await self._client.request("GET", f"organizations/by-name/{quote(name, safe='')}")
+        )
+
+
 class _Sessions:
     def __init__(self, client: HarborHub) -> None:
         self._client = client
@@ -132,17 +153,14 @@ class _Jobs:
     async def submit(
         self, config: dict[str, object], *, relay_inference: bool, session_id: str
     ) -> HubJob:
-        return HubJob.model_validate(
-            await self._client.request(
-                "POST",
-                "jobs/submit",
-                body={
-                    "config": config,
-                    "relay_inference": relay_inference,
-                    "session_id": session_id,
-                },
-            )
-        )
+        body: dict[str, object] = {
+            "config": config,
+            "relay_inference": relay_inference,
+            "session_id": session_id,
+        }
+        if self._client.organization_id is not None:
+            body["organization_id"] = self._client.organization_id
+        return HubJob.model_validate(await self._client.request("POST", "jobs/submit", body=body))
 
     async def get(self, job_id: str) -> HubJobDetail:
         return HubJobDetail.model_validate(

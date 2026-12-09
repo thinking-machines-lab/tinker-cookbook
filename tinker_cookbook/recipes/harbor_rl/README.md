@@ -22,7 +22,8 @@ python -m tinker_cookbook.recipes.harbor_rl.scripts.train_terminal_bench \
 ```
 
 Create the key in [Harbor Hub](https://docs.harborframework.com/hosted-harbor/api-key). Rollouts run
-under that account.
+in that account's personal workspace. To run them in a team organization, with its credits and
+concurrency limit, add `harbor_organization=<organization-name>`.
 
 Harbor Hub looks up each task in its registry by the `name` in the task's `task.toml`, so
 both the training and the eval tasks must be published there. Download a dataset by its

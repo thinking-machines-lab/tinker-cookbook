@@ -77,6 +77,33 @@ async def test_relay_job_calls_reach_the_hub_api(monkeypatch: pytest.MonkeyPatch
 
 
 @pytest.mark.asyncio
+async def test_jobs_go_to_the_organization_the_client_was_given(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requests: list[httpx.Request] = []
+    responses = {
+        "GET": {"id": "org-1", "name": "my-team", "kind": "team", "viewer_role": "member"},
+        "POST": {"job_id": "job-1"},
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json=responses[request.method])
+
+    monkeypatch.setenv("HARBOR_API_KEY", "sk-harbor-test")
+    transport = httpx.MockTransport(handler)
+    async with HarborHub(transport=transport) as client:
+        organization = await client.organizations.get("my-team")
+    async with HarborHub(organization_id=organization.id, transport=transport) as client:
+        await client.jobs.submit({}, relay_inference=True, session_id="session-1")
+
+    lookup, submit = requests
+    assert (organization.id, organization.viewer_role) == ("org-1", "member")
+    assert str(lookup.url) == f"{HARBOR_HUB_URL}/v1/organizations/by-name/my-team"
+    assert json.loads(submit.content)["organization_id"] == "org-1"
+
+
+@pytest.mark.asyncio
 async def test_rollout_pages_follow_the_hub_cursor(monkeypatch: pytest.MonkeyPatch) -> None:
     cursors: list[str | None] = []
 
