@@ -32,8 +32,9 @@ Harbor Hub name, as above, to get tasks that carry that name; a task without one
 Harbor Hub also chooses the sandbox, so `harbor_environment` does not apply.
 
 Some tasks need secrets in their sandbox or grader, such as an `OPENAI_API_KEY` for a simulated
-user. Store each one with `harbor hub secrets add <NAME>`. Training checks this before the
-first step and stops with the missing names.
+user. Store each one with `harbor hub secrets add <NAME>`, adding `--org <organization-name>`
+when you train with `harbor_organization`. Training checks this before the first step and
+stops with the missing names.
 
 The rest of the next section, from the test settings to the diagram, applies to both setups.
 

@@ -1228,8 +1228,16 @@ def _secret_requirement(env_var: str, phase: str, configured: bool) -> dict[str,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("organization", "add_secret"),
+    [
+        (None, "harbor hub secrets add <NAME>"),
+        ("my-team", "harbor hub secrets add <NAME> --org my-team"),
+    ],
+    ids=["personal workspace", "organization"],
+)
 async def test_hub_mode_stops_before_training_when_a_task_secret_is_missing(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, organization: str | None, add_secret: str
 ) -> None:
     main = AsyncMock()
     monkeypatch.setattr(harbor_train, "main", main)
@@ -1239,18 +1247,24 @@ async def test_hub_mode_stops_before_training_when_a_task_secret_is_missing(
         _secret_requirement("OPENAI_BASE_URL", "verifier", configured=False),
         _secret_requirement("HF_TOKEN", "environment", configured=True),
     ]
-    _install_hub_api(
-        monkeypatch,
-        lambda request: httpx.Response(200, json={"ok": False, "task_requirements": requirements}),
-    )
+
+    def hub_api(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json={"id": "org-1", "viewer_role": "member"})
+        return httpx.Response(200, json={"ok": False, "task_requirements": requirements})
+
+    _install_hub_api(monkeypatch, hub_api)
 
     with pytest.raises(ValueError) as raised:
-        await cli_main(_hub_cli_config(tmp_path), tasks=[_hub_task(tmp_path, "task-0")])
+        await cli_main(
+            chz.replace(_hub_cli_config(tmp_path), harbor_organization=organization),
+            tasks=[_hub_task(tmp_path, "task-0")],
+        )
 
     assert str(raised.value) == (
         "Harbor Hub has no secret for OPENAI_API_KEY (needed by my-org/task-0), "
-        "OPENAI_BASE_URL (needed by my-org/task-0). Add each one with "
-        "`harbor hub secrets add <NAME>`, then start training again."
+        f"OPENAI_BASE_URL (needed by my-org/task-0). Add each one with `{add_secret}`, "
+        "then start training again."
     )
     main.assert_not_awaited()
 

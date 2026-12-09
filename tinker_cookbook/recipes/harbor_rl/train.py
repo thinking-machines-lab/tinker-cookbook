@@ -216,7 +216,9 @@ async def cli_main(
             max_turns=cli_config.max_turns,
         )
         if cli_config.harbor_hub:
-            await _check_task_secrets(dataset_builder, [*tasks, *(eval_tasks or [])])
+            await _check_task_secrets(
+                dataset_builder, [*tasks, *(eval_tasks or [])], cli_config.harbor_organization
+            )
     else:
         if cli_config.harbor_environment != CLIConfig().harbor_environment:
             raise ValueError(
@@ -463,10 +465,13 @@ def _harbor_client(group: HarborRelayGroupBuilder) -> AsyncHarbor:
     return AsyncHarbor(base_url=group.harbor_server_url)
 
 
-async def _check_task_secrets(builder: HarborRelayDatasetBuilder, tasks: list[HarborTask]) -> None:
+async def _check_task_secrets(
+    builder: HarborRelayDatasetBuilder, tasks: list[HarborTask], organization: str | None
+) -> None:
     """Stop before training if Harbor Hub lacks a secret that a task or its grader needs.
 
-    Without the secret every rollout of that task fails in its sandbox.
+    Without the secret every rollout of that task fails in its sandbox. ``organization`` is
+    the name of the organization the jobs run in, or None for the personal workspace.
     """
     needed_by: dict[str, str] = {}
     async with HarborHub(
@@ -483,10 +488,13 @@ async def _check_task_secrets(builder: HarborRelayDatasetBuilder, tasks: list[Ha
                         requirement.env_var, next(iter(requirement.sample_tasks), "a task")
                     )
     if needed_by:
+        add_secret = "harbor hub secrets add <NAME>" + (
+            f" --org {organization}" if organization else ""
+        )
         raise ValueError(
             "Harbor Hub has no secret for "
             + ", ".join(f"{env_var} (needed by {task})" for env_var, task in needed_by.items())
-            + ". Add each one with `harbor hub secrets add <NAME>`, then start training again."
+            + f". Add each one with `{add_secret}`, then start training again."
         )
 
 
