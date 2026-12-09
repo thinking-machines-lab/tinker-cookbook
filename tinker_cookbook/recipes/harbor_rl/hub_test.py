@@ -4,6 +4,7 @@ from collections.abc import Callable
 import httpx
 import pytest
 
+from tinker_cookbook.recipes.harbor_rl import hub
 from tinker_cookbook.recipes.harbor_rl.hub import HARBOR_HUB_URL, HarborHub
 
 
@@ -109,7 +110,82 @@ async def test_failed_call_reports_the_status_and_detail(monkeypatch: pytest.Mon
             await client.jobs.submit({}, relay_inference=True, session_id="session-1")
 
 
-def test_harbor_hub_client_needs_an_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.fixture
+def retry_waits(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    waits: list[float] = []
+
+    async def record(delay: float) -> None:
+        waits.append(delay)
+
+    monkeypatch.setattr(hub.asyncio, "sleep", record)
+    return waits
+
+
+@pytest.mark.asyncio
+async def test_transient_failures_are_retried_with_the_same_idempotency_key(
+    monkeypatch: pytest.MonkeyPatch, retry_waits: list[float]
+) -> None:
+    requests: list[httpx.Request] = []
+    outcomes: list[httpx.Response | Exception] = [
+        httpx.Response(503, text="unavailable"),
+        httpx.ConnectError("connection reset"),
+        httpx.Response(429, text="slow down"),
+        httpx.Response(200, json={"job_id": "job-1"}),
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        outcome = outcomes[len(requests) - 1]
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    async with _hub(monkeypatch, handler) as client:
+        job = await client.jobs.submit({}, relay_inference=True, session_id="session-1")
+
+    assert job.job_id == "job-1"
+    assert len(requests) == 4
+    assert len({request.headers["Idempotency-Key"] for request in requests}) == 1
+    assert retry_waits == [1, 2, 4]
+
+
+@pytest.mark.asyncio
+async def test_a_call_that_keeps_failing_raises_after_the_last_retry(
+    monkeypatch: pytest.MonkeyPatch, retry_waits: list[float]
+) -> None:
+    attempts: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts.append(request)
+        return httpx.Response(503, text="unavailable")
+
+    async with _hub(monkeypatch, handler) as client:
+        with pytest.raises(RuntimeError, match=r"GET jobs/job-1 failed with HTTP 503"):
+            await client.jobs.get("job-1")
+
+    assert len(attempts) == 5
+    assert retry_waits == [1, 2, 4, 8]
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_call_is_not_retried(
+    monkeypatch: pytest.MonkeyPatch, retry_waits: list[float]
+) -> None:
+    attempts: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts.append(request)
+        return httpx.Response(404, json={"detail": "Job not found"})
+
+    async with _hub(monkeypatch, handler) as client:
+        with pytest.raises(RuntimeError, match="HTTP 404"):
+            await client.jobs.get("job-1")
+
+    assert len(attempts) == 1
+    assert retry_waits == []
+
+
+def test_harbor_hub_needs_an_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("HARBOR_API_KEY", raising=False)
 
     with pytest.raises(ValueError, match="HARBOR_API_KEY"):

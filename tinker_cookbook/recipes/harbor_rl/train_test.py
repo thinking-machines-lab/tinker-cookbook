@@ -938,3 +938,17 @@ async def test_hub_group_registers_its_session_and_submits_the_registry_task(
     assert "environment" not in payload
     assert payload["agents"][0]["name"] == "pi"
     assert trajectories.final_rewards_G == [1.0, 0.0]
+
+
+def test_hub_task_name_comes_from_task_toml_before_the_download_path(tmp_path: Path) -> None:
+    task_dir = tmp_path / "dataset-name" / "python-84"
+    named = HarborTask(
+        task_name="python-84",
+        instruction="fix it",
+        task_dir=task_dir,
+        config={"task": {"name": "bigcode/python-84"}},
+    )
+    unnamed = replace(named, config={"metadata": {}})
+
+    assert harbor_train._registry_name(named) == "bigcode/python-84"
+    assert harbor_train._registry_name(unnamed) == "dataset-name/python-84"

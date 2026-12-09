@@ -23,9 +23,10 @@ python -m tinker_cookbook.recipes.harbor_rl.scripts.train_terminal_bench \
 Create the key in [Harbor Hub](https://docs.harborframework.com/hosted-harbor/api-key). Rollouts run
 under that account.
 
-Harbor Hub looks up each task in its registry as `<organization>/<task name>`, the last two
-parts of the downloaded task's path, so the tasks must be published there. Terminal-Bench 2.0
-is. Harbor Hub also chooses the sandbox, so `harbor_environment` does not apply. The rest of
+Harbor Hub looks up each task in its registry, so the tasks must be published there.
+Terminal-Bench 2.0 is. The registry name is the `name` in the task's `task.toml`, or
+`<organization>/<task name>` from the last two parts of the downloaded path when there is
+none. Harbor Hub also chooses the sandbox, so `harbor_environment` does not apply. The rest of
 the next section, from the test settings to the diagram, applies to both setups.
 
 ## Train through your own Harbor server

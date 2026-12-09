@@ -357,6 +357,13 @@ class HarborRelayDatasetBuilder(RLDatasetBuilder):
         return train_dataset, eval_dataset
 
 
+def _registry_name(task: HarborTask) -> str:
+    """Return the name Harbor Hub knows a downloaded task by."""
+    name = task.config.get("task", {}).get("name")
+    # Older tasks carry no name; those download into <organization>/<task name>.
+    return name or f"{task.task_dir.parent.name}/{task.task_name}"
+
+
 def _harbor_client(group: HarborRelayGroupBuilder) -> AsyncHarbor:
     if group.harbor_hub:
         # HarborHub has the AsyncHarbor calls that _run_job and _list_rollouts make.
@@ -388,9 +395,8 @@ async def _run_job(
         "retry": {"max_retries": 0},
     }
     if group.harbor_hub:
-        # Harbor Hub runs registry tasks in its own sandboxes. A downloaded task sits in
-        # <organization>/<task name>, which is its registry name.
-        config["tasks"] = [{"name": f"{group.task.task_dir.parent.name}/{group.task.task_name}"}]
+        # Harbor Hub runs registry tasks in its own sandboxes.
+        config["tasks"] = [{"name": _registry_name(group.task)}]
         del config["environment"]
     job = await client.jobs.submit(config, relay_inference=True, session_id=session.session_id)
     logger.info("Harbor job %s using relay session %s", job.job_id, session.session_id)

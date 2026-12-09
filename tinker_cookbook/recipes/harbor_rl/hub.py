@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 from uuid import uuid4
 
@@ -11,6 +12,8 @@ from pydantic import BaseModel
 HARBOR_HUB_URL = "https://api.harborframework.com/functions/v1/api"
 # Harbor Hub keeps serving each dated API version, so this moves only when these calls do.
 _API_VERSION = "2026-12-07.websocket-trial-summary-relay-url"
+# Seconds to wait before each retry of a call that failed in transit or with 429 or 5xx.
+_RETRY_DELAYS = (1, 2, 4, 8)
 
 
 def hub_api_key() -> str:
@@ -86,20 +89,29 @@ class HarborHub:
         params: dict[str, str | list[str]] | None = None,
         body: dict[str, object] | None = None,
     ) -> dict[str, object]:
-        response = await self._http.request(
-            method,
-            path,
-            params=params,
-            json=body,
-            # Harbor Hub requires a key on every write; each call here is a new operation.
-            headers={"Idempotency-Key": str(uuid4())} if method == "POST" else None,
-        )
-        if response.is_error:
-            raise RuntimeError(
-                f"Harbor Hub {method} {path} failed with HTTP {response.status_code}: "
-                f"{response.text}"
-            )
-        return response.json()
+        # Harbor Hub requires a key on every write. Retries reuse it, so a write that did
+        # land is not repeated.
+        headers = {"Idempotency-Key": str(uuid4())} if method == "POST" else None
+        delays = iter(_RETRY_DELAYS)
+        while True:
+            delay = next(delays, None)
+            try:
+                response = await self._http.request(
+                    method, path, params=params, json=body, headers=headers
+                )
+            except httpx.TransportError as error:
+                if delay is None:
+                    raise RuntimeError(f"Harbor Hub {method} {path} failed: {error!r}") from error
+            else:
+                transient = response.status_code == 429 or response.status_code >= 500
+                if delay is None or not transient:
+                    if response.is_error:
+                        raise RuntimeError(
+                            f"Harbor Hub {method} {path} failed with HTTP "
+                            f"{response.status_code}: {response.text}"
+                        )
+                    return response.json()
+            await asyncio.sleep(delay)
 
 
 class _Sessions:

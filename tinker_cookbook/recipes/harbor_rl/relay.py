@@ -113,8 +113,14 @@ class RelaySession:
         if key.harbor_hub:
             # Harbor Hub's relay is a separate service that only admits registered sessions
             # and does not read the API version.
-            async with HarborHub(key.harbor_server_url) as client:
-                return (await client.sessions.create(self.session_id)).relay_url, None
+            try:
+                async with HarborHub(key.harbor_server_url) as client:
+                    return (await client.sessions.create(self.session_id)).relay_url, None
+            except (RuntimeError, ValueError) as error:
+                raise RelayError(
+                    f"Harbor Hub at {key.harbor_server_url} did not register the relay "
+                    f"session: {error}"
+                ) from error
         from harbor.constants import HARBOR_API_VERSION  # pyright: ignore[reportMissingImports]
 
         # The version AsyncHarbor sends; a Harbor server rejects any other.
