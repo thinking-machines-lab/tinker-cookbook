@@ -14,6 +14,7 @@ import pytest
 import tinker
 
 from tinker_cookbook import checkpoint_utils
+from tinker_cookbook.completers import TokensWithLogprobs
 from tinker_cookbook.rl import train
 from tinker_cookbook.rl.async_training_test import (
     _FakeTokenizer,
@@ -24,8 +25,9 @@ from tinker_cookbook.rl.async_training_test import (
     _SleepEnvGroupBuilder,
     _UnusedDatasetBuilder,
 )
+from tinker_cookbook.rl.metric_util import compute_trajectory_metrics
 from tinker_cookbook.rl.train import Config
-from tinker_cookbook.rl.types import Env, EnvGroupBuilder
+from tinker_cookbook.rl.types import Env, EnvGroupBuilder, Trajectory, TrajectoryGroup, Transition
 from tinker_cookbook.utils import ml_log
 
 GROUP_SIZE = 2
@@ -147,3 +149,25 @@ def test_all_constant_batch_keeps_one_group_and_its_builder(tmp_path):
     assert _tags_with_metrics(row) == set()
     assert row["env/all/total_episodes"] == GROUP_SIZE
     assert row["env/all/reward/total"] == pytest.approx(1.0)
+
+
+def _dummy_trajectory_group() -> TrajectoryGroup:
+    transition = Transition(
+        ob=tinker.ModelInput.from_ints([1]),
+        ac=TokensWithLogprobs(tokens=[2], maybe_logprobs=[-0.5]),
+        reward=1.0,
+        episode_done=True,
+    )
+    return TrajectoryGroup(
+        trajectories_G=[Trajectory(transitions=[transition], final_ob=tinker.ModelInput.empty())],
+        final_rewards_G=[0.0],
+        metrics_G=[{}],
+    )
+
+
+def test_compute_trajectory_metrics_rejects_mismatched_lengths():
+    groups = [_dummy_trajectory_group(), _dummy_trajectory_group()]
+    with pytest.raises(ValueError):
+        compute_trajectory_metrics(groups, [["only_one_taglist"]])
+    with pytest.raises(ValueError):
+        compute_trajectory_metrics(groups[:1], [["tag_a"], ["tag_b"]])

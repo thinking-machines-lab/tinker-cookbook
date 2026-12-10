@@ -2749,11 +2749,11 @@ async def do_sync_training(
                         if id(group) not in kept_ids:
                             count_discarded_rollout(cost_tracker, group)
                             discarded_log.discarded(i_batch)
-                    # Drop the same builders: the train step pairs builders with
-                    # groups by position to attribute per-tag metrics.
-                    env_group_builders_P = [
-                        builder
-                        for builder, group in safezip(env_group_builders_P, trajectory_groups_P)
+                    # Drop the same rollout loops: the train step pairs rollout loops
+                    # with groups by position to attribute per-tag metrics.
+                    rollout_loops_P = [
+                        rollout_loop
+                        for rollout_loop, group in safezip(rollout_loops_P, trajectory_groups_P)
                         if id(group) in kept_ids
                     ]
                     trajectory_groups_P = kept_groups_P
