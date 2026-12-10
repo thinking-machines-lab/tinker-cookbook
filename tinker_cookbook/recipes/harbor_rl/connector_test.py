@@ -3,7 +3,9 @@ import base64
 import json
 import logging
 from collections.abc import Callable
+from http import HTTPStatus
 from unittest.mock import AsyncMock, Mock
+from uuid import UUID
 
 import httpx
 import pytest
@@ -11,6 +13,8 @@ import pytest
 pytest.importorskip("websockets")
 
 from websockets.asyncio.server import ServerConnection, serve
+from websockets.exceptions import InvalidStatus
+from websockets.http11 import Request, Response
 
 from tinker_cookbook.recipes.harbor_rl import connector as connector_module
 from tinker_cookbook.recipes.harbor_rl.connector import (
@@ -126,3 +130,112 @@ async def test_forwarding_failure_after_the_sse_stream_started_is_logged(
         "Proxy forwarding failed for /r/rollout_id/rollout-1/request_id/req-1/v1/messages"
     )
     assert record.exc_info is not None and isinstance(record.exc_info[1], httpx.ReadError)
+
+
+@pytest.fixture
+def no_reconnect_waits(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(connector_module, "RECONNECT_DELAY", 0)
+    monkeypatch.setattr(connector_module, "CONFLICT_RETRY_DELAYS", (0, 0, 0, 0))
+
+
+class _DroppingRelay:
+    """Accept the first connection, drop it, then answer the listed statuses in order."""
+
+    def __init__(self, later_handshakes: list[HTTPStatus]) -> None:
+        self.later_handshakes = later_handshakes
+        self.connector_ids: list[str | None] = []
+        self.reconnected = asyncio.Event()
+
+    def process_request(self, connection: ServerConnection, request: Request) -> Response | None:
+        self.connector_ids.append(request.headers.get("X-Harbor-Connector-Id"))
+        attempt = len(self.connector_ids) - 1
+        status = HTTPStatus.SWITCHING_PROTOCOLS
+        if 0 < attempt <= len(self.later_handshakes):
+            status = self.later_handshakes[attempt - 1]
+        if status == HTTPStatus.SWITCHING_PROTOCOLS:
+            return None
+        return connection.respond(status, "A client is already connected.\n")
+
+    async def handle(self, connection: ServerConnection) -> None:
+        if len(self.connector_ids) == 1:
+            await connection.close()
+            return
+        self.reconnected.set()
+        await connection.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_reconnect_sends_the_same_connector_id(no_reconnect_waits: None) -> None:
+    relay = _DroppingRelay([])
+
+    async with serve(relay.handle, "127.0.0.1", 0, process_request=relay.process_request) as server:
+        port = next(iter(server.sockets)).getsockname()[1]
+        connector = Connector(f"http://127.0.0.1:{port}", "http://proxy.test")
+        connection = asyncio.create_task(connector.run())
+        await asyncio.wait_for(relay.reconnected.wait(), 5)
+        connection.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await connection
+
+    assert relay.connector_ids == [connector.connector_id] * 2
+    assert UUID(connector.connector_id).version == 4
+    assert Connector("http://relay.test", "http://proxy.test").connector_id != (
+        connector.connector_id
+    )
+
+
+@pytest.mark.asyncio
+async def test_conflict_after_a_drop_is_retried_until_the_relay_accepts(
+    no_reconnect_waits: None,
+) -> None:
+    relay = _DroppingRelay([HTTPStatus.CONFLICT, HTTPStatus.CONFLICT])
+
+    async with serve(relay.handle, "127.0.0.1", 0, process_request=relay.process_request) as server:
+        port = next(iter(server.sockets)).getsockname()[1]
+        connector = Connector(f"http://127.0.0.1:{port}", "http://proxy.test")
+        connection = asyncio.create_task(connector.run())
+        await asyncio.wait_for(relay.reconnected.wait(), 5)
+        connection.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await connection
+
+    assert len(relay.connector_ids) == 4
+
+
+@pytest.mark.asyncio
+async def test_conflict_that_outlasts_the_retries_stops_the_connector(
+    no_reconnect_waits: None,
+) -> None:
+    relay = _DroppingRelay([HTTPStatus.CONFLICT] * 10)
+
+    async with serve(relay.handle, "127.0.0.1", 0, process_request=relay.process_request) as server:
+        port = next(iter(server.sockets)).getsockname()[1]
+        connector = Connector(f"http://127.0.0.1:{port}", "http://proxy.test")
+        with pytest.raises(InvalidStatus) as raised:
+            await asyncio.wait_for(connector.run(), 5)
+
+    assert raised.value.response.status_code == 409
+    # The first connection, the refused reconnect, then one attempt per retry delay.
+    assert len(relay.connector_ids) == 2 + len(connector_module.CONFLICT_RETRY_DELAYS)
+
+
+@pytest.mark.asyncio
+async def test_conflict_on_the_first_connect_is_not_retried(no_reconnect_waits: None) -> None:
+    handshakes = 0
+
+    def refuse(connection: ServerConnection, request: Request) -> Response:
+        nonlocal handshakes
+        handshakes += 1
+        return connection.respond(HTTPStatus.CONFLICT, "A client is already connected.\n")
+
+    async def unreachable(connection: ServerConnection) -> None:
+        raise AssertionError("the handshake is refused")
+
+    async with serve(unreachable, "127.0.0.1", 0, process_request=refuse) as server:
+        port = next(iter(server.sockets)).getsockname()[1]
+        connector = Connector(f"http://127.0.0.1:{port}", "http://proxy.test")
+        with pytest.raises(InvalidStatus) as raised:
+            await asyncio.wait_for(connector.run(), 5)
+
+    assert raised.value.response.status_code == 409
+    assert handshakes == 1

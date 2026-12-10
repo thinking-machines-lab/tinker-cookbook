@@ -64,6 +64,14 @@ class HarborTask:
     task_dir: Path  # Convention: environment/Dockerfile, tests/test.sh
     config: dict[str, Any] = field(default_factory=dict)
 
+    def to_dict(self) -> dict[str, str]:
+        """How a logged run config records the task.
+
+        The instruction and task.toml stay on disk in ``task_dir``; a few hundred of them
+        would add megabytes to config.json.
+        """
+        return {"task_name": self.task_name, "task_dir": str(self.task_dir)}
+
 
 def load_harbor_tasks(dataset: str) -> list[HarborTask]:
     """Load Harbor tasks from ~/.cache/harbor/tasks/<dataset>/."""

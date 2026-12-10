@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -14,6 +15,7 @@ from typing_extensions import override
 
 from tinker_cookbook import cli_utils, model_info
 from tinker_cookbook.completers import TinkerTokenCompleter, TokenCompleter
+from tinker_cookbook.exceptions import AllTrajectoriesFailedError
 from tinker_cookbook.recipes.harbor_rl.harbor_env import (
     HarborDataset,
     HarborDatasetBuilder,
@@ -21,15 +23,37 @@ from tinker_cookbook.recipes.harbor_rl.harbor_env import (
     SandboxFactory,
     shuffled_tasks,
 )
-from tinker_cookbook.recipes.harbor_rl.relay import RelayKey, RelaySession, relay_pool
+from tinker_cookbook.recipes.harbor_rl.hub import HARBOR_HUB_URL, HarborHub, hub_api_key
+from tinker_cookbook.recipes.harbor_rl.relay import (
+    IncompleteRolloutError,
+    RelayKey,
+    RelaySession,
+    relay_pool,
+)
 from tinker_cookbook.rl.train import AsyncConfig, Config, main
-from tinker_cookbook.rl.types import RLDataset, RLDatasetBuilder, RolloutLoop, TrajectoryGroup
+from tinker_cookbook.rl.types import (
+    RLDataset,
+    RLDatasetBuilder,
+    RolloutLoop,
+    Trajectory,
+    TrajectoryGroup,
+)
 
 if TYPE_CHECKING:
     from harbor import AsyncHarbor  # pyright: ignore[reportMissingImports]
     from harbor.server.models import RolloutSummary  # pyright: ignore[reportMissingImports]
 
 logger = logging.getLogger(__name__)
+
+# Tasks per Harbor Hub secrets preflight call.
+_PREFLIGHT_TASKS = 100
+# Share of a group's rollouts that must finish for the rest to be trained on, the default
+# of tinker_cookbook.rl.rollout_strategy.MinViableGroup.
+_MIN_GROUP_FRACTION = 0.75
+# Seconds to wait before each new attempt at rollouts that ended before their first model
+# turn. Together with the attempts they outlast a few minutes of a package registry or
+# sandbox outage.
+_RERUN_DELAYS = (30, 60, 120)
 
 
 @chz.chz
@@ -73,6 +97,12 @@ class CLIConfig:
 
     # Service configuration
     harbor_server_url: str | None = None
+    # Run rollouts on Harbor Hub instead of your own Harbor server. Needs HARBOR_API_KEY;
+    # harbor_server_url then defaults to the Harbor Hub API.
+    harbor_hub: bool = False
+    # Harbor Hub organization that owns the jobs, by name. Defaults to your personal
+    # workspace.
+    harbor_organization: str | None = None
     # Harbor environment type that jobs submitted to harbor_server_url run in.
     harbor_environment: str = "modal"
     # Harbor agent that runs each rollout of those jobs.
@@ -88,8 +118,8 @@ class CLIConfig:
     max_steps: int | None = None
 
 
-# With harbor_server_url, the Harbor server runs the sandboxes, the agent's tools and
-# context, and the grader, so the training loop has nowhere to apply these options.
+# With harbor_server_url or harbor_hub, Harbor runs the sandboxes, the agent's tools
+# and context, and the grader, so the training loop has nowhere to apply these options.
 _DIRECT_MODE_OPTIONS = (
     "sandbox_timeout",
     "command_timeout",
@@ -113,9 +143,9 @@ def _reject_direct_mode_options(
         unsupported.append("sandbox_factory")
     if unsupported:
         raise ValueError(
-            f"{', '.join(unsupported)} cannot be set together with harbor_server_url: the "
-            "Harbor server runs the sandboxes, tools and grading. Remove these options, or "
-            "unset harbor_server_url to run sandboxes from the training loop."
+            f"{', '.join(unsupported)} cannot be set together with harbor_server_url or "
+            "harbor_hub: Harbor runs the sandboxes, tools and grading. Remove these options, "
+            "or unset both to run sandboxes from the training loop."
         )
 
 
@@ -149,8 +179,26 @@ async def cli_main(
         else cli_config.max_tokens
     )
 
+    harbor_server_url = cli_config.harbor_server_url
+    harbor_organization_id = None
+    if cli_config.harbor_organization and not cli_config.harbor_hub:
+        raise ValueError("harbor_organization only applies together with harbor_hub.")
+    if cli_config.harbor_hub:
+        hub_api_key()
+        if cli_config.harbor_environment != CLIConfig().harbor_environment:
+            raise ValueError(
+                "harbor_environment cannot be set together with harbor_hub: Harbor Hub "
+                "chooses the sandbox for each rollout."
+            )
+        for task in [*tasks, *(eval_tasks or [])]:
+            _registry_name(task)
+        harbor_server_url = harbor_server_url or HARBOR_HUB_URL
+        if cli_config.harbor_organization:
+            async with HarborHub(harbor_server_url) as hub:
+                harbor_organization_id = await _organization_id(hub, cli_config.harbor_organization)
+
     dataset_builder: RLDatasetBuilder
-    if cli_config.harbor_server_url:
+    if harbor_server_url:
         _reject_direct_mode_options(cli_config, sandbox_factory)
         dataset_builder = HarborRelayDatasetBuilder(
             tasks=tasks,
@@ -159,12 +207,18 @@ async def cli_main(
             batch_size=cli_config.groups_per_batch,
             group_size=cli_config.group_size,
             model_name=cli_config.model_name,
-            harbor_server_url=cli_config.harbor_server_url,
+            harbor_server_url=harbor_server_url,
+            harbor_hub=cli_config.harbor_hub,
+            harbor_organization_id=harbor_organization_id,
             harbor_environment=cli_config.harbor_environment,
             harbor_agent=cli_config.harbor_agent,
             renderer_name=renderer_name,
             max_turns=cli_config.max_turns,
         )
+        if cli_config.harbor_hub:
+            await _check_task_secrets(
+                dataset_builder, [*tasks, *(eval_tasks or [])], cli_config.harbor_organization
+            )
     else:
         if cli_config.harbor_environment != CLIConfig().harbor_environment:
             raise ValueError(
@@ -174,8 +228,8 @@ async def cli_main(
             )
         if cli_config.harbor_agent != CLIConfig().harbor_agent:
             raise ValueError(
-                "harbor_agent only applies together with harbor_server_url. Without a Harbor "
-                "server, the training loop runs its own agent loop."
+                "harbor_agent only applies together with harbor_server_url or harbor_hub. "
+                "Without Harbor, the training loop runs its own agent loop."
             )
         dataset_builder = HarborDatasetBuilder(
             tasks=tasks,
@@ -226,7 +280,7 @@ async def cli_main(
 
     cli_utils.check_log_dir(log_path, behavior_if_exists=cli_config.behavior_if_log_dir_exists)
 
-    if not cli_config.harbor_server_url:
+    if not harbor_server_url:
         await main(config)
     else:
         from tinker_cookbook.capture.store import capture_to_store
@@ -247,11 +301,11 @@ class HarborRelayGroupBuilder(RolloutLoop):
     harbor_server_url: str
     harbor_environment: str = "modal"
     harbor_agent: str = "pi"
+    harbor_hub: bool = False
+    harbor_organization_id: str | None = None
 
     @override
     async def run(self, policy: TokenCompleter) -> TrajectoryGroup:
-        from harbor import AsyncHarbor  # pyright: ignore[reportMissingImports]
-
         policy = cast(TinkerTokenCompleter, policy)
         key = RelayKey(
             sampling_client=policy.sampling_client,
@@ -261,22 +315,51 @@ class HarborRelayGroupBuilder(RolloutLoop):
             model_name=self.model_name,
             renderer_name=self.renderer_name
             or model_info.get_recommended_renderer_name(self.model_name),
+            harbor_hub=self.harbor_hub,
         )
         async with (
             relay_pool().acquire(key) as session,
-            AsyncHarbor(base_url=self.harbor_server_url) as client,
+            _harbor_client(self) as client,
         ):
-            summaries = await _run_job(client, session, self)
-            try:
-                rollouts = [session.finish_rollout(summary) for summary in summaries]
-            finally:
-                # The session outlives this group, so an incomplete rollout must not
-                # leave the rest of the group's turns behind.
-                session.discard_rollouts(summaries)
-            if len(rollouts) != self.group_size:
-                raise ValueError(
-                    f"Incomplete Harbor rollout group: expected {self.group_size} rollouts, "
-                    f"received {len(rollouts)}"
+            rollouts: list[tuple[Trajectory, float]] = []
+            rerun_delays = iter(_RERUN_DELAYS)
+            n_rollouts = self.group_size
+            while True:
+                summaries = await _run_job(client, session, self, n_rollouts)
+                n_rollouts = 0
+                try:
+                    for summary in summaries:
+                        sampled = bool(session.turns.get(str(summary.id)))
+                        try:
+                            rollouts.append(session.finish_rollout(summary))
+                        except IncompleteRolloutError as error:
+                            if sampled:
+                                logger.warning("Task %s: skipping %s", self.task.task_name, error)
+                            else:
+                                # The policy never acted in it, so a new rollout takes its
+                                # place without favoring the rollouts that go well.
+                                n_rollouts += 1
+                                logger.warning("Task %s: %s", self.task.task_name, error)
+                finally:
+                    # The session outlives this group, so no rollout may leave turns behind.
+                    session.discard_rollouts(summaries)
+                delay = next(rerun_delays, None)
+                if n_rollouts == 0 or delay is None:
+                    break
+                logger.warning(
+                    "Task %s: %d rollouts ended before their first model turn; running them "
+                    "again in %d seconds",
+                    self.task.task_name,
+                    n_rollouts,
+                    delay,
+                )
+                await session.wait(delay)
+            floor = math.ceil(_MIN_GROUP_FRACTION * self.group_size)
+            if len(rollouts) < floor:
+                raise AllTrajectoriesFailedError(
+                    f"Only {len(rollouts)}/{self.group_size} rollouts of task "
+                    f"{self.task.task_name} finished, below the minimum viable group size "
+                    f"{floor}; dropping the group"
                 )
             return TrajectoryGroup(
                 [trajectory for trajectory, _ in rollouts],
@@ -307,6 +390,8 @@ class HarborRelayDatasetBuilder(RLDatasetBuilder):
     seed: int = 0
     harbor_environment: str = "modal"
     harbor_agent: str = "pi"
+    harbor_hub: bool = False
+    harbor_organization_id: str | None = None
     renderer_name: str | None = None
     max_turns: int = 10
 
@@ -323,6 +408,8 @@ class HarborRelayDatasetBuilder(RLDatasetBuilder):
                 harbor_server_url=self.harbor_server_url,
                 harbor_environment=self.harbor_environment,
                 harbor_agent=self.harbor_agent,
+                harbor_hub=self.harbor_hub,
+                harbor_organization_id=self.harbor_organization_id,
             )
             for task in tasks
         ]
@@ -340,35 +427,123 @@ class HarborRelayDatasetBuilder(RLDatasetBuilder):
         return train_dataset, eval_dataset
 
 
+def _registry_name(task: HarborTask) -> str:
+    """Return the name Harbor Hub knows a downloaded task by.
+
+    The download folder is the dataset's name, which need not be the organization the
+    task is published under, so the name has to come from the task itself.
+    """
+    name = task.config.get("task", {}).get("name")
+    if not name:
+        raise ValueError(
+            f"harbor_hub needs the registry name of task {task.task_name!r}, but "
+            f"{task.task_dir / 'task.toml'} has no [task] name. Download the dataset by its "
+            "Harbor Hub name, for example "
+            "`harbor download terminal-bench/terminal-bench-2`."
+        )
+    return name
+
+
+async def _organization_id(hub: HarborHub, name: str) -> str:
+    organization = await hub.organizations.get(name)
+    if organization.viewer_role is None:
+        raise ValueError(
+            f"harbor_organization: your Harbor Hub account is not a member of {name!r}."
+        )
+    return organization.id
+
+
+def _harbor_client(group: HarborRelayGroupBuilder) -> AsyncHarbor:
+    if group.harbor_hub:
+        # HarborHub has the AsyncHarbor calls that _run_job and _list_rollouts make.
+        return cast(
+            "AsyncHarbor",
+            HarborHub(group.harbor_server_url, organization_id=group.harbor_organization_id),
+        )
+    from harbor import AsyncHarbor  # pyright: ignore[reportMissingImports]
+
+    return AsyncHarbor(base_url=group.harbor_server_url)
+
+
+async def _check_task_secrets(
+    builder: HarborRelayDatasetBuilder, tasks: list[HarborTask], organization: str | None
+) -> None:
+    """Stop before training if Harbor Hub lacks a secret that a task or its grader needs.
+
+    Without the secret every rollout of that task fails in its sandbox. ``organization`` is
+    the name of the organization the jobs run in, or None for the personal workspace.
+    """
+    missing: dict[str, str] = {}
+    reserved: dict[str, str] = {}
+    async with HarborHub(
+        builder.harbor_server_url, organization_id=builder.harbor_organization_id
+    ) as hub:
+        for start in range(0, len(tasks), _PREFLIGHT_TASKS):
+            batch = tasks[start : start + _PREFLIGHT_TASKS]
+            (group,) = builder._make_group_builders(batch[:1], builder.group_size)
+            names = [{"name": _registry_name(task)} for task in batch]
+            preflight = await hub.secrets.preflight({**_job_config(group), "tasks": names})
+            for requirement in preflight.task_requirements:
+                if requirement.configured and requirement.supplyable:
+                    continue
+                example = "".join(f" (needed by {task})" for task in requirement.sample_tasks[:1])
+                unmet = missing if requirement.supplyable else reserved
+                unmet.setdefault(requirement.env_var, example)
+    problems = []
+    if missing:
+        add_secret = "harbor hub secrets add <NAME>" + (
+            f" --org {organization}" if organization else ""
+        )
+        problems.append(
+            f"Harbor Hub has no secret for {_listed(missing)}. Add each one with "
+            f"`{add_secret}`, then start training again."
+        )
+    if reserved:
+        problems.append(f"Harbor Hub cannot give tasks {_listed(reserved)}: the name is reserved.")
+    if problems:
+        raise ValueError(" ".join(problems))
+
+
+def _listed(examples: dict[str, str]) -> str:
+    return ", ".join(f"{env_var}{example}" for env_var, example in examples.items())
+
+
+def _job_config(group: HarborRelayGroupBuilder) -> dict[str, object]:
+    config: dict[str, object] = {
+        "tasks": [{"path": str(group.task.task_dir.resolve())}],
+        "agents": [
+            {
+                "name": group.harbor_agent,
+                "model_name": group.model_name,
+                # pi has no default API format for a relayed endpoint.
+                "model_api_format": "anthropic_messages",
+                "skip_model_parsing": True,
+                "kwargs": {"max_turns": group.max_turns},
+            }
+        ],
+        "environment": {"type": group.harbor_environment, "delete": True},
+        "n_attempts": group.group_size,
+        "n_concurrent_trials": group.group_size,
+        "retry": {"max_retries": 0},
+    }
+    if group.harbor_hub:
+        # Harbor Hub runs registry tasks in its own sandboxes.
+        config["tasks"] = [{"name": _registry_name(group.task)}]
+        del config["environment"]
+    return config
+
+
 async def _run_job(
-    client: AsyncHarbor, session: RelaySession, group: HarborRelayGroupBuilder
+    client: AsyncHarbor, session: RelaySession, group: HarborRelayGroupBuilder, n_rollouts: int
 ) -> list[RolloutSummary]:
-    """Run one Harbor job to a terminal state and return its rollout summaries."""
-    job = await client.jobs.submit(
-        {
-            "tasks": [{"path": str(group.task.task_dir.resolve())}],
-            "agents": [
-                {
-                    "name": group.harbor_agent,
-                    "model_name": group.model_name,
-                    # pi has no default API format for a relayed endpoint.
-                    "model_api_format": "anthropic_messages",
-                    "skip_model_parsing": True,
-                    "kwargs": {"max_turns": group.max_turns},
-                }
-            ],
-            "environment": {"type": group.harbor_environment, "delete": True},
-            "n_attempts": group.group_size,
-            "n_concurrent_trials": group.group_size,
-            "retry": {"max_retries": 0},
-        },
-        relay_inference=True,
-        session_id=session.session_id,
-    )
+    """Run ``n_rollouts`` of the group's task as one Harbor job and return their summaries."""
+    config = {**_job_config(group), "n_attempts": n_rollouts, "n_concurrent_trials": n_rollouts}
+    job = await client.jobs.submit(config, relay_inference=True, session_id=session.session_id)
     logger.info("Harbor job %s using relay session %s", job.job_id, session.session_id)
     try:
         while (await client.jobs.get(job.job_id)).state not in {"finished", "cancelled"}:
-            await session.wait(1)
+            # A Harbor Hub rollout takes minutes, so poll the shared API less often.
+            await session.wait(5 if group.harbor_hub else 1)
     except BaseException:
         # A failure here must not replace the error or cancellation being handled.
         try:

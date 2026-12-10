@@ -2,7 +2,43 @@
 
 RL training on Harbor formatted tasks (e.g., Terminal Bench 2.0) with sandboxed code execution. An agent gets a bash tool inside a sandboxed container, attempts a task, and receives reward based on test results.
 
-## Train through a Harbor server
+## Train through Harbor Hub
+
+[Harbor Hub](https://docs.harborframework.com/hosted-harbor/relay-inference) runs the sandboxes and relays each model turn back to your training loop, so one terminal is enough. Run these commands from the cookbook root with Python 3.12+.
+
+```bash
+uv venv --python 3.12
+source .venv/bin/activate
+uv pip install -e '.[harbor]'
+harbor download terminal-bench/terminal-bench-2 -o ~/.cache/harbor/tasks/terminal-bench-2.0/
+
+export TINKER_API_KEY="<your-tinker-api-key>"
+export HARBOR_API_KEY="<your-harbor-hub-api-key>"
+python -m tinker_cookbook.recipes.harbor_rl.scripts.train_terminal_bench \
+  harbor_hub=true \
+  dataset=terminal-bench-2.0/terminal-bench-2 \
+  model_name=Qwen/Qwen3.5-4B \
+  groups_per_batch=1 group_size=1 max_steps=2
+```
+
+Create the key in [Harbor Hub](https://docs.harborframework.com/hosted-harbor/api-key). Rollouts run
+in that account's personal workspace. To run them in a team organization, with its credits and
+concurrency limit, add `harbor_organization=<organization-name>`.
+
+Harbor Hub looks up each task in its registry by the `name` in the task's `task.toml`, so
+both the training and the eval tasks must be published there. Download a dataset by its
+Harbor Hub name, as above, to get tasks that carry that name; a task without one raises a
+`ValueError` before training starts. Jobs run the latest published version of each task.
+Harbor Hub also chooses the sandbox, so `harbor_environment` does not apply.
+
+Some tasks need secrets in their sandbox or grader, such as an `OPENAI_API_KEY` for a simulated
+user. Store each one with `harbor hub secrets add <NAME>`, adding `--org <organization-name>`
+when you train with `harbor_organization`. Training checks this before the first step and
+stops with the missing names.
+
+The rest of the next section, from the test settings to the diagram, applies to both setups.
+
+## Train through your own Harbor server
 
 Run these commands from the cookbook root with Python 3.12+. The training loop process and Harbor server can share a virtual environment. If you run them separately, the server needs access to the tasks at the same absolute paths as the training loop.
 
@@ -51,6 +87,10 @@ To see two concurrent jobs share a relay session, set `groups_per_batch=2`.
 The training loop joins Harbor rewards to Tinker's sampled tokens and log probabilities
 by rollout ID. Captures are stored under `<log_path>/capture`.
 
+A rollout that fails before its first model turn, for example while its sandbox cannot
+install the agent, is run again up to three times. A rollout that fails later is left out,
+and its group still trains when at least 75% of the group finished.
+
 By default, Harbor runs each rollout in a Modal sandbox, where the open-source
 [`pi`](https://github.com/earendil-works/pi) agent works on the task and samples every
 model turn from your Tinker model. Two options on the training command change this:
@@ -62,11 +102,11 @@ model turn from your Tinker model. Two options on the training command change th
   `harbor_environment=daytona`. Install it on the Harbor server in terminal 2 first (for
   example `uv pip install 'harbor[daytona]>=0.26.0'` plus that provider's credentials).
 
-With `harbor_server_url` set, the Harbor server runs the sandboxes, the agent's tools and
-the grader. `sandbox_timeout`, `command_timeout`, `grader_timeout`, `max_trajectory_tokens`,
+With `harbor_server_url` or `harbor_hub` set, Harbor runs the sandboxes, the agent's tools
+and the grader. `sandbox_timeout`, `command_timeout`, `grader_timeout`, `max_trajectory_tokens`,
 `max_generation_tokens`, `context_overflow_reward` and a custom `sandbox_factory` only apply
 when you [run without a Harbor server](#run-without-a-harbor-server), so setting any of them
-together with `harbor_server_url` raises a `ValueError`.
+together with either one raises a `ValueError`.
 
 ```mermaid
 sequenceDiagram
@@ -105,7 +145,8 @@ gives the same batches on every run, and another `seed` gives another order.
 
 No tasks are evaluated during training unless you hold some out. `num_eval_tasks=N` on the
 training command holds `N` Terminal-Bench tasks out of training and evaluates the model on
-them every `eval_every` steps and at the end of training, with one rollout per task:
+them every `eval_every` steps and at the end of training, with one rollout per task. This
+works the same with `harbor_hub=true` in place of `harbor_server_url`:
 
 ```bash
 python -m tinker_cookbook.recipes.harbor_rl.scripts.train_terminal_bench \
@@ -116,8 +157,8 @@ python -m tinker_cookbook.recipes.harbor_rl.scripts.train_terminal_bench \
 
 The same tasks are held out on every run, whatever the `seed`, so held-out reward
 (`test/env/all/reward/total`) is comparable between runs. Eval rollouts run the same way as
-training rollouts: as Harbor server jobs with `harbor_server_url`, and in sandboxes created
-by the training loop without it.
+training rollouts: as Harbor jobs with `harbor_server_url` or `harbor_hub`, and in sandboxes
+created by the training loop without either.
 
 To choose the split yourself, pass both lists to `cli_main()` from your own script:
 
