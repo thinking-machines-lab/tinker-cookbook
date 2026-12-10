@@ -97,15 +97,21 @@ def test_prepare_minibatch_returns_the_rollout_usage_plus_the_kl_pass(monkeypatc
         return {"kl_policy_base": 0.0}, REFERENCE_KL_USAGE
 
     monkeypatch.setattr(train, "incorporate_kl_penalty", kl_penalty)
+    rollout_loops_P = [cast(Any, SimpleNamespace(logging_tags=lambda: []))]
     _, _, usage = asyncio.run(
         train.prepare_minibatch(
-            [], [GROUP], cast(Any, None), None, kl_penalty_coef=0.0, kl_discount_factor=0.0
+            rollout_loops_P,
+            [GROUP],
+            cast(Any, None),
+            None,
+            kl_penalty_coef=0.0,
+            kl_discount_factor=0.0,
         )
     )
     assert usage == ROLLOUT_USAGE
     _, metrics, usage = asyncio.run(
         train.prepare_minibatch(
-            [],
+            rollout_loops_P,
             [GROUP],
             cast(Any, None),
             cast(Any, object()),
