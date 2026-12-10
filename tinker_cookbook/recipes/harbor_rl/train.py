@@ -1,9 +1,16 @@
-"""CLI entry point for Harbor RL training."""
+"""CLI entry point for Harbor RL training.
+
+Train on any Harbor dataset, named as on Harbor or given as a local folder of tasks::
+
+    python -m tinker_cookbook.recipes.harbor_rl.train dataset=terminal-bench/terminal-bench-2
+"""
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -17,10 +24,13 @@ from tinker_cookbook import cli_utils, model_info
 from tinker_cookbook.completers import TinkerTokenCompleter, TokenCompleter
 from tinker_cookbook.exceptions import AllTrajectoriesFailedError
 from tinker_cookbook.recipes.harbor_rl.harbor_env import (
+    DATASET_DOC,
     HarborDataset,
     HarborDatasetBuilder,
     HarborTask,
     SandboxFactory,
+    hold_out_eval_tasks,
+    resolve_harbor_tasks,
     shuffled_tasks,
 )
 from tinker_cookbook.recipes.harbor_rl.hub import HARBOR_HUB_URL, HarborHub, hub_api_key
@@ -57,7 +67,27 @@ _RERUN_DELAYS = (30, 60, 120)
 
 
 @chz.chz
-class CLIConfig:
+class HarborOptions:
+    """Options that choose where rollouts run, shared by training and evaluation.
+
+    With neither harbor_server_url nor harbor_hub, this process creates the sandboxes.
+    """
+
+    harbor_server_url: str | None = None
+    # Run rollouts on Harbor Hub instead of your own Harbor server. Needs HARBOR_API_KEY;
+    # harbor_server_url then defaults to the Harbor Hub API.
+    harbor_hub: bool = False
+    # Harbor Hub organization that owns the jobs, by name. Defaults to your personal
+    # workspace.
+    harbor_organization: str | None = None
+    # Harbor environment type that jobs submitted to harbor_server_url run in.
+    harbor_environment: str = "modal"
+    # Harbor agent that runs each rollout of those jobs.
+    harbor_agent: str = "pi"
+
+
+@chz.chz
+class CLIConfig(HarborOptions):
     """Command-line configuration for Harbor RL training."""
 
     # Model configuration
@@ -96,17 +126,6 @@ class CLIConfig:
     save_every: int = 5
 
     # Service configuration
-    harbor_server_url: str | None = None
-    # Run rollouts on Harbor Hub instead of your own Harbor server. Needs HARBOR_API_KEY;
-    # harbor_server_url then defaults to the Harbor Hub API.
-    harbor_hub: bool = False
-    # Harbor Hub organization that owns the jobs, by name. Defaults to your personal
-    # workspace.
-    harbor_organization: str | None = None
-    # Harbor environment type that jobs submitted to harbor_server_url run in.
-    harbor_environment: str = "modal"
-    # Harbor agent that runs each rollout of those jobs.
-    harbor_agent: str = "pi"
     base_url: str | None = None
     behavior_if_log_dir_exists: cli_utils.LogdirBehavior = "ask"
 
@@ -116,6 +135,22 @@ class CLIConfig:
     max_steps_off_policy: int | None = None
 
     max_steps: int | None = None
+
+
+@chz.chz
+class DatasetCLIConfig(CLIConfig):
+    """Command-line configuration for Harbor RL training on a Harbor dataset."""
+
+    dataset: str = chz.field(doc=f"Tasks to train on. {DATASET_DOC}")
+    eval_dataset: str | None = chz.field(
+        default=None,
+        doc="Tasks evaluated every eval_every steps, named like dataset. Cannot be set "
+        "together with num_eval_tasks.",
+    )
+    num_eval_tasks: int = chz.field(
+        default=0,
+        doc="Tasks of dataset held out of training and evaluated every eval_every steps.",
+    )
 
 
 # With harbor_server_url or harbor_hub, Harbor runs the sandboxes, the agent's tools
@@ -131,22 +166,61 @@ _DIRECT_MODE_OPTIONS = (
 
 
 def _reject_direct_mode_options(
-    cli_config: CLIConfig, sandbox_factory: SandboxFactory | None
+    config: HarborOptions,
+    defaults: HarborOptions,
+    options: Sequence[str],
+    sandbox_factory: SandboxFactory | None,
 ) -> None:
-    defaults = CLIConfig()
-    unsupported = [
-        name
-        for name in _DIRECT_MODE_OPTIONS
-        if getattr(cli_config, name) != getattr(defaults, name)
-    ]
+    """Raise if ``config`` changes any of ``options`` from ``defaults`` or has a sandbox factory."""
+    unsupported = [name for name in options if getattr(config, name) != getattr(defaults, name)]
     if sandbox_factory is not None:
         unsupported.append("sandbox_factory")
     if unsupported:
         raise ValueError(
             f"{', '.join(unsupported)} cannot be set together with harbor_server_url or "
             "harbor_hub: Harbor runs the sandboxes, tools and grading. Remove these options, "
-            "or unset both to run sandboxes from the training loop."
+            "or unset both to run the sandboxes from this process."
         )
+
+
+async def _resolve_harbor(
+    options: HarborOptions, tasks: list[HarborTask]
+) -> tuple[str | None, str | None]:
+    """Check the Harbor options and return where the rollouts of ``tasks`` run.
+
+    Returns the Harbor server URL, None when this process creates the sandboxes, and the ID
+    of the Harbor Hub organization that owns the jobs, None for the personal workspace.
+    """
+    defaults = HarborOptions()
+    if options.harbor_organization and not options.harbor_hub:
+        raise ValueError("harbor_organization only applies together with harbor_hub.")
+    if options.harbor_hub:
+        hub_api_key()
+        if options.harbor_environment != defaults.harbor_environment:
+            raise ValueError(
+                "harbor_environment cannot be set together with harbor_hub: Harbor Hub "
+                "chooses the sandbox for each rollout."
+            )
+        for task in tasks:
+            _registry_name(task)
+        harbor_server_url = options.harbor_server_url or HARBOR_HUB_URL
+        if not options.harbor_organization:
+            return harbor_server_url, None
+        async with HarborHub(harbor_server_url) as hub:
+            return harbor_server_url, await _organization_id(hub, options.harbor_organization)
+    if options.harbor_server_url:
+        return options.harbor_server_url, None
+    if options.harbor_environment != defaults.harbor_environment:
+        raise ValueError(
+            "harbor_environment only applies together with harbor_server_url. Without a "
+            "Harbor server, pass a sandbox_factory to change the sandbox backend."
+        )
+    if options.harbor_agent != defaults.harbor_agent:
+        raise ValueError(
+            "harbor_agent only applies together with harbor_server_url or harbor_hub. "
+            "Without Harbor, this process runs its own agent loop."
+        )
+    return None, None
 
 
 async def cli_main(
@@ -179,28 +253,13 @@ async def cli_main(
         else cli_config.max_tokens
     )
 
-    harbor_server_url = cli_config.harbor_server_url
-    harbor_organization_id = None
-    if cli_config.harbor_organization and not cli_config.harbor_hub:
-        raise ValueError("harbor_organization only applies together with harbor_hub.")
-    if cli_config.harbor_hub:
-        hub_api_key()
-        if cli_config.harbor_environment != CLIConfig().harbor_environment:
-            raise ValueError(
-                "harbor_environment cannot be set together with harbor_hub: Harbor Hub "
-                "chooses the sandbox for each rollout."
-            )
-        for task in [*tasks, *(eval_tasks or [])]:
-            _registry_name(task)
-        harbor_server_url = harbor_server_url or HARBOR_HUB_URL
-        if cli_config.harbor_organization:
-            async with HarborHub(harbor_server_url) as hub:
-                harbor_organization_id = await _organization_id(hub, cli_config.harbor_organization)
+    all_tasks = [*tasks, *(eval_tasks or [])]
+    harbor_server_url, harbor_organization_id = await _resolve_harbor(cli_config, all_tasks)
 
     dataset_builder: RLDatasetBuilder
     if harbor_server_url:
-        _reject_direct_mode_options(cli_config, sandbox_factory)
-        dataset_builder = HarborRelayDatasetBuilder(
+        _reject_direct_mode_options(cli_config, CLIConfig(), _DIRECT_MODE_OPTIONS, sandbox_factory)
+        relay_dataset_builder = HarborRelayDatasetBuilder(
             tasks=tasks,
             eval_tasks=eval_tasks,
             seed=cli_config.seed,
@@ -217,20 +276,11 @@ async def cli_main(
         )
         if cli_config.harbor_hub:
             await _check_task_secrets(
-                dataset_builder, [*tasks, *(eval_tasks or [])], cli_config.harbor_organization
+                relay_dataset_builder._make_group_builders(all_tasks, cli_config.group_size),
+                cli_config.harbor_organization,
             )
+        dataset_builder = relay_dataset_builder
     else:
-        if cli_config.harbor_environment != CLIConfig().harbor_environment:
-            raise ValueError(
-                "harbor_environment only applies together with harbor_server_url. Without a "
-                "Harbor server, pass a sandbox_factory to cli_main() to change the sandbox "
-                "backend."
-            )
-        if cli_config.harbor_agent != CLIConfig().harbor_agent:
-            raise ValueError(
-                "harbor_agent only applies together with harbor_server_url or harbor_hub. "
-                "Without Harbor, the training loop runs its own agent loop."
-            )
         dataset_builder = HarborDatasetBuilder(
             tasks=tasks,
             eval_tasks=eval_tasks,
@@ -287,6 +337,26 @@ async def cli_main(
 
         with capture_to_store(run_name, data_dir=Path(log_path) / "capture"):
             await main(config)
+
+
+async def train_on_dataset(cli_config: DatasetCLIConfig) -> None:
+    """Train on the tasks of ``cli_config.dataset``.
+
+    The run evaluates on the tasks of ``eval_dataset``, or on ``num_eval_tasks`` tasks
+    held out of ``dataset``.
+    """
+    if cli_config.eval_dataset is not None and cli_config.num_eval_tasks != 0:
+        raise ValueError(
+            "eval_dataset and num_eval_tasks both choose the tasks to evaluate on; set only "
+            f"one of them. Got eval_dataset={cli_config.eval_dataset!r} and "
+            f"num_eval_tasks={cli_config.num_eval_tasks}."
+        )
+    tasks = await resolve_harbor_tasks(cli_config.dataset)
+    if cli_config.eval_dataset is not None:
+        train_tasks, eval_tasks = tasks, await resolve_harbor_tasks(cli_config.eval_dataset)
+    else:
+        train_tasks, eval_tasks = hold_out_eval_tasks(tasks, cli_config.num_eval_tasks)
+    await cli_main(cli_config, train_tasks, eval_tasks=eval_tasks)
 
 
 @dataclass(frozen=True)
@@ -466,29 +536,30 @@ def _harbor_client(group: HarborRelayGroupBuilder) -> AsyncHarbor:
 
 
 async def _check_task_secrets(
-    builder: HarborRelayDatasetBuilder, tasks: list[HarborTask], organization: str | None
+    groups: Sequence[HarborRelayGroupBuilder], organization: str | None
 ) -> None:
-    """Stop before training if Harbor Hub lacks a secret that a task or its grader needs.
+    """Stop before any rollout if Harbor Hub lacks a secret that a task or its grader needs.
 
-    Without the secret every rollout of that task fails in its sandbox. ``organization`` is
-    the name of the organization the jobs run in, or None for the personal workspace.
+    Without the secret every rollout of that task fails in its sandbox. ``groups`` hold the
+    tasks of the run. ``organization`` is the name of the organization the jobs run in, or
+    None for the personal workspace.
     """
     missing: dict[str, str] = {}
     reserved: dict[str, str] = {}
-    async with HarborHub(
-        builder.harbor_server_url, organization_id=builder.harbor_organization_id
-    ) as hub:
-        for start in range(0, len(tasks), _PREFLIGHT_TASKS):
-            batch = tasks[start : start + _PREFLIGHT_TASKS]
-            (group,) = builder._make_group_builders(batch[:1], builder.group_size)
-            names = [{"name": _registry_name(task)} for task in batch]
+    for start in range(0, len(groups), _PREFLIGHT_TASKS):
+        batch = groups[start : start + _PREFLIGHT_TASKS]
+        group = batch[0]
+        names = [{"name": _registry_name(member.task)} for member in batch]
+        async with HarborHub(
+            group.harbor_server_url, organization_id=group.harbor_organization_id
+        ) as hub:
             preflight = await hub.secrets.preflight({**_job_config(group), "tasks": names})
-            for requirement in preflight.task_requirements:
-                if requirement.configured and requirement.supplyable:
-                    continue
-                example = "".join(f" (needed by {task})" for task in requirement.sample_tasks[:1])
-                unmet = missing if requirement.supplyable else reserved
-                unmet.setdefault(requirement.env_var, example)
+        for requirement in preflight.task_requirements:
+            if requirement.configured and requirement.supplyable:
+                continue
+            example = "".join(f" (needed by {task})" for task in requirement.sample_tasks[:1])
+            unmet = missing if requirement.supplyable else reserved
+            unmet.setdefault(requirement.env_var, example)
     problems = []
     if missing:
         add_secret = "harbor hub secrets add <NAME>" + (
@@ -496,7 +567,7 @@ async def _check_task_secrets(
         )
         problems.append(
             f"Harbor Hub has no secret for {_listed(missing)}. Add each one with "
-            f"`{add_secret}`, then start training again."
+            f"`{add_secret}`, then start the run again."
         )
     if reserved:
         problems.append(f"Harbor Hub cannot give tasks {_listed(reserved)}: the name is reserved.")
@@ -566,3 +637,7 @@ async def _list_rollouts(client: AsyncHarbor, job_id: UUID | str) -> list[Rollou
         if not page.next_page_token:
             return rollouts
         token = page.next_page_token
+
+
+if __name__ == "__main__":
+    asyncio.run(train_on_dataset(chz.entrypoint(DatasetCLIConfig)))

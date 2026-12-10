@@ -30,6 +30,11 @@ from tinker_cookbook.tool_use.agent_tool_message_env import RewardFn
 logger = logging.getLogger(__name__)
 
 HARBOR_CACHE_DIR = Path.home() / ".cache" / "harbor" / "tasks"
+# Help text of the dataset options of the training and evaluation commands.
+DATASET_DOC = (
+    "A folder of Harbor tasks (a path, or a folder name under ~/.cache/harbor/tasks/), or "
+    "the name of a Harbor dataset to download, such as terminal-bench/terminal-bench-2."
+)
 HARBOR_SYSTEM_PROMPT = (
     "You are a skilled software engineer working in a sandboxed environment. "
     "You have access to a bash tool to execute commands. "
@@ -73,23 +78,84 @@ class HarborTask:
         return {"task_name": self.task_name, "task_dir": str(self.task_dir)}
 
 
+def _dataset_folder(dataset: str) -> Path | None:
+    """The local folder that ``dataset`` names, or None when there is none."""
+    for folder in (Path(dataset).expanduser(), HARBOR_CACHE_DIR / dataset):
+        if folder.is_dir():
+            return folder
+    return None
+
+
+def _no_dataset_folder(dataset: str) -> str:
+    return f"There is no folder {Path(dataset).expanduser()} or {HARBOR_CACHE_DIR / dataset}"
+
+
+def _load_task(task_dir: Path, task_name: str) -> HarborTask:
+    return HarborTask(
+        task_name=task_name,
+        instruction=(task_dir / "instruction.md").read_text(),
+        task_dir=task_dir,
+        config=tomllib.loads((task_dir / "task.toml").read_text()),
+    )
+
+
 def load_harbor_tasks(dataset: str) -> list[HarborTask]:
-    """Load Harbor tasks from ~/.cache/harbor/tasks/<dataset>/."""
-    tasks_dir = HARBOR_CACHE_DIR / dataset
-    tasks: list[HarborTask] = []
-    for task_dir in sorted(tasks_dir.iterdir()):
-        if not task_dir.is_dir():
-            continue
-        tasks.append(
-            HarborTask(
-                task_name=task_dir.name,
-                instruction=(task_dir / "instruction.md").read_text(),
-                task_dir=task_dir,
-                config=tomllib.loads((task_dir / "task.toml").read_text()),
-            )
+    """Load the Harbor tasks in a dataset folder, one task per subfolder.
+
+    ``dataset`` is a path to the folder, or a folder name under ~/.cache/harbor/tasks/.
+    :func:`resolve_harbor_tasks` also takes the name of a Harbor dataset to download.
+    """
+    folder = _dataset_folder(dataset)
+    if folder is None:
+        raise FileNotFoundError(f"{_no_dataset_folder(dataset)}.")
+    tasks = [
+        _load_task(task_dir, task_dir.name) for task_dir in folder.iterdir() if task_dir.is_dir()
+    ]
+    return sorted(tasks, key=lambda task: task.task_name)
+
+
+async def resolve_harbor_tasks(dataset: str) -> list[HarborTask]:
+    """Load the Harbor tasks of ``dataset``, downloading it when it is not a local folder.
+
+    A folder is found as in :func:`load_harbor_tasks`. Any other ``dataset`` is the name
+    of a Harbor dataset: ``org/name`` on Harbor Hub, such as
+    ``terminal-bench/terminal-bench-2``, or ``name@version`` in the Harbor registry, such
+    as ``terminal-bench@2.0``. Harbor downloads the tasks into its cache, so a later call
+    for the same dataset downloads nothing. Harbor Hub is asked with ``HARBOR_API_KEY``
+    when that is set, and with the Harbor login otherwise.
+    """
+    if _dataset_folder(dataset) is not None:
+        return load_harbor_tasks(dataset)
+    try:
+        from harbor.registry.client.factory import (  # pyright: ignore[reportMissingImports]
+            RegistryClientFactory,
         )
-    tasks.sort(key=lambda t: t.task_name)
-    return tasks
+        from harbor.registry.client.package import (  # pyright: ignore[reportMissingImports]
+            PackageDatasetClient,
+        )
+    except ModuleNotFoundError as error:
+        raise ModuleNotFoundError(
+            f"{_no_dataset_folder(dataset)}, and downloading {dataset!r} as a Harbor dataset "
+            "needs the harbor package. Pass a folder of tasks, or install harbor with "
+            "`uv pip install -e '.[harbor]'`."
+        ) from error
+
+    client = PackageDatasetClient() if "/" in dataset else RegistryClientFactory.create()
+    # The commands load their tasks before they set up logging.
+    print(
+        f"Loading Harbor dataset {dataset}, which downloads its tasks on first use",
+        flush=True,
+    )
+    try:
+        items = await client.download_dataset(dataset)
+    except ValueError as error:
+        raise ValueError(
+            f"{_no_dataset_folder(dataset)}, and Harbor has no dataset {dataset!r}: {error}"
+        ) from error
+    # Harbor caches a Hub task in a folder named after its content hash, so the task's
+    # name comes from its ID, which is org/name for a Hub task.
+    tasks = [_load_task(item.downloaded_path, item.id.get_name().split("/")[-1]) for item in items]
+    return sorted(tasks, key=lambda task: task.task_name)
 
 
 def hold_out_eval_tasks(

@@ -29,6 +29,12 @@ from tinker_cookbook.recipes.harbor_rl.harbor_env import (
     HarborTask,
     default_sandbox_factory,
     hold_out_eval_tasks,
+    load_harbor_tasks,
+)
+from tinker_cookbook.recipes.harbor_rl.harbor_env_test import (
+    FakeDatasetClient,
+    install_fake_harbor_datasets,
+    write_dataset,
 )
 from tinker_cookbook.recipes.harbor_rl.hub import HARBOR_HUB_URL, HarborHub
 from tinker_cookbook.recipes.harbor_rl.relay import RelayError, RelayKey
@@ -37,9 +43,9 @@ from tinker_cookbook.recipes.harbor_rl.relay_test import (
     _install_fake_relay,
     _sample_response,
 )
-from tinker_cookbook.recipes.harbor_rl.scripts import train_terminal_bench
 from tinker_cookbook.recipes.harbor_rl.train import (
     CLIConfig,
+    DatasetCLIConfig,
     HarborRelayDatasetBuilder,
     HarborRelayGroupBuilder,
     cli_main,
@@ -912,30 +918,141 @@ def test_logged_config_records_each_task_by_name_and_folder(tmp_path: Path, rela
     assert logged["tasks"] == logged["eval_tasks"] == [record]
 
 
+def _run_train_module(monkeypatch: pytest.MonkeyPatch, *args: str) -> AsyncMock:
+    """Run ``python -m tinker_cookbook.recipes.harbor_rl.train <args>`` up to the training loop.
+
+    Returns the mock that stands in for the training loop.
+    """
+    main = AsyncMock()
+    monkeypatch.setattr("tinker_cookbook.rl.train.main", main)
+    assert harbor_train.__file__ is not None
+    monkeypatch.setattr(sys, "argv", [harbor_train.__file__, *args])
+    runpy.run_path(harbor_train.__file__, run_name="__main__")
+    return main
+
+
 @pytest.mark.parametrize(("args", "num_eval_tasks"), [([], 0), (["num_eval_tasks=3"], 3)])
-def test_terminal_bench_script_holds_out_num_eval_tasks_for_eval(
+def test_train_module_trains_on_the_dataset_folder_and_holds_out_num_eval_tasks(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, args: list[str], num_eval_tasks: int
 ) -> None:
-    tasks = [
-        HarborTask(task_name=f"task-{i}", instruction="Solve it", task_dir=tmp_path)
-        for i in range(10)
-    ]
-    load_harbor_tasks = Mock(return_value=tasks)
-    script_cli_main = AsyncMock()
-    monkeypatch.setattr(harbor_env, "load_harbor_tasks", load_harbor_tasks)
-    monkeypatch.setattr(harbor_train, "cli_main", script_cli_main)
-    assert train_terminal_bench.__file__ is not None
-    monkeypatch.setattr(sys, "argv", [train_terminal_bench.__file__, "seed=7", *args])
+    dataset = str(tmp_path / "my-dataset")
+    write_dataset(tmp_path / "my-dataset", [f"task-{i}" for i in range(10)])
 
-    runpy.run_path(train_terminal_bench.__file__, run_name="__main__")
+    main = _run_train_module(
+        monkeypatch,
+        f"dataset={dataset}",
+        "seed=7",
+        f"log_path={tmp_path / 'run'}",
+        "behavior_if_log_dir_exists=delete",
+        *args,
+    )
 
-    load_harbor_tasks.assert_called_once_with("terminal-bench-2.0/terminal-bench")
-    (call,) = script_cli_main.await_args_list
-    cli_config, train_tasks = call.args
-    eval_tasks = call.kwargs["eval_tasks"]
-    assert cli_config.seed == 7
+    (call,) = main.await_args_list
+    (config,) = call.args
+    builder = config.dataset_builder
+    assert isinstance(builder, HarborDatasetBuilder)
+    assert builder.seed == 7
+    train_tasks, eval_tasks = hold_out_eval_tasks(load_harbor_tasks(dataset), num_eval_tasks)
     assert (len(train_tasks), len(eval_tasks)) == (10 - num_eval_tasks, num_eval_tasks)
-    assert (train_tasks, eval_tasks) == hold_out_eval_tasks(tasks, num_eval_tasks)
+    assert (builder.tasks, builder.eval_tasks) == (train_tasks, eval_tasks)
+
+
+def test_train_module_evaluates_on_eval_dataset_and_trains_on_all_of_dataset(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    write_dataset(tmp_path / "train-dataset", [f"train-{i}" for i in range(10)])
+    write_dataset(tmp_path / "eval-dataset", [f"eval-{i}" for i in range(3)])
+
+    main = _run_train_module(
+        monkeypatch,
+        f"dataset={tmp_path / 'train-dataset'}",
+        f"eval_dataset={tmp_path / 'eval-dataset'}",
+        "eval_every=5",
+        f"log_path={tmp_path / 'run'}",
+        "behavior_if_log_dir_exists=delete",
+    )
+
+    (call,) = main.await_args_list
+    (config,) = call.args
+    builder = config.dataset_builder
+    assert config.eval_every == 5
+    assert [task.task_name for task in builder.tasks] == [f"train-{i}" for i in range(10)]
+    assert [task.task_name for task in builder.eval_tasks] == ["eval-0", "eval-1", "eval-2"]
+    assert builder.tasks == load_harbor_tasks(str(tmp_path / "train-dataset"))
+    assert builder.eval_tasks == load_harbor_tasks(str(tmp_path / "eval-dataset"))
+
+
+def test_train_module_downloads_datasets_named_as_on_harbor(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(harbor_env, "HARBOR_CACHE_DIR", tmp_path / "cache")
+    hub = FakeDatasetClient()
+    train_tasks = hub.add_hub_dataset(tmp_path / "cache", "my-org/train", ["task-a", "task-b"])
+    eval_tasks = hub.add_hub_dataset(tmp_path / "cache", "my-org/eval", ["task-c"])
+    install_fake_harbor_datasets(monkeypatch, hub, FakeDatasetClient())
+
+    main = _run_train_module(
+        monkeypatch,
+        "dataset=my-org/train",
+        "eval_dataset=my-org/eval",
+        f"log_path={tmp_path / 'run'}",
+        "behavior_if_log_dir_exists=delete",
+    )
+
+    (call,) = main.await_args_list
+    (config,) = call.args
+    builder = config.dataset_builder
+    assert (builder.tasks, builder.eval_tasks) == (train_tasks, eval_tasks)
+    assert hub.downloaded == ["my-org/train", "my-org/eval"]
+
+
+def test_train_module_rejects_eval_dataset_together_with_num_eval_tasks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    resolve_harbor_tasks = AsyncMock()
+    monkeypatch.setattr(harbor_env, "resolve_harbor_tasks", resolve_harbor_tasks)
+
+    with pytest.raises(
+        ValueError,
+        match=r"^eval_dataset and num_eval_tasks both choose the tasks to evaluate on; set "
+        r"only one of them\. Got eval_dataset='my-org/eval' and num_eval_tasks=3\.$",
+    ):
+        _run_train_module(
+            monkeypatch, "dataset=my-org/train", "eval_dataset=my-org/eval", "num_eval_tasks=3"
+        )
+
+    resolve_harbor_tasks.assert_not_called()
+
+
+def test_train_module_requires_a_dataset(monkeypatch: pytest.MonkeyPatch) -> None:
+    resolve_harbor_tasks = AsyncMock()
+    monkeypatch.setattr(harbor_env, "resolve_harbor_tasks", resolve_harbor_tasks)
+
+    with pytest.raises(
+        chz.blueprint.MissingBlueprintArg,
+        match=r"^Missing required arguments for parameter\(s\): dataset$",
+    ):
+        _run_train_module(monkeypatch, "seed=7")
+
+    resolve_harbor_tasks.assert_not_called()
+
+
+def test_train_module_help_explains_the_dataset_options() -> None:
+    help_text = chz.Blueprint(DatasetCLIConfig).get_help(color=False)
+
+    assert (
+        "Tasks to train on. A folder of Harbor tasks (a path, or a folder name under "
+        "~/.cache/harbor/tasks/), or the name of a Harbor dataset to download, such as "
+        "terminal-bench/terminal-bench-2." in help_text
+    )
+    assert (
+        "Tasks evaluated every eval_every steps, named like dataset. Cannot be set together "
+        "with num_eval_tasks." in help_text
+    )
+    assert (
+        "Tasks of dataset held out of training and evaluated every eval_every steps." in help_text
+    )
 
 
 def _hub_cli_config(tmp_path: Path) -> CLIConfig:
@@ -1264,7 +1381,7 @@ async def test_hub_mode_stops_before_training_when_a_task_secret_is_missing(
     assert str(raised.value) == (
         "Harbor Hub has no secret for OPENAI_API_KEY (needed by my-org/task-0), "
         f"OPENAI_BASE_URL (needed by my-org/task-0). Add each one with `{add_secret}`, "
-        "then start training again."
+        "then start the run again."
     )
     main.assert_not_awaited()
 
@@ -1290,7 +1407,7 @@ async def test_secrets_check_names_a_secret_without_a_sample_task_and_a_reserved
 
     assert str(raised.value) == (
         "Harbor Hub has no secret for HF_TOKEN, WANDB_API_KEY. Add each one with "
-        "`harbor hub secrets add <NAME>`, then start training again. Harbor Hub cannot give "
+        "`harbor hub secrets add <NAME>`, then start the run again. Harbor Hub cannot give "
         "tasks HARBOR_API_KEY (needed by my-org/task-0): the name is reserved."
     )
     main.assert_not_awaited()

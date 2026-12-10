@@ -1,16 +1,22 @@
-"""Task order and train/eval split of the Harbor dataset builders."""
+"""Task order and train/eval split of the Harbor dataset builders, and dataset loading."""
 
+import sys
+import types
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from tinker_cookbook.recipes.harbor_rl import harbor_env
 from tinker_cookbook.recipes.harbor_rl.harbor_env import (
     HarborDatasetBuilder,
     HarborEnvGroupBuilder,
     HarborTask,
     hold_out_eval_tasks,
+    load_harbor_tasks,
+    resolve_harbor_tasks,
 )
 from tinker_cookbook.recipes.harbor_rl.train import (
     HarborRelayDatasetBuilder,
@@ -55,6 +61,86 @@ def _tasks(prefix: str, count: int) -> list[HarborTask]:
         )
         for i in range(count)
     ]
+
+
+def _write_task(task_dir: Path, name: str) -> None:
+    task_dir.mkdir(parents=True)
+    (task_dir / "instruction.md").write_text(f"Solve {name}")
+    (task_dir / "task.toml").write_text(f'[task]\nname = "my-org/{name}"\n')
+
+
+def _written_task(task_dir: Path, name: str) -> HarborTask:
+    """The task that loading a folder written by ``_write_task`` gives."""
+    return HarborTask(
+        task_name=name,
+        instruction=f"Solve {name}",
+        task_dir=task_dir,
+        config={"task": {"name": f"my-org/{name}"}},
+    )
+
+
+def write_dataset(folder: Path, task_names: list[str]) -> None:
+    """Write a Harbor dataset folder: one folder per task under ``folder``."""
+    for name in task_names:
+        _write_task(folder / name, name)
+
+
+@dataclass(frozen=True)
+class _FakeTaskId:
+    name: str
+
+    def get_name(self) -> str:
+        return self.name
+
+
+@dataclass(frozen=True)
+class _FakeDownloadedItem:
+    id: _FakeTaskId
+    downloaded_path: Path
+
+
+@dataclass
+class FakeDatasetClient:
+    """Stands in for a Harbor dataset client: "downloads" the datasets it was given."""
+
+    datasets: dict[str, list[_FakeDownloadedItem]] = field(default_factory=dict)
+    downloaded: list[str] = field(default_factory=list)
+
+    async def download_dataset(self, name: str) -> list[_FakeDownloadedItem]:
+        self.downloaded.append(name)
+        if name not in self.datasets:
+            raise ValueError(f"Dataset {name} not found")
+        return self.datasets[name]
+
+    def add_hub_dataset(self, cache: Path, name: str, task_names: list[str]) -> list[HarborTask]:
+        """Cache a Harbor Hub dataset as Harbor does, and return its tasks sorted by name.
+
+        Harbor caches each Hub task in a folder named after its content hash.
+        """
+        items = []
+        for task_name in task_names:
+            task_dir = cache / "packages" / "my-org" / task_name / f"sha-of-{task_name}"
+            _write_task(task_dir, task_name)
+            items.append(_FakeDownloadedItem(_FakeTaskId(f"my-org/{task_name}"), task_dir))
+        self.datasets[name] = items
+        return [_written_task(item.downloaded_path, item.id.name.split("/")[1]) for item in items]
+
+
+def install_fake_harbor_datasets(
+    monkeypatch: pytest.MonkeyPatch, hub: FakeDatasetClient, registry: FakeDatasetClient
+) -> None:
+    """Make Harbor's Hub client ``hub`` and its registry client ``registry``."""
+    package = types.ModuleType("harbor.registry.client.package")
+    monkeypatch.setattr(package, "PackageDatasetClient", lambda: hub, raising=False)
+    factory = types.ModuleType("harbor.registry.client.factory")
+    monkeypatch.setattr(
+        factory,
+        "RegistryClientFactory",
+        types.SimpleNamespace(create=lambda: registry),
+        raising=False,
+    )
+    monkeypatch.setitem(sys.modules, package.__name__, package)
+    monkeypatch.setitem(sys.modules, factory.__name__, factory)
 
 
 def _groups(dataset: RLDataset) -> list[HarborGroup]:
@@ -199,3 +285,187 @@ def test_hold_out_eval_tasks_rejects_a_count_that_is_negative_or_leaves_nothing_
         rf"so that some tasks are left to train on; got {num_eval_tasks}$",
     ):
         hold_out_eval_tasks(_tasks("task", 10), num_eval_tasks)
+
+
+def _no_harbor(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make importing Harbor's dataset clients fail, as when harbor is not installed."""
+    monkeypatch.setitem(sys.modules, "harbor.registry.client.package", None)
+    monkeypatch.setitem(sys.modules, "harbor.registry.client.factory", None)
+
+
+@pytest.fixture
+def dataset_places(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[Path, Path]:
+    """An empty working directory and an empty Harbor cache folder, as ``(cwd, cache)``."""
+    cwd, cache = tmp_path / "cwd", tmp_path / "cache"
+    cwd.mkdir()
+    cache.mkdir()
+    monkeypatch.chdir(cwd)
+    monkeypatch.setattr(harbor_env, "HARBOR_CACHE_DIR", cache)
+    return cwd, cache
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("dataset", "folder"),
+    [
+        ("my-dataset", "cwd/my-dataset"),
+        ("./downloads/my-dataset", "cwd/downloads/my-dataset"),
+        ("{tmp_path}/elsewhere/my-dataset", "elsewhere/my-dataset"),
+        ("my-dataset-1.0/my-dataset", "cache/my-dataset-1.0/my-dataset"),
+    ],
+    ids=["folder in cwd", "relative path", "absolute path", "cache folder name"],
+)
+async def test_tasks_load_from_a_folder_path_or_a_cache_folder_name(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    dataset_places: tuple[Path, Path],
+    dataset: str,
+    folder: str,
+) -> None:
+    _no_harbor(monkeypatch)
+    dataset = dataset.format(tmp_path=tmp_path)
+    write_dataset(tmp_path / folder, ["task-b", "task-a"])
+
+    tasks = load_harbor_tasks(dataset)
+
+    assert [task.task_name for task in tasks] == ["task-a", "task-b"]
+    assert [task.task_dir.resolve() for task in tasks] == [
+        tmp_path / folder / "task-a",
+        tmp_path / folder / "task-b",
+    ]
+    assert tasks == [_written_task(task.task_dir, task.task_name) for task in tasks]
+    assert await resolve_harbor_tasks(dataset) == tasks
+
+
+def test_a_home_relative_path_loads_from_the_home_folder(
+    monkeypatch: pytest.MonkeyPatch, dataset_places: tuple[Path, Path], tmp_path: Path
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    write_dataset(tmp_path / "home" / "my-dataset", ["task-a"])
+
+    assert load_harbor_tasks("~/my-dataset") == [
+        _written_task(tmp_path / "home" / "my-dataset" / "task-a", "task-a")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_folder_in_the_working_directory_wins_over_the_cache_and_harbor(
+    monkeypatch: pytest.MonkeyPatch, dataset_places: tuple[Path, Path]
+) -> None:
+    cwd, cache = dataset_places
+    hub = FakeDatasetClient()
+    hub.add_hub_dataset(cache, "my-org/my-dataset", ["hub-task"])
+    install_fake_harbor_datasets(monkeypatch, hub, FakeDatasetClient())
+    write_dataset(cwd / "my-org" / "my-dataset", ["cwd-task"])
+    write_dataset(cache / "my-org" / "my-dataset", ["cache-task"])
+
+    tasks = await resolve_harbor_tasks("my-org/my-dataset")
+
+    assert tasks == load_harbor_tasks("my-org/my-dataset")
+    assert [task.task_name for task in tasks] == ["cwd-task"]
+    assert hub.downloaded == []
+
+
+@pytest.mark.asyncio
+async def test_a_cache_folder_wins_over_harbor(
+    monkeypatch: pytest.MonkeyPatch, dataset_places: tuple[Path, Path]
+) -> None:
+    _, cache = dataset_places
+    hub = FakeDatasetClient()
+    hub.add_hub_dataset(cache, "my-org/my-dataset", ["hub-task"])
+    install_fake_harbor_datasets(monkeypatch, hub, FakeDatasetClient())
+    write_dataset(cache / "my-org" / "my-dataset", ["cache-task"])
+
+    tasks = await resolve_harbor_tasks("my-org/my-dataset")
+
+    assert [task.task_name for task in tasks] == ["cache-task"]
+    assert hub.downloaded == []
+
+
+def test_load_harbor_tasks_names_both_folders_it_looked_for(
+    dataset_places: tuple[Path, Path],
+) -> None:
+    _, cache = dataset_places
+
+    with pytest.raises(FileNotFoundError) as error:
+        load_harbor_tasks("my-org/my-dataset")
+
+    assert str(error.value) == f"There is no folder my-org/my-dataset or {cache}/my-org/my-dataset."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dataset", ["my-org/my-dataset", "my-org/my-dataset@v2"])
+async def test_a_harbor_hub_name_downloads_the_dataset_from_harbor_hub(
+    monkeypatch: pytest.MonkeyPatch, dataset_places: tuple[Path, Path], dataset: str
+) -> None:
+    _, cache = dataset_places
+    hub, registry = FakeDatasetClient(), FakeDatasetClient()
+    hub_tasks = hub.add_hub_dataset(cache, dataset, ["task-b", "task-a"])
+    install_fake_harbor_datasets(monkeypatch, hub, registry)
+
+    tasks = await resolve_harbor_tasks(dataset)
+
+    assert [task.task_name for task in tasks] == ["task-a", "task-b"]
+    assert tasks == sorted(hub_tasks, key=lambda task: task.task_name)
+    assert [task.task_dir.name for task in tasks] == ["sha-of-task-a", "sha-of-task-b"]
+    assert (hub.downloaded, registry.downloaded) == ([dataset], [])
+
+
+@pytest.mark.asyncio
+async def test_a_name_without_an_organization_downloads_from_the_harbor_registry(
+    monkeypatch: pytest.MonkeyPatch, dataset_places: tuple[Path, Path]
+) -> None:
+    _, cache = dataset_places
+    task_dirs = [cache / "Xa12" / "task-b", cache / "Yb34" / "task-a"]
+    for task_dir in task_dirs:
+        _write_task(task_dir, task_dir.name)
+    hub = FakeDatasetClient()
+    registry = FakeDatasetClient(
+        {
+            "my-dataset@1.0": [
+                _FakeDownloadedItem(_FakeTaskId(task_dir.name), task_dir) for task_dir in task_dirs
+            ]
+        }
+    )
+    install_fake_harbor_datasets(monkeypatch, hub, registry)
+
+    tasks = await resolve_harbor_tasks("my-dataset@1.0")
+
+    assert tasks == [
+        _written_task(cache / "Yb34" / "task-a", "task-a"),
+        _written_task(cache / "Xa12" / "task-b", "task-b"),
+    ]
+    assert (hub.downloaded, registry.downloaded) == ([], ["my-dataset@1.0"])
+
+
+@pytest.mark.asyncio
+async def test_a_dataset_that_is_no_folder_and_not_on_harbor_says_where_it_looked(
+    monkeypatch: pytest.MonkeyPatch, dataset_places: tuple[Path, Path]
+) -> None:
+    _, cache = dataset_places
+    install_fake_harbor_datasets(monkeypatch, FakeDatasetClient(), FakeDatasetClient())
+
+    with pytest.raises(ValueError) as error:
+        await resolve_harbor_tasks("my-org/typo")
+
+    assert str(error.value) == (
+        f"There is no folder my-org/typo or {cache}/my-org/typo, and Harbor has no dataset "
+        "'my-org/typo': Dataset my-org/typo not found"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_dataset_name_without_harbor_installed_says_how_to_proceed(
+    monkeypatch: pytest.MonkeyPatch, dataset_places: tuple[Path, Path]
+) -> None:
+    _, cache = dataset_places
+    _no_harbor(monkeypatch)
+
+    with pytest.raises(ModuleNotFoundError) as error:
+        await resolve_harbor_tasks("my-org/my-dataset")
+
+    assert str(error.value) == (
+        f"There is no folder my-org/my-dataset or {cache}/my-org/my-dataset, and downloading "
+        "'my-org/my-dataset' as a Harbor dataset needs the harbor package. Pass a folder of "
+        "tasks, or install harbor with `uv pip install -e '.[harbor]'`."
+    )

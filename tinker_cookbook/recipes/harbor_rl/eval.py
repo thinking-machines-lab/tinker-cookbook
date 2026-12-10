@@ -1,9 +1,8 @@
-"""
-Standalone evaluation for Harbor tasks.
+"""Standalone evaluation for Harbor tasks.
 
-Download harbor datasets:
-  uvx harbor datasets download swebench-verified@1.0 -o ~/.cache/harbor/tasks/swebench-verified-1.0
-  uvx harbor datasets download terminal-bench-2.0 -o ~/.cache/harbor/tasks/terminal-bench-2.0
+Evaluate a model on any Harbor dataset, named as on Harbor or given as a local folder of tasks::
+
+    python -m tinker_cookbook.recipes.harbor_rl.eval dataset=terminal-bench/terminal-bench-2
 """
 
 from __future__ import annotations
@@ -13,9 +12,12 @@ import json
 import logging
 import random
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
+from functools import partial
 from pathlib import Path
+from typing import TypeAlias
 
 import chz
 import tinker
@@ -24,15 +26,25 @@ from tinker_cookbook import model_info, tokenizer_utils
 from tinker_cookbook.completers import TinkerTokenCompleter
 from tinker_cookbook.display import format_trajectory
 from tinker_cookbook.recipes.harbor_rl.harbor_env import (
+    DATASET_DOC,
     HarborTask,
     SandboxFactory,
     _initial_messages,
     default_sandbox_factory,
+    resolve_harbor_tasks,
 )
 from tinker_cookbook.recipes.harbor_rl.harbor_tools import HarborBashTool, HarborReward
+from tinker_cookbook.recipes.harbor_rl.train import (
+    HarborOptions,
+    HarborRelayGroupBuilder,
+    _check_task_secrets,
+    _reject_direct_mode_options,
+    _resolve_harbor,
+)
 from tinker_cookbook.renderers import get_renderer
 from tinker_cookbook.renderers.base import Renderer
 from tinker_cookbook.rl.rollouts import do_single_rollout
+from tinker_cookbook.rl.types import Metrics, Trajectory
 from tinker_cookbook.tool_use import build_agent_tool_env
 from tinker_cookbook.utils.git_rev import recipe_user_metadata
 from tinker_cookbook.utils.ml_log import dump_config
@@ -41,7 +53,7 @@ logger = logging.getLogger(__name__)
 
 
 @chz.chz
-class EvalConfig:
+class EvalConfig(HarborOptions):
     """Configuration for Harbor evaluation."""
 
     model_name: str = "moonshotai/Kimi-K2.6"
@@ -58,6 +70,22 @@ class EvalConfig:
     renderer_name: str | None = None
 
 
+@chz.chz
+class DatasetEvalConfig(EvalConfig):
+    """Command-line configuration for Harbor evaluation on a Harbor dataset."""
+
+    dataset: str = chz.field(doc=f"Tasks to evaluate on. {DATASET_DOC}")
+
+
+# With harbor_server_url or harbor_hub, Harbor runs the sandboxes and the grader, so the
+# evaluation has nowhere to apply these options.
+_DIRECT_MODE_OPTIONS = ("sandbox_timeout", "command_timeout", "grader_timeout")
+
+
+# A finished rollout: its trajectory, its reward and the grader's metrics.
+_Rollout: TypeAlias = tuple[Trajectory, float, Metrics]
+
+
 @dataclass
 class TaskResult:
     task_name: str
@@ -69,29 +97,16 @@ class TaskResult:
     trajectory_str: str | None = None
 
 
-async def evaluate_task(
+async def _sandbox_rollout(
     task: HarborTask,
     policy: TinkerTokenCompleter,
     renderer: Renderer,
     sandbox_factory: SandboxFactory,
     config: EvalConfig,
-    results_dir: Path,
-    lock: asyncio.Lock,
-    tokenizer: tokenizer_utils.Tokenizer | None = None,
-) -> TaskResult:
-    """Evaluate a single task: create sandbox, run agent loop, grade, cleanup.
-
-    Writes results to files in results_dir as soon as the task completes.
-    """
-    start = time.monotonic()
-    env_dir = task.task_dir / "environment"
-
-    # NB: sandbox_factory is inside the try/except. If sandbox creation
-    # raises (image build OOM, fishbowl timeout, etc.) the exception would
-    # otherwise escape to asyncio.gather and cancel every in-flight task.
-    sandbox = None
+) -> _Rollout:
+    """Run the agent loop on the task in a new sandbox and grade it there."""
+    sandbox = await sandbox_factory(task.task_dir / "environment", config.sandbox_timeout)
     try:
-        sandbox = await sandbox_factory(env_dir, config.sandbox_timeout)
         bash_tool = HarborBashTool(sandbox, command_timeout=config.command_timeout)
         reward_fn = HarborReward(
             tests_dir=task.task_dir / "tests",
@@ -108,9 +123,42 @@ async def evaluate_task(
         )
 
         trajectory = await do_single_rollout(policy, env)
-        reward = sum(t.reward for t in trajectory.transitions)
-        reward_details = trajectory.transitions[-1].metrics if trajectory.transitions else {}
-        turns_used = len(trajectory.transitions)
+    finally:
+        try:
+            await sandbox.cleanup()
+        except Exception as e:
+            logger.warning("Sandbox cleanup failed for %s: %s", task.task_name, e)
+    reward = sum(t.reward for t in trajectory.transitions)
+    reward_details = trajectory.transitions[-1].metrics if trajectory.transitions else {}
+    return trajectory, reward, reward_details
+
+
+async def _harbor_rollout(group: HarborRelayGroupBuilder, policy: TinkerTokenCompleter) -> _Rollout:
+    """Run the group's task as a one-rollout Harbor job, which Harbor grades.
+
+    Harbor reports the reward and no other metrics.
+    """
+    trajectory_group = await group.run(policy)
+    (trajectory,) = trajectory_group.trajectories_G
+    (reward,) = trajectory_group.get_total_rewards()
+    return trajectory, reward, {}
+
+
+async def _evaluate(
+    task: HarborTask,
+    rollout: Callable[[], Awaitable[_Rollout]],
+    results_dir: Path,
+    lock: asyncio.Lock,
+    tokenizer: tokenizer_utils.Tokenizer | None,
+) -> TaskResult:
+    """Run the task's rollout and write its result to files in results_dir."""
+    start = time.monotonic()
+
+    # NB: the rollout creates its sandbox or Harbor job inside the try/except. If that
+    # raises (image build OOM, fishbowl timeout, etc.) the exception would
+    # otherwise escape to asyncio.gather and cancel every in-flight task.
+    try:
+        trajectory, reward, reward_details = await rollout()
         elapsed = time.monotonic() - start
 
         trajectory_str = (
@@ -123,7 +171,7 @@ async def evaluate_task(
             task_name=task.task_name,
             reward=reward,
             reward_details=reward_details,
-            turns_used=turns_used,
+            turns_used=len(trajectory.transitions),
             time_seconds=round(elapsed, 1),
             trajectory_str=trajectory_str,
         )
@@ -138,12 +186,6 @@ async def evaluate_task(
             time_seconds=round(elapsed, 1),
             error=str(e),
         )
-    finally:
-        if sandbox is not None:
-            try:
-                await sandbox.cleanup()
-            except Exception as e:
-                logger.warning("Sandbox cleanup failed for %s: %s", task.task_name, e)
 
     # Write results to files immediately
     status = "ERROR" if result.error else ("PASS" if result.reward > 0 else "FAIL")
@@ -169,12 +211,34 @@ async def evaluate_task(
     return result
 
 
+async def evaluate_task(
+    task: HarborTask,
+    policy: TinkerTokenCompleter,
+    renderer: Renderer,
+    sandbox_factory: SandboxFactory,
+    config: EvalConfig,
+    results_dir: Path,
+    lock: asyncio.Lock,
+    tokenizer: tokenizer_utils.Tokenizer | None = None,
+) -> TaskResult:
+    """Evaluate a single task: create sandbox, run agent loop, grade, cleanup.
+
+    Writes results to files in results_dir as soon as the task completes.
+    """
+    rollout = partial(_sandbox_rollout, task, policy, renderer, sandbox_factory, config)
+    return await _evaluate(task, rollout, results_dir, lock, tokenizer)
+
+
 async def run_eval(
     config: EvalConfig,
     tasks: list[HarborTask],
-    sandbox_factory: SandboxFactory = default_sandbox_factory,
+    sandbox_factory: SandboxFactory | None = None,
 ) -> list[TaskResult]:
-    """Run evaluation on a list of Harbor tasks.
+    """Run evaluation on a list of Harbor tasks, one rollout per task.
+
+    With ``harbor_server_url`` or ``harbor_hub``, each task runs as a Harbor job that samples
+    from the model through the relay and is graded by Harbor. Without either, each task
+    runs in a sandbox created by ``sandbox_factory``.
 
     Results are written to files in <output_path>/<timestamp>/ as each task completes.
 
@@ -186,6 +250,34 @@ async def run_eval(
     Returns:
         List of per-task results.
     """
+    if config.max_tasks is not None:
+        tasks = random.sample(tasks, min(config.max_tasks, len(tasks)))
+
+    renderer_name = config.renderer_name or model_info.get_recommended_renderer_name(
+        config.model_name
+    )
+    harbor_server_url, harbor_organization_id = await _resolve_harbor(config, tasks)
+    groups: list[HarborRelayGroupBuilder] = []
+    if harbor_server_url:
+        _reject_direct_mode_options(config, EvalConfig(), _DIRECT_MODE_OPTIONS, sandbox_factory)
+        groups = [
+            HarborRelayGroupBuilder(
+                task=task,
+                model_name=config.model_name,
+                renderer_name=renderer_name,
+                max_turns=config.max_turns,
+                group_size=1,
+                harbor_server_url=harbor_server_url,
+                harbor_environment=config.harbor_environment,
+                harbor_agent=config.harbor_agent,
+                harbor_hub=config.harbor_hub,
+                harbor_organization_id=harbor_organization_id,
+            )
+            for task in tasks
+        ]
+        if config.harbor_hub:
+            await _check_task_secrets(groups, config.harbor_organization)
+
     results_dir = Path(config.output_path) / datetime.now().strftime("%Y%m%d_%H%M%S")
     results_dir.mkdir(parents=True, exist_ok=True)
     print(f"Results dir: {results_dir}")
@@ -199,21 +291,11 @@ async def run_eval(
         base_url=config.base_url,
         user_metadata=recipe_user_metadata("eval_harbor_rl"),
     )
-    if config.checkpoint_url:
-        sampling_client = service_client.create_sampling_client(
-            model_path=config.checkpoint_url,
-            base_model=config.model_name,
-        ).result()
-    else:
-        sampling_client = service_client.create_sampling_client(
-            base_model=config.model_name
-        ).result()
+    sampling_client = await service_client.create_sampling_client(
+        model_path=config.checkpoint_url, base_model=config.model_name
+    )
 
     tokenizer = tokenizer_utils.get_tokenizer(config.model_name)
-    renderer_name = config.renderer_name or model_info.get_recommended_renderer_name(
-        config.model_name
-    )
-    renderer = get_renderer(renderer_name, tokenizer)
 
     policy = TinkerTokenCompleter(
         sampling_client=sampling_client,
@@ -221,27 +303,54 @@ async def run_eval(
         temperature=config.temperature,
     )
 
-    if config.max_tasks is not None:
-        tasks = random.sample(tasks, min(config.max_tasks, len(tasks)))
-
     logger.info("Starting evaluation of %d tasks", len(tasks))
 
-    task_results = list(
+    rollouts: list[Callable[[], Awaitable[_Rollout]]]
+    if harbor_server_url:
+        rollouts = [partial(_harbor_rollout, group, policy) for group in groups]
+    else:
+        renderer = get_renderer(renderer_name, tokenizer)
+        rollouts = [
+            partial(
+                _sandbox_rollout,
+                task,
+                policy,
+                renderer,
+                sandbox_factory or default_sandbox_factory,
+                config,
+            )
+            for task in tasks
+        ]
+    return list(
         await asyncio.gather(
             *[
-                evaluate_task(
-                    task,
-                    policy,
-                    renderer,
-                    sandbox_factory,
-                    config,
-                    results_dir,
-                    lock,
-                    tokenizer,
-                )
-                for task in tasks
+                _evaluate(task, rollout, results_dir, lock, tokenizer)
+                for task, rollout in zip(tasks, rollouts, strict=True)
             ]
         )
     )
 
-    return task_results
+
+def print_summary(name: str, results: list[TaskResult]) -> None:
+    """Print how many of the evaluated tasks passed, failed and errored."""
+    total = len(results)
+    passed = sum(1 for result in results if result.error is None and result.reward > 0)
+    errored = sum(1 for result in results if result.error is not None)
+    failed = total - passed - errored
+    pass_rate = passed / total if total else 0.0
+    summary = (
+        f"{name}: total={total} pass={passed} fail={failed} "
+        f"error={errored} pass_rate={pass_rate:.1%}"
+    )
+    print(summary)
+
+
+async def eval_on_dataset(config: DatasetEvalConfig) -> list[TaskResult]:
+    """Evaluate on the tasks of ``config.dataset`` and print a summary of the results."""
+    results = await run_eval(config, await resolve_harbor_tasks(config.dataset))
+    print_summary(config.dataset, results)
+    return results
+
+
+if __name__ == "__main__":
+    asyncio.run(eval_on_dataset(chz.entrypoint(DatasetEvalConfig)))
