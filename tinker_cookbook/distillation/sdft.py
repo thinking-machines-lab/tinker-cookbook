@@ -76,7 +76,7 @@ from tinker_cookbook.third_party.tml_renderers_compat import tinker_messages_to_
 from tinker_cookbook.tokenizer_utils import get_tokenizer
 from tinker_cookbook.utils import ml_log, trace
 from tinker_cookbook.utils.git_rev import recipe_user_metadata
-from tinker_cookbook.utils.misc_utils import split_list
+from tinker_cookbook.utils.misc_utils import safezip, split_list
 from tinker_cookbook.utils.session_naming import resolve_session_display_name
 
 logger = logging.getLogger(__name__)
@@ -968,9 +968,17 @@ async def main(
                         for i, builder in enumerate(builders_P)
                     ],
                 )
-            trajectory_groups_P: list[TrajectoryGroup] = [
-                tg for tg in trajectory_groups_raw if tg is not None
+            kept = [
+                (builder, question, golden_answer, tg)
+                for builder, question, golden_answer, tg in safezip(
+                    builders_P, questions_P, golden_answers_P, trajectory_groups_raw
+                )
+                if tg is not None
             ]
+            builders_P = [item[0] for item in kept]
+            questions_P = [item[1] for item in kept]
+            golden_answers_P = [item[2] for item in kept]
+            trajectory_groups_P: list[TrajectoryGroup] = [item[3] for item in kept]
 
             # Compute trajectory metrics
             taglist_P = [b.logging_tags() for b in builders_P]
