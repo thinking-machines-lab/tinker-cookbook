@@ -282,23 +282,20 @@ def verify_instruction(instruction_id: str, response: str, kwargs: dict) -> bool
         # --- language ---
         elif iid == "language:response_language":
             language = kwargs.get("language", "").lower()
-            try:
-                from langdetect import detect  # type: ignore[import-untyped]
+            from langdetect import detect  # type: ignore[import-untyped]
 
-                detected = detect(response).lower()
-                lang_map = {
-                    "english": "en",
-                    "french": "fr",
-                    "german": "de",
-                    "spanish": "es",
-                    "chinese": "zh-cn",
-                    "japanese": "ja",
-                    "korean": "ko",
-                }
-                target = lang_map.get(language, language)
-                return detected == target or detected.startswith(target.split("-")[0])  # type: ignore[union-attr]
-            except Exception:
-                return True  # Can't verify without langdetect, be lenient
+            detected = detect(response).lower()
+            lang_map = {
+                "english": "en",
+                "french": "fr",
+                "german": "de",
+                "spanish": "es",
+                "chinese": "zh-cn",
+                "japanese": "ja",
+                "korean": "ko",
+            }
+            target = lang_map.get(language, language)
+            return detected == target or detected.startswith(target.split("-")[0])  # type: ignore[union-attr]
 
         # --- copy ---
         elif iid == "copy:repeat_phrase":
