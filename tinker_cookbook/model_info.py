@@ -17,6 +17,7 @@ logger = logging.getLogger(__name__)
 # — a mutable list would risk silent cross-model corruption if mutated.
 _LLAMA3 = ("llama3",)
 _ROLE_COLON = ("role_colon",)
+_INKLING2_ROLE_COLON = ("inkling2_role_colon",)
 _QWEN3 = ("qwen3", "qwen3_disable_thinking")
 _QWEN3_INSTRUCT = ("qwen3_instruct",)
 _QWEN3_VL = ("qwen3_vl",)
@@ -280,6 +281,7 @@ def get_thinkingmachines_info() -> dict[str, ModelAttributes]:
         ),
         "Inkling-2-Small": ModelAttributes(org, "2", "594B-A17B", True, _TML_V0, is_vl=True),
         "Inkling-2-Mini": ModelAttributes(org, "2", "26B-A5B", True, _TML_V0, is_vl=True),
+        "Inkling-2-Mini-Base": ModelAttributes(org, "2", "26B-A5B", False, _INKLING2_ROLE_COLON),
     }
 
 

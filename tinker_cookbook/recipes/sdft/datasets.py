@@ -20,7 +20,7 @@ from tinker_cookbook import renderers
 from tinker_cookbook.distillation.datasets import PromptOnlyEnv
 from tinker_cookbook.rl.problem_env import ProblemGroupBuilder
 from tinker_cookbook.rl.types import EnvGroupBuilder, RLDatasetBuilder
-from tinker_cookbook.supervised.data import SupervisedDatasetFromHFDataset, conversation_to_datum
+from tinker_cookbook.supervised.data import SupervisedDatasetFromHFDataset, conversation_to_datums
 from tinker_cookbook.supervised.types import (
     ChatDatasetBuilder,
     SupervisedDataset,
@@ -467,13 +467,13 @@ class ScienceArrowSFTBuilder(ChatDatasetBuilder):
             }
         )
 
-        def map_fn(row: dict) -> tinker.Datum:
-            return conversation_to_datum(
+        def flatmap_fn(row: dict) -> list[tinker.Datum]:
+            return conversation_to_datums(
                 row["messages"], self.renderer, self.common_config.max_length
             )
 
         train_dataset = SupervisedDatasetFromHFDataset(
-            train_hf, batch_size=self.common_config.batch_size, map_fn=map_fn
+            train_hf, batch_size=self.common_config.batch_size, flatmap_fn=flatmap_fn
         )
         # No test dataset for SFT — eval is done separately via the eval phase
         return train_dataset, None
@@ -503,12 +503,12 @@ class TooluseArrowSFTBuilder(ChatDatasetBuilder):
             }
         )
 
-        def map_fn(row: dict) -> tinker.Datum:
-            return conversation_to_datum(
+        def flatmap_fn(row: dict) -> list[tinker.Datum]:
+            return conversation_to_datums(
                 row["messages"], self.renderer, self.common_config.max_length
             )
 
         train_dataset = SupervisedDatasetFromHFDataset(
-            train_hf, batch_size=self.common_config.batch_size, map_fn=map_fn
+            train_hf, batch_size=self.common_config.batch_size, flatmap_fn=flatmap_fn
         )
         return train_dataset, None

@@ -108,7 +108,11 @@ TmlTokenizerFamily: TypeAlias = Literal["o200k_base_chat", "h200k_base_chat", "k
 def _tml_tokenizer_family(model_name: str) -> TmlTokenizerFamily | None:
     """Return the tml-renderers tokenizer for a model, or None for a HuggingFace tokenizer."""
     base_model_name = model_name.split(":", 1)[0]
-    if base_model_name in ("thinkingmachines/Inkling-2-Small", "thinkingmachines/Inkling-2-Mini"):
+    if base_model_name in (
+        "thinkingmachines/Inkling-2-Small",
+        "thinkingmachines/Inkling-2-Mini",
+        "thinkingmachines/Inkling-2-Mini-Base",
+    ):
         return "h200k_base_chat"
     if base_model_name.startswith("thinkingmachines/Inkling"):
         return "o200k_base_chat"
@@ -140,6 +144,11 @@ def _load_tml_tokenizer(family: TmlTokenizerFamily) -> TmlTokenizer:
             return tokenizers.Qwen4Tokenizer()
 
 
+# Base models pretrained without a BOS token. Their released tokenizer config has no BOS, so
+# renderers that prepend ``bos_token`` (``role_colon``) must not add one.
+_NO_BOS_MODELS = frozenset({"thinkingmachines/Inkling-2-Mini-Base"})
+
+
 class TmlRenderersTokenizerAdapter:
     """Small tokenizer facade for ``tml_renderers`` models used through cookbook."""
 
@@ -149,7 +158,11 @@ class TmlRenderersTokenizerAdapter:
     def __init__(self, name_or_path: str, tml_tokenizer: TmlTokenizer):
         self.name_or_path = name_or_path
         self.tml_tokenizer = tml_tokenizer
-        self.bos_token = self.tml_tokenizer.bos_token
+        self.bos_token: str | None = (
+            None
+            if name_or_path.split(":", 1)[0] in _NO_BOS_MODELS
+            else self.tml_tokenizer.bos_token
+        )
         self.eos_token = self.tml_tokenizer.eos_token
         try:
             self.eos_token_id = int(self.tml_tokenizer.encode_special(self.eos_token))

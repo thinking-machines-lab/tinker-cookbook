@@ -127,6 +127,7 @@ def get_renderer(
     Args:
         name (str): Renderer name. Supported values:
             - ``"role_colon"``: Simple role:content format
+            - ``"inkling2_role_colon"``: role colon format of Inkling-2-Mini-Base, rendered by tml-renderers
             - ``"llama3"``: Llama 3 chat format
             - ``"qwen3"``: Qwen3 with thinking enabled
             - ``"qwen3_vl"``: Qwen3 vision-language with thinking
@@ -236,6 +237,7 @@ def get_renderer(
         Glm5_3Renderer,
     )
     from tinker_cookbook.renderers.gpt_oss import GptOssRenderer
+    from tinker_cookbook.renderers.inkling2_role_colon import Inkling2RoleColonRenderer
     from tinker_cookbook.renderers.kimi_k2 import KimiK2Renderer
     from tinker_cookbook.renderers.kimi_k25 import KimiK25DisableThinkingRenderer, KimiK25Renderer
     from tinker_cookbook.renderers.kimi_k26 import KimiK26PreserveThinkingRenderer
@@ -383,6 +385,8 @@ def get_renderer(
         renderer = GptOssRenderer(tokenizer, use_system_prompt=True, reasoning_effort="high")
     elif name == "tml_v0":
         renderer = TmlV0Renderer(tokenizer)
+    elif name == "inkling2_role_colon":
+        renderer = Inkling2RoleColonRenderer(tokenizer)
     else:
         raise RendererError(
             f"Unknown renderer: {name}. If this is a custom renderer, please register it via register_renderer()."

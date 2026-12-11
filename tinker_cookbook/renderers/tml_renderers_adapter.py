@@ -207,7 +207,7 @@ class TmlRenderersRenderer(Renderer, abc.ABC):
             )
 
     @staticmethod
-    def _token_spans_to_model_input(spans: list[tml_chat.TokenSpan]) -> tinker.ModelInput:
+    def _token_spans_to_model_input(spans: Sequence[tml_chat.TokenSpan]) -> tinker.ModelInput:
         return import_module("tml_renderers.tinker").token_spans_to_tinker_model_input(spans)
 
     def build_generation_prompt(
@@ -254,6 +254,8 @@ class TmlRenderersRenderer(Renderer, abc.ABC):
         self,
         examples: list[tuple[tinker.ModelInput, torch.Tensor]],
     ) -> tuple[tinker.ModelInput, torch.Tensor]:
+        if not examples:
+            raise ValueError(f"{self.renderer_name} found no assistant turn to train")
         if len(examples) != 1:
             raise NotImplementedError(
                 f"{self.renderer_name} produced multiple SFT examples; "
@@ -261,7 +263,7 @@ class TmlRenderersRenderer(Renderer, abc.ABC):
             )
         return examples[0]
 
-    def get_stop_sequences(self) -> list[int]:
+    def get_stop_sequences(self) -> list[str] | list[int]:
         # tml_renderers >= 0.2 types stop() as list[int] | list[str] | str | None for
         # every renderer; the wheel-backed renderers here stop on token ids.
         stop = self._tml_renderer.stop()

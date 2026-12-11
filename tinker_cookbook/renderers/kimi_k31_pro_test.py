@@ -75,10 +75,12 @@ def _assert_prompt_matches_the_wheel(name: str, wheel: Any, effort_line: str | N
         assert effort_line in text
 
 
-def test_disable_thinking_drops_reasoning_and_round_trips_the_response() -> None:
+def test_disable_thinking_round_trips_the_response() -> None:
     renderer = _renderer("kimi_k31_pro_disable_thinking")
+    messages = _messages()
+    messages[-1] = Message(role="assistant", content="Hello.")
 
-    completion = _completion(renderer, _messages())
+    completion = _completion(renderer, messages)
     assert renderer.tokenizer.decode(completion) == (
         "Hello.<|close|>response<|sep|><|close|>message<|sep|><|end_of_msg|>"
     )
@@ -86,6 +88,13 @@ def test_disable_thinking_drops_reasoning_and_round_trips_the_response() -> None
     message, termination = renderer.parse_response(completion)
     assert termination == ParseTermination.STOP_SEQUENCE
     assert message == {"role": "assistant", "content": "Hello."}
+
+
+def test_disable_thinking_refuses_reasoning_in_a_trained_turn() -> None:
+    renderer = _renderer("kimi_k31_pro_disable_thinking")
+
+    with pytest.raises(ValueError, match="thinking is disabled"):
+        renderer.build_supervised_example(_messages())
 
 
 def test_generation_prompt_is_prefix_of_supervised_example() -> None:

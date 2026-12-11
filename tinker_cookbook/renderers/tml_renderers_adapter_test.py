@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -70,4 +71,11 @@ def test_selective_sft_rejects_native_tml_renderers_inputs(
             cast(Any, [mock_tml_renderers_chat.OpenAIMessage("assistant")]),
             TrainOnWhat.LAST_ASSISTANT_MESSAGE,
             "tml_v0",
+        )
+
+
+def test_no_trained_turn_says_so() -> None:
+    with pytest.raises(ValueError, match="no assistant turn to train"):
+        tml_renderers_adapter.TmlRenderersRenderer._single_example(
+            cast(Any, SimpleNamespace(renderer_name="inkling2_role_colon")), []
         )

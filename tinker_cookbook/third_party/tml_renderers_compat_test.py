@@ -419,6 +419,19 @@ def test_sft_message_list_last_assistant_turn_starts_after_the_last_user_message
     assert _weights(message_list) == [None, 0.0, 0.0, None, None, None, None, None]
 
 
+def test_sft_message_list_last_assistant_turn_ignores_a_trailing_user_message() -> None:
+    messages: list[Message] = [
+        {"role": "user", "content": "Q1."},
+        {"role": "assistant", "content": "A1."},
+        {"role": "user", "content": "Q2."},
+    ]
+
+    message_list = tinker_messages_to_sft_message_list(messages, TrainOnWhat.LAST_ASSISTANT_TURN)
+
+    # user; "A1." and its end of turn; user
+    assert _weights(message_list) == [None, None, None, None]
+
+
 def test_sft_message_list_rejects_modes_tml_renderers_cannot_weight() -> None:
     with pytest.raises(NotImplementedError, match="all_messages"):
         tinker_messages_to_sft_message_list(_SFT_MESSAGES, TrainOnWhat.ALL_MESSAGES)

@@ -8,11 +8,13 @@ Full listing of available models with types, architecture, and sizes.
 |-------|------|------|------|
 | `thinkingmachines/Inkling-2-Small` | Hybrid + Vision | MoE | Large |
 | `thinkingmachines/Inkling-2-Mini` | Hybrid + Vision | MoE | Medium |
+| `thinkingmachines/Inkling-2-Mini-Base` | Base | MoE | Medium |
 | `thinkingmachines/Inkling` | Hybrid + Audio + Vision | MoE | Large |
 | `thinkingmachines/Inkling-Small` | Hybrid + Audio + Vision | MoE | Medium |
 
 These models render through `tml-renderers` (a standard Cookbook dependency) and require an explicit
 thinking-effort value at sampling and training time. Use the `inkling` skill for the details.
+The exception is the base model `Inkling-2-Mini-Base`: it uses the `inkling2_role_colon` renderer and takes no thinking effort.
 
 ## Qwen family
 

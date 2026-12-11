@@ -35,6 +35,7 @@ from typing import Literal, TypeAlias
 
 import chz
 
+from tinker_cookbook.model_info import get_model_attributes
 from tinker_cookbook.rl.rollout_limits import (
     ParseErrorPolicy,
     RolloutLimits,
@@ -154,15 +155,15 @@ def default_rollout_config_for_model(model_name: str) -> RolloutConfig:
     """The rollout configuration a model gets when none is specified.
 
     ``thinkingmachines/Inkling`` models (including their ``:peft:``
-    long-context variants) default to :func:`agentic` — they are tool-use
+    long-context variants, but not the base model) default to :func:`agentic` — they are tool-use
     models and their recommended renderer (``tml_v0``) is built for
-    multi-turn agents.  Every other model defaults to :func:`simple`.
+    multi-turn agents.  The base model ``thinkingmachines/Inkling-2-Mini-Base``
+    and every other model default to :func:`simple`.
 
     Pass an explicit ``rollout_config`` (e.g. ``simple()``) anywhere a
     config is accepted to override the model default.
     """
-    base_model = model_name.split(":", 1)[0]
-    if base_model.startswith("thinkingmachines/Inkling"):
+    if _is_inkling_model(model_name):
         return agentic()
     return simple()
 
@@ -170,7 +171,7 @@ def default_rollout_config_for_model(model_name: str) -> RolloutConfig:
 def default_rollout_strategy_for_model(model_name: str) -> RolloutStrategy:
     """The group rollout strategy a model gets when none is specified.
 
-    ``thinkingmachines/Inkling`` models default to
+    ``thinkingmachines/Inkling`` models (except the base model ``Inkling-2-Mini-Base``) default to
     :class:`~tinker_cookbook.rl.rollout_strategy.MinViableGroup` (agentic
     rollouts run against real tool backends, where occasional infrastructure
     failures shouldn't discard whole groups); every other model defaults to
@@ -179,7 +180,14 @@ def default_rollout_strategy_for_model(model_name: str) -> RolloutStrategy:
     An env group builder overrides the model default by returning a strategy
     from ``rollout_strategy()``.
     """
-    base_model = model_name.split(":", 1)[0]
-    if base_model.startswith("thinkingmachines/Inkling"):
+    if _is_inkling_model(model_name):
         return MinViableGroup()
     return FailFast()
+
+
+def _is_inkling_model(model_name: str) -> bool:
+    base_model = model_name.split(":", 1)[0]
+    return (
+        base_model.startswith("thinkingmachines/Inkling")
+        and get_model_attributes(base_model).is_chat
+    )

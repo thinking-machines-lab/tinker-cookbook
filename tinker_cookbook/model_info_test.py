@@ -317,6 +317,16 @@ class TestInkling:
         assert not attrs.is_audio_in
         assert get_recommended_renderer_name(base_model + suffix) == "tml_v0"
 
+    @pytest.mark.parametrize("suffix", ["", ":peft:262144"])
+    def test_inkling_2_mini_base_is_text_only_inkling2_role_colon(self, suffix: str):
+        model_name = "thinkingmachines/Inkling-2-Mini-Base" + suffix
+        attrs = get_model_attributes(model_name)
+        assert attrs.size_str == "26B-A5B"
+        assert not attrs.is_chat
+        assert not attrs.is_vl
+        assert not attrs.is_audio_in
+        assert get_recommended_renderer_names(model_name) == ["inkling2_role_colon"]
+
     def test_untabled_inkling_id_falls_back_to_prefix_defaults(self):
         """An Inkling id with no table entry still resolves, so a later addition
         to the lineup works before it is tabled instead of raising.

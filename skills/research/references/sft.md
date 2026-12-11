@@ -52,6 +52,7 @@
 | `gpt_oss_medium_reasoning` | GPT-OSS | Medium reasoning |
 | `gpt_oss_high_reasoning` | GPT-OSS | High reasoning |
 | `role_colon` | Generic | Simple `role: content` format |
+| `inkling2_role_colon` | Inkling-2-Mini-Base | Role colon format, rendered by tml-renderers |
 
 ### Key methods
 

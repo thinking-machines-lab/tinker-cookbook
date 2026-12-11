@@ -378,7 +378,13 @@ class TestModelDefaults:
         assert default_rollout_config_for_model("thinkingmachines/Inkling-Untabled") == agentic()
 
     def test_other_models_default_to_simple(self):
-        for name in ("Qwen/Qwen3.5-4B", "meta-llama/Llama-3.2-1B", "thinkingmachines/Model"):
+        for name in (
+            "Qwen/Qwen3.5-4B",
+            "meta-llama/Llama-3.2-1B",
+            "thinkingmachines/Model",
+            "thinkingmachines/Inkling-2-Mini-Base",
+            "thinkingmachines/Inkling-2-Mini-Base:peft:262144",
+        ):
             assert default_rollout_config_for_model(name) == simple()
 
     def test_inkling_strategy_is_min_viable_group(self):
@@ -391,7 +397,8 @@ class TestModelDefaults:
         )
 
     def test_other_models_strategy_is_fail_fast(self):
-        assert isinstance(default_rollout_strategy_for_model("Qwen/Qwen3.5-4B"), FailFast)
+        for name in ("Qwen/Qwen3.5-4B", "thinkingmachines/Inkling-2-Mini-Base"):
+            assert isinstance(default_rollout_strategy_for_model(name), FailFast)
 
 
 class TestTrainerDefaultResolution:

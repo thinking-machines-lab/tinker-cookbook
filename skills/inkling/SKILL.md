@@ -20,7 +20,7 @@ See [Models & Pricing](https://tinker-docs.thinkingmachines.ai/tinker/models/) f
 
 All Inkling models share the `tml_v0` renderer and the effort interface, so moving between them is a one-line change to the model name, and benchmarking several on your own task is cheap. The tokenizer depends on the model: always pass the model name to `get_tokenizer`, and never reuse a tokenizer or a rendered dataset across models.
 
-All Inkling models are offered as post-trained versions on Tinker, not base models: they arrive instruction-tuned and effort-conditioned, so treat them as starting points for further post-training — SFT, RL, distillation — rather than for continued pretraining.
+All Inkling models are offered as post-trained versions on Tinker: they arrive instruction-tuned and effort-conditioned, so treat them as starting points for further post-training — SFT, RL, distillation — rather than for continued pretraining. The exception is the base model `thinkingmachines/Inkling-2-Mini-Base`: it uses the `inkling2_role_colon` renderer (the role colon format, rendered by tml-renderers) and takes text only, with no thinking effort. See [Post-training from the base model](#post-training-from-the-base-model); the rest of this skill does not apply to it.
 
 Working with Inkling differs from other Tinker models in three ways, each covered below: every render needs an explicit thinking-effort value, rendering and tokenization go through `tml-renderers` rather than a Hugging Face chat template, and the Inkling models want quite different learning rates from each other.
 
@@ -106,7 +106,7 @@ Inkling models can prefer substantially different learning rates across generati
 - **Track all-fail and all-success groups.** Groups with uniform reward contribute no gradient — see the `remove_constant_reward_groups` option. If most groups are degenerate, we suggest adjusting task difficulty, group size, or effort.
 - **Consider an SFT warm-start if RL is slow to move.** When your domain or output format sits far from the model's defaults, a short SFT phase on in-format data can reach a regime where RL hill-climbs more readily.
 
-RL defaults are already tuned for Inkling in the cookbook: `thinkingmachines/Inkling*` models default to the `agentic` rollout preset and the `MinViableGroup` rollout strategy (tool-backed rollouts shouldn't discard a whole group over one infrastructure failure). Override with an explicit `rollout_config`, or return a different strategy from your `EnvGroupBuilder.rollout_strategy()`, if your task is single-turn.
+RL defaults are already tuned for Inkling in the cookbook: `thinkingmachines/Inkling*` models (except the base model `Inkling-2-Mini-Base`) default to the `agentic` rollout preset and the `MinViableGroup` rollout strategy (tool-backed rollouts shouldn't discard a whole group over one infrastructure failure). Override with an explicit `rollout_config`, or return a different strategy from your `EnvGroupBuilder.rollout_strategy()`, if your task is single-turn.
 
 Inkling 2 Mini is a looped transformer, and the version on Tinker has a fixed loop count: its middle 12 layers always run three times for every token. LoRA trains one adapter per layer, shared by all three passes, so each looped layer's adapter is counted once in `get_lora_param_count` and learns from every pass.
 
@@ -146,6 +146,15 @@ Audio fine-tuning recipes (speech recognition, emotion plus transcription, medic
 | `TmlV0Renderer requires PyTorch 2.10 or newer` | Old torch | Reinstall `tinker-cookbook`, or run `pip install "torch>=2.10"` |
 | `NotImplementedError` on prefill | TMLv0 sampling rejects partial assistant messages | Pass complete messages instead |
 | Frequent `MALFORMED` terminations | Truncated or unparseable output | Raise `max_tokens`; retry with a corrective message carrying the parse error |
+
+## Post-training from the base model
+
+`thinkingmachines/Inkling-2-Mini-Base` is pretrained only, with no post-training. Cookbook renders it with `inkling2_role_colon`.
+
+- **What the renderer does:** `System:`, `User:` and `Assistant:` turns separated by blank lines, no BOS, text only. Each assistant turn ends with `\n\nUser:`. The renderer never writes EOS; `<|endoftext|>` (199999) is only a fallback stop.
+- **What it doesn't do:** tool calls, tool results, images, thinking or thinking effort. It refuses tools and images.
+- **Building your own chat format:** add your own chat template and renderer for tool calls, effort or length conditioning, and any length penalty in RL. `<|endoftext|>` is the only special token used in pretraining, so the base model hasn't learned the chat special tokens of the post-trained Inklings (`<|message_user|>`, `<|end_message|>`, …). Their embeddings are semantically initialized, so a template that uses them starts from a good point, but SFT still has to teach them.
+- **Parse caveats:** the model can write `\n\nSystem:` inside a reply, and a reply that starts with `\n\n` keeps it.
 
 ## Reference
 

@@ -681,14 +681,14 @@ class Config:
     # overriding rollout_strategy() / termination_policy() or wrapping the
     # builder with rollout_settings.with_rollout_settings(). Builders that set
     # neither get the model's defaults: MinViableGroup and agentic().termination
-    # for thinkingmachines/Inkling models, FailFast and no policy for everything
+    # for thinkingmachines/Inkling models except the base model, FailFast and no policy for everything
     # else (see rollout_presets.default_rollout_strategy_for_model and
     # default_rollout_config_for_model).
     #
     # Whether a group whose rollout raises (make_envs, compute_group_rewards, an
     # error the strategy does not absorb) is skipped instead of failing the run.
     # None (default): follow the model's default strategy (skip for
-    # thinkingmachines/Inkling models, fail for everything else).
+    # thinkingmachines/Inkling models except the base model, fail for everything else).
     catch_group_errors: bool | None = None
     # Deprecated; will be removed in 0.9.0. Return a strategy from
     # EnvGroupBuilder.rollout_strategy() and set catch_group_errors instead.
@@ -783,7 +783,7 @@ class Config:
 
         ``catch_group_errors=None`` (the default) follows the default rollout
         strategy: groups are skipped for ``thinkingmachines/Inkling`` models
-        (``MinViableGroup``) and fail the run for other models (``FailFast``).
+        except the base model (``MinViableGroup``) and fail the run for other models (``FailFast``).
         An explicit value wins.
         """
         if self.catch_group_errors is not None:
@@ -851,7 +851,7 @@ def _default_rollout_strategy(config: Config) -> RolloutStrategy:
     """The rollout strategy for env group builders that set none.
 
     The model default (``MinViableGroup`` for ``thinkingmachines/Inkling``
-    models, ``FailFast`` otherwise), unless the deprecated
+    models except the base model, ``FailFast`` otherwise), unless the deprecated
     ``Config.rollout_error_tolerance`` is set.
     """
     if config.rollout_error_tolerance is not None:
@@ -863,7 +863,7 @@ def _default_termination(config: Config) -> TerminationRewardPolicy | None:
     """The termination policy for env group builders that set none.
 
     The model default (the agentic grade-then-clamp policy for
-    ``thinkingmachines/Inkling`` models, none otherwise), unless the
+    ``thinkingmachines/Inkling`` models except the base model, none otherwise), unless the
     deprecated ``Config.termination`` is set.
     """
     if config.termination is not None:

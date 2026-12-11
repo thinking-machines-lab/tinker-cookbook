@@ -118,7 +118,7 @@ an explicit choice:
 ### Model defaults
 
 `thinkingmachines/Inkling*` models default to `MinViableGroup` and the `agentic()` termination
-policy; other models default to `FailFast` and no termination policy. `main()` applies these
+policy; the base model `Inkling-2-Mini-Base` and all other models default to `FailFast` and no termination policy. `main()` applies these
 once, where it builds the datasets, with
 [`with_default_rollout_settings(dataset, ...)`](../../../tinker_cookbook/rl/rollout_settings.py).
 That wrapper fills in only the settings an `EnvGroupBuilder` leaves as `None`, one setting at a
@@ -141,7 +141,7 @@ group is a property of the caller, not of the loop: one failed group is tolerabl
 training run and usually not in a small script. It is the `catch_group_errors` flag on
 `do_group_rollout_and_filter_constant_reward`, `RLTestSetEvaluator`, and `train.Config`, and
 it applies to every kind of loop. `Config.catch_group_errors=None` follows the model's default
-strategy (skip for `thinkingmachines/Inkling*`, fail otherwise). A group whose strategy ran
+strategy (skip for `thinkingmachines/Inkling*` models except the base model `Inkling-2-Mini-Base`, fail otherwise). A group whose strategy ran
 out of retries (`AllTrajectoriesFailedError`) is skipped either way. A group dropped by the
 constant-reward filter is not counted as a skipped group.
 

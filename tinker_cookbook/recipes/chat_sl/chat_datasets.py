@@ -13,7 +13,7 @@ import tinker
 from tinker_cookbook.renderers import TrainOnWhat
 from tinker_cookbook.supervised.data import (
     SupervisedDatasetFromHFDataset,
-    conversation_to_datum,
+    conversation_to_datums,
 )
 from tinker_cookbook.supervised.types import ChatDatasetBuilder, SupervisedDataset
 
@@ -38,15 +38,15 @@ class Tulu3Builder(ChatDatasetBuilder):
         )
 
         # take the last 1000 as test, the rest as train
-        def map_fn(row: dict) -> tinker.Datum:
-            return conversation_to_datum(
+        def flatmap_fn(row: dict) -> list[tinker.Datum]:
+            return conversation_to_datums(
                 row["messages"], self.renderer, self.common_config.max_length, train_on_what
             )
 
         return SupervisedDatasetFromHFDataset(
-            train_ds, batch_size=self.common_config.batch_size, map_fn=map_fn
+            train_ds, batch_size=self.common_config.batch_size, flatmap_fn=flatmap_fn
         ), SupervisedDatasetFromHFDataset(
-            test_ds, batch_size=self.common_config.batch_size, map_fn=map_fn
+            test_ds, batch_size=self.common_config.batch_size, flatmap_fn=flatmap_fn
         )
 
 
@@ -66,13 +66,13 @@ class NoRobotsBuilder(ChatDatasetBuilder):
             else TrainOnWhat.ALL_ASSISTANT_MESSAGES
         )
 
-        def map_fn(row: dict) -> tinker.Datum:
-            return conversation_to_datum(
+        def flatmap_fn(row: dict) -> list[tinker.Datum]:
+            return conversation_to_datums(
                 row["messages"], self.renderer, self.common_config.max_length, train_on_what
             )
 
         return SupervisedDatasetFromHFDataset(
-            train_dataset, batch_size=self.common_config.batch_size, map_fn=map_fn
+            train_dataset, batch_size=self.common_config.batch_size, flatmap_fn=flatmap_fn
         ), SupervisedDatasetFromHFDataset(
-            test_dataset, batch_size=self.common_config.batch_size, map_fn=map_fn
+            test_dataset, batch_size=self.common_config.batch_size, flatmap_fn=flatmap_fn
         )

@@ -16,6 +16,7 @@ import tinker
 
 from tinker_cookbook.exceptions import DataFormatError, DataValidationError
 from tinker_cookbook.renderers import Message, Renderer, TrainOnWhat
+from tinker_cookbook.renderers.tml_renderers_adapter import TmlRenderersRenderer
 from tinker_cookbook.supervised.common import datum_from_model_input_weights
 from tinker_cookbook.supervised.types import ChatDatasetBuilder, SupervisedDataset
 
@@ -71,6 +72,32 @@ def conversation_to_datum(
         conversation, train_on_what=train_on_what
     )
     return datum_from_model_input_weights(model_input, weights, max_length, reduction=reduction)
+
+
+def conversation_to_datums(
+    conversation: list[Message],
+    renderer: Renderer,
+    max_length: int | None,
+    train_on_what: TrainOnWhat = TrainOnWhat.ALL_ASSISTANT_MESSAGES,
+    reduction: Literal["none", "mean"] = "mean",
+) -> list[tinker.Datum]:
+    """Convert a chat conversation into training Datums, one per SFT example.
+
+    A renderer backed by tml-renderers can give several examples for one conversation, for
+    example when two assistant messages follow each other: each sampled turn ends with its own
+    stop, so the next turn does not extend it. Each example becomes its own Datum. Other
+    renderers give one Datum, as ``conversation_to_datum`` does. With ``reduction="mean"``,
+    the weights of each Datum sum to 1, so a conversation that splits into N Datums counts N
+    times.
+    """
+    if not isinstance(renderer, TmlRenderersRenderer):
+        return [conversation_to_datum(conversation, renderer, max_length, train_on_what, reduction)]
+    return [
+        datum_from_model_input_weights(model_input, weights, max_length, reduction=reduction)
+        for model_input, weights in renderer.build_supervised_examples(
+            conversation, train_on_what=train_on_what
+        )
+    ]
 
 
 def _one_of(a: Any, b: Any) -> bool:
@@ -307,20 +334,20 @@ class FromConversationFileBuilder(ChatDatasetBuilder):
         )
 
         # Define mapping function
-        def map_fn(row: dict) -> tinker.Datum:
-            return conversation_to_datum(
+        def flatmap_fn(row: dict) -> list[tinker.Datum]:
+            return conversation_to_datums(
                 row["messages"], self.renderer, self.common_config.max_length, train_on_what
             )
 
         # Create supervised dataset
         supervised_dataset = SupervisedDatasetFromHFDataset(
-            train_ds, batch_size=self.common_config.batch_size, map_fn=map_fn
+            train_ds, batch_size=self.common_config.batch_size, flatmap_fn=flatmap_fn
         )
 
         # Create evaluator if we have test data
         if test_ds is not None:
             test_dataset = SupervisedDatasetFromHFDataset(
-                test_ds, batch_size=len(test_ds), map_fn=map_fn
+                test_ds, batch_size=len(test_ds), flatmap_fn=flatmap_fn
             )
         else:
             test_dataset = None
@@ -500,17 +527,17 @@ class InterleavedChatDatasetBuilder(ChatDatasetBuilder):
             else TrainOnWhat.ALL_ASSISTANT_MESSAGES
         )
 
-        def map_fn(row: dict) -> tinker.Datum:
-            return conversation_to_datum(
+        def flatmap_fn(row: dict) -> list[tinker.Datum]:
+            return conversation_to_datums(
                 row["messages"], self.renderer, self.common_config.max_length, train_on_what
             )
 
         train_dataset = SupervisedDatasetFromHFDataset(
-            train_ds, batch_size=self.common_config.batch_size, map_fn=map_fn
+            train_ds, batch_size=self.common_config.batch_size, flatmap_fn=flatmap_fn
         )
 
         test_dataset = (
-            SupervisedDatasetFromHFDataset(test_ds, batch_size=len(test_ds), map_fn=map_fn)
+            SupervisedDatasetFromHFDataset(test_ds, batch_size=len(test_ds), flatmap_fn=flatmap_fn)
             if test_ds is not None
             else None
         )

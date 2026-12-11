@@ -12,7 +12,7 @@ import tinker
 
 from tinker_cookbook import checkpoint_utils, cli_utils, model_info, renderers
 from tinker_cookbook.supervised.common import compute_bpb, compute_mean_nll
-from tinker_cookbook.supervised.data import conversation_to_datum
+from tinker_cookbook.supervised.data import conversation_to_datums
 from tinker_cookbook.tokenizer_utils import get_tokenizer
 from tinker_cookbook.utils import ml_log
 from tinker_cookbook.utils.git_rev import recipe_user_metadata
@@ -135,13 +135,14 @@ def main(config: Config):
         batch_rows = train_dataset.select(range(batch_start, batch_end))
 
         batch = [
-            conversation_to_datum(
+            datum
+            for row in batch_rows
+            for datum in conversation_to_datums(
                 row["messages"],  # type: ignore
                 renderer,
                 config.max_length,
                 config.train_on_what,
             )
-            for row in batch_rows
         ]
 
         # Training step
