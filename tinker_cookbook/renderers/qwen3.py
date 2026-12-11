@@ -145,6 +145,9 @@ class Qwen3Renderer(Renderer):
     # The 2507-Instruct variants below do not use the `<think>` tag at all, so they must
     # not be given the block the template writes around a produced turn.
     frames_thinking = True
+    # Qwen templates keep one <|im_start|>user block open around a run of consecutive
+    # tool responses (gated on the roles of the previous and next messages).
+    groups_consecutive_tool_responses = True
 
     def _frames_produced_turn(self, message: Message, ctx: RenderContext) -> bool:
         """Whether to frame this message the way the template frames a produced turn.
@@ -210,6 +213,15 @@ class Qwen3Renderer(Renderer):
         """Wrap tool response content in Qwen's <tool_response> tags."""
         return f"<tool_response>\n{content}\n</tool_response>"
 
+    def _tool_response_continuation_header(self) -> str:
+        """Separator between consecutive tool responses inside one user block.
+
+        Qwen templates write ``'\\n<tool_response>\\n'`` per response, so a
+        continuation starts with the newline the first response got from its header.
+        Subclasses whose responses carry their own trailing newline return ``""``.
+        """
+        return "\n"
+
     def render_message(self, message: Message, ctx: RenderContext) -> RenderedMessage:
         """Render a chat message into Qwen3 ``<|im_start|>``/``<|im_end|>`` token chunks.
 
@@ -226,7 +238,16 @@ class Qwen3Renderer(Renderer):
         maybe_newline = "\n" if ctx.idx > 0 else ""
 
         role = self._get_qwen_role_for_message(message)
-        header_str = f"{maybe_newline}<|im_start|>{role}\n"
+        is_tool = message["role"] == "tool"
+        grouping = self.groups_consecutive_tool_responses
+        prev_is_tool = ctx.prev_message is not None and ctx.prev_message["role"] == "tool"
+        next_is_tool = ctx.next_message is not None and ctx.next_message["role"] == "tool"
+        if grouping and is_tool and prev_is_tool:
+            # Continuation of a tool-response run: the template keeps the user block
+            # open and writes the next <tool_response> directly.
+            header_str = self._tool_response_continuation_header()
+        else:
+            header_str = f"{maybe_newline}<|im_start|>{role}\n"
 
         content = message["content"]
         frames = self._frames_produced_turn(message, ctx)
@@ -307,8 +328,11 @@ class Qwen3Renderer(Renderer):
             tinker.types.EncodedTextChunk(
                 tokens=self._content_tokenizer.encode(output_content, add_special_tokens=False).ids
             ),
-            tinker.types.EncodedTextChunk(tokens=[self._end_message_token]),
         ]
+        if not (grouping and is_tool and next_is_tool):
+            # A tool response followed by another one leaves the shared user block open;
+            # the last response of the run closes it.
+            output.append(tinker.types.EncodedTextChunk(tokens=[self._end_message_token]))
         return RenderedMessage(header=header, output=output)
 
     @property
@@ -628,11 +652,6 @@ class Qwen3VLRenderer(Qwen3Renderer):
 
     image_processor: ImageProcessor | None
 
-    # Qwen3.5-family templates keep one <|im_start|>user block open around a run of
-    # consecutive tool responses (gated on loop.previtem/nextitem); Qwen3/Qwen3-VL
-    # templates close each response in its own block.
-    groups_consecutive_tool_responses = False
-
     def __init__(
         self,
         tokenizer: Tokenizer,
@@ -716,15 +735,6 @@ class Qwen3VLRenderer(Qwen3Renderer):
             + chunks
             + [TextPart(type="text", text="\n</tool_response>")]
         )
-
-    def _tool_response_continuation_header(self) -> str:
-        """Separator between consecutive tool responses inside one user block.
-
-        Qwen3.5-family templates write ``'\\n<tool_response>\\n'`` per response, so a
-        continuation starts with the newline the first response got from its header.
-        Subclasses whose responses carry their own trailing newline return ``""``.
-        """
-        return "\n"
 
     def _strips_thinking_for(self, message: Message, ctx: RenderContext) -> bool:
         """Whether this message's thinking is stripped from the render.
