@@ -1,0 +1,10 @@
+{
+  "clamp": [
+    {"input":"-3","output":"0","testtype":"functional","metadata":{"func_name":"clamp"}},
+    {"input":"7","output":"7","testtype":"functional","metadata":{"func_name":"clamp"}}
+  ],
+  "count_positive": [
+    {"input":"[0,2,-1,0]","output":"1","testtype":"functional","metadata":{"func_name":"count_positive"}},
+    {"input":"[]","output":"0","testtype":"functional","metadata":{"func_name":"count_positive"}}
+  ]
+}
