@@ -1,5 +1,10 @@
 """Tests for the benchmark evaluation framework."""
 
+import asyncio
+import sys
+from types import ModuleType
+from unittest.mock import Mock
+
 import pytest
 
 from tinker_cookbook.eval.benchmarks._runner import (
@@ -333,6 +338,73 @@ class TestHMMTGrading:
 
         assert not _check_math_equal("", "42")
         assert not _check_math_equal("42", "")
+
+
+class TestIFEvalLanguageVerification:
+    """Language constraints must not earn credit when detection fails."""
+
+    @pytest.fixture
+    def detect(self, monkeypatch: pytest.MonkeyPatch) -> Mock:
+        module = ModuleType("langdetect")
+        detect = Mock(return_value="en")
+        monkeypatch.setattr(module, "detect", detect, raising=False)
+        monkeypatch.setitem(sys.modules, "langdetect", module)
+        return detect
+
+    @pytest.mark.parametrize(
+        ("language", "expected"), [("en", True), ("english", True), ("hi", False)]
+    )
+    def test_response_language(self, detect: Mock, language: str, expected: bool) -> None:
+        from tinker_cookbook.eval.benchmarks._ifeval_verify import verify_instruction
+
+        response = "This is a sentence in English."
+        assert (
+            verify_instruction("language:response_language", response, {"language": language})
+            is expected
+        )
+        detect.assert_called_once_with(response)
+
+    @pytest.mark.parametrize(
+        "response",
+        ["", "12345", "This is a sentence in English."],
+        ids=["empty", "digits-only", "plain-text"],
+    )
+    def test_detection_error_fails(self, detect: Mock, response: str) -> None:
+        from tinker_cookbook.eval.benchmarks._ifeval_verify import verify_instruction
+
+        detect.side_effect = ValueError("Cannot detect language")
+        assert not verify_instruction("language:response_language", response, {"language": "en"})
+
+    def test_failed_detection_prevents_strict_credit(self, detect: Mock) -> None:
+        from tinker_cookbook.eval.benchmarks.ifeval import IFEvalMessageEnv
+
+        detect.side_effect = ValueError("Cannot detect language")
+        env = IFEvalMessageEnv(
+            messages=[{"role": "user", "content": "Include 42 in an English response."}],
+            instruction_ids=["keywords:existence", "language:response_language"],
+            kwargs_list=[{"keywords": ["42"]}, {"language": "en"}],
+        )
+        result = asyncio.run(env.step({"role": "assistant", "content": "42"}))
+        assert result.reward == 0.0
+        assert result.metrics["fraction"] == 0.5
+
+    def test_missing_langdetect_warns_and_fails_only_language_constraint(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from tinker_cookbook.eval.benchmarks._ifeval_verify import verify_all_instructions
+
+        monkeypatch.setitem(sys.modules, "langdetect", None)
+        fraction, results = verify_all_instructions(
+            "An apple is a fruit.",
+            ["language:response_language", "keywords:existence"],
+            [{"language": "hi"}, {"keywords": ["apple"]}],
+        )
+        assert results == {"language:response_language": False, "keywords:existence": True}
+        assert fraction == 0.5
+        assert any(
+            record.levelname == "WARNING" and "langdetect" in record.getMessage()
+            for record in caplog.records
+        )
 
 
 class TestMCQExtraction:
