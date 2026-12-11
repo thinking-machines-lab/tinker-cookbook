@@ -105,6 +105,7 @@ def main(config: Config):
     # Shuffle dataset
     train_dataset = train_dataset.shuffle(seed=0)
 
+    next_batch = start_batch
     for batch_idx in range(start_batch, n_train_batches):
         if config.max_steps is not None and batch_idx >= config.max_steps:
             break
@@ -151,6 +152,7 @@ def main(config: Config):
 
         fwd_bwd_result = fwd_bwd_future.result()
         optim_result = optim_step_future.result()
+        next_batch = batch_idx + 1
 
         if optim_result.metrics:
             metrics.update(optim_result.metrics)
@@ -181,7 +183,7 @@ def main(config: Config):
         name="final",
         log_path=config.log_path,
         kind="both",
-        loop_state={"batch": n_train_batches},
+        loop_state={"batch": next_batch},
         ttl_seconds=None,
     )
 
