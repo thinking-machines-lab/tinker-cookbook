@@ -1,8 +1,17 @@
 """Tests specific to GptOss renderer (parse_response, tool calls, channel parsing)."""
 
+import pytest
+
 from tinker_cookbook.renderers import (
     TextPart,
     ThinkingPart,
+    get_text_content,
+)
+from tinker_cookbook.renderers.base import (
+    UNTERMINATED_TOOL_BLOCK_ERROR,
+    Message,
+    ParseTermination,
+    classify_parse_failure,
 )
 from tinker_cookbook.renderers.gpt_oss import GptOssRenderer
 from tinker_cookbook.tokenizer_utils import get_tokenizer
@@ -132,12 +141,15 @@ def test_gptoss_parse_response_tool_call_with_analysis():
     assert message["tool_calls"][0].function.name == "get_weather"
 
 
-def test_gptoss_parse_response_invalid_tool_call_json():
+@pytest.mark.parametrize("payload", ["not valid json", '{"text":"to=functions.echo"'])
+def test_gptoss_parse_response_invalid_tool_call_json(payload: str):
     """Test GptOssRenderer.parse_response handles invalid JSON in tool calls."""
     tokenizer = get_tokenizer("openai/gpt-oss-20b")
     renderer = GptOssRenderer(tokenizer, use_system_prompt=True, reasoning_effort="medium")
 
-    response_str = "<|channel|>commentary to=functions.broken <|constrain|>json<|message|>not valid json<|call|>"
+    response_str = (
+        f"<|channel|>commentary to=functions.broken <|constrain|>json<|message|>{payload}<|call|>"
+    )
     response_tokens = tokenizer.encode(response_str, add_special_tokens=False)
 
     message, success = renderer.parse_response(response_tokens)
@@ -183,3 +195,83 @@ def test_gptoss_parse_response_commentary_preamble():
     assert len(content) == 1
     assert content[0] == TextPart(type="text", text="Checking now.")
     assert "tool_calls" in message and len(message["tool_calls"]) == 1
+
+
+def _parse_response(response: str) -> tuple[Message, ParseTermination]:
+    tokenizer = get_tokenizer("openai/gpt-oss-20b")
+    return GptOssRenderer(tokenizer).parse_response(
+        tokenizer.encode(response, add_special_tokens=False)
+    )
+
+
+@pytest.mark.parametrize(
+    "response, expected_text",
+    [
+        ("<|channel|>final<|message|>to=functions.echo<|return|>", "to=functions.echo"),
+        (
+            "<|channel|>analysis<|message|>Consider to=functions.echo.<|end|>"
+            "<|start|>assistant<|channel|>final<|message|>42<|return|>",
+            "42",
+        ),
+        ("Use to=functions.echo here.<|return|>", "Use to=functions.echo here."),
+        ("to=functions.echo is a recipient.<|return|>", "to=functions.echo is a recipient."),
+        ("<|channel|>final <|constrain|>functions.echo<|message|>{}<|return|>", "{}"),
+    ],
+)
+def test_gptoss_text_without_recipient_header(response: str, expected_text: str):
+    message, termination = _parse_response(response)
+
+    assert classify_parse_failure(message, termination) is None
+    assert "tool_calls" not in message
+    assert get_text_content(message) == expected_text
+
+
+def test_gptoss_recipient_in_preamble_and_arguments():
+    arguments = '{"text":"to=functions.search"}'
+    message, termination = _parse_response(
+        "<|channel|>commentary<|message|>Using to=functions.echo.<|end|>\n"
+        "<|start|>assistant to=functions.echo<|channel|>commentary <|constrain|>json"
+        f"<|message|>{arguments}<|call|>"
+    )
+
+    assert classify_parse_failure(message, termination) is None
+    assert get_text_content(message) == "Using to=functions.echo."
+    assert "tool_calls" in message
+    (call,) = message["tool_calls"]
+    assert call.function.name == "echo"
+    assert call.function.arguments == arguments
+
+
+def test_gptoss_reports_each_incomplete_header_with_its_own_text():
+    missing_marker = " to=functions.first<|channel|>commentary <|constrain|>json<|end|>"
+    blank_body = "<|start|>assistant<|channel|>commentary to=functions.second<|message|>  <|end|>"
+    final = "<|start|>assistant<|channel|>final<|message|>42<|return|>"
+    message, termination = _parse_response(missing_marker + blank_body + final)
+
+    assert termination.is_clean
+    assert get_text_content(message) == "42"
+    assert "tool_calls" not in message
+    assert "unparsed_tool_calls" in message
+    errors = message["unparsed_tool_calls"]
+    assert [error.raw_text for error in errors] == [missing_marker, blank_body]
+    assert all(error.error.startswith(UNTERMINATED_TOOL_BLOCK_ERROR) for error in errors)
+
+
+@pytest.mark.parametrize(
+    "incomplete",
+    [
+        " to=functions.first",
+        " to=functions.first<|channel|>",
+        " to=functions.first <|constrain|>json",
+        " to=functions.first<|channel|>commentary",
+    ],
+)
+def test_gptoss_incomplete_header_before_valid_call(incomplete: str):
+    valid = "<|start|>assistant<|channel|>commentary to=functions.second<|message|>{}<|call|>"
+    message, termination = _parse_response(incomplete + valid)
+
+    assert termination.is_clean
+    assert "tool_calls" in message
+    assert [call.function.name for call in message["tool_calls"]] == ["second"]
+    assert "unparsed_tool_calls" in message
+    assert [error.raw_text for error in message["unparsed_tool_calls"]] == [incomplete]
