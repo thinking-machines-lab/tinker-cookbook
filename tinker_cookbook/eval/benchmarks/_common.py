@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import re
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING
 
 from datasets import Dataset
@@ -242,51 +243,84 @@ def is_task_complete(text: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def _modal_factory(packages: list[str] | None) -> Callable[[], Awaitable[SandboxInterface]]:
+    import modal
+
+    from tinker_cookbook.sandbox.modal_sandbox import ModalSandbox
+
+    image = modal.Image.debian_slim()
+    if packages:
+        image = image.apt_install(*packages)
+
+    async def factory() -> SandboxInterface:
+        return await ModalSandbox.create(image=image, timeout=1800)
+
+    return factory
+
+
+def _sail_factory(packages: list[str] | None) -> Callable[[], Awaitable[SandboxInterface]]:
+    import sail
+
+    from tinker_cookbook.sandbox.sail_sandbox import SailSandbox
+
+    # Like Modal's debian_slim(), this image has a python3 matching the local interpreter.
+    image = sail.Image.debian()
+    if packages:
+        image = image.apt_install(*packages)
+
+    async def factory() -> SandboxInterface:
+        return await SailSandbox.create(image=image)
+
+    return factory
+
+
+_BACKEND_FACTORIES: dict[
+    str, Callable[[list[str] | None], Callable[[], Awaitable[SandboxInterface]]]
+] = {
+    "modal": _modal_factory,
+    "sail": _sail_factory,
+}
+
+
 def get_sandbox_factory(config, *, packages: list[str] | None = None) -> object:
-    """Get a sandbox factory from config, falling back to Modal.
+    """Get a sandbox factory from config.
 
     If ``config.sandbox_factory`` is set, returns it directly — the user
     provides their own :class:`~tinker_cookbook.sandbox.SandboxInterface`
-    implementation.  Otherwise, falls back to Modal with a clear error
-    if Modal is not installed.
+    implementation.  Otherwise returns the built-in factory for
+    ``config.sandbox_backend``.
 
     Args:
         config: A :class:`BenchmarkConfig` (imported at call time to avoid
             circular imports).
         packages: Optional apt packages to install in the sandbox image.
-            Only applies when using the default Modal backend. For example,
+            Only applies to the built-in factories. For example,
             ``["git", "python3-pip"]`` for SWE-bench.
 
     Returns:
         An async callable that creates a new sandbox on each call.
+
+    Raises:
+        ValueError: If ``config.sandbox_backend`` has no built-in factory.
+        RuntimeError: If that backend's extra is not installed.
     """
     if config.sandbox_factory is not None:
         return config.sandbox_factory
 
+    backend = config.sandbox_backend
+    if backend not in _BACKEND_FACTORIES:
+        raise ValueError(
+            f"Unknown sandbox_backend {backend!r}; choose one of "
+            f"{', '.join(_BACKEND_FACTORIES)} or provide a custom sandbox_factory."
+        )
     try:
-        import modal
-
-        from tinker_cookbook.sandbox.modal_sandbox import ModalSandbox
-
-        image = modal.Image.debian_slim()
-        if packages:
-            image = image.apt_install(*packages)
-
-        async def _modal_factory():
-            return await ModalSandbox.create(image=image, timeout=1800)
-
-        return _modal_factory
+        return _BACKEND_FACTORIES[backend](packages)
     except ImportError:
-
-        async def _missing_factory():
-            raise RuntimeError(
-                "Code execution benchmarks require a sandbox backend. "
-                "Either:\n"
-                "  1. Install Modal: pip install 'tinker-cookbook[modal]'\n"
-                "  2. Provide a custom sandbox_factory in BenchmarkConfig"
-            )
-
-        return _missing_factory
+        raise RuntimeError(
+            f"The {backend} sandbox backend is not installed. Run "
+            f"pip install 'tinker-cookbook[{backend}]', pick another sandbox_backend, "
+            "or provide a custom sandbox_factory in BenchmarkConfig."
+        ) from None
 
 
 # ---------------------------------------------------------------------------

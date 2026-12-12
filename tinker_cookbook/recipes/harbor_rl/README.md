@@ -115,7 +115,7 @@ model turn from your Tinker model. Two options on the training command change th
   example `uv pip install 'harbor[daytona]>=0.26.0'` plus that provider's credentials).
 
 With `harbor_server_url` or `harbor_hub` set, Harbor runs the sandboxes, the agent's tools
-and the grader. `sandbox_timeout`, `command_timeout`, `grader_timeout`, `max_trajectory_tokens`,
+and the grader. `sandbox_backend`, `sandbox_timeout`, `command_timeout`, `grader_timeout`, `max_trajectory_tokens`,
 `max_generation_tokens`, `context_overflow_reward` and a custom `sandbox_factory` only apply
 when you [run without a Harbor server](#run-without-a-harbor-server), so setting any of them
 together with either one raises a `ValueError`.
@@ -289,7 +289,7 @@ class SandboxInterface(Protocol):
     async def cleanup(self) -> None: ...
 ```
 
-`ModalSandbox` implements this interface.
+`ModalSandbox` and `SailSandbox` implement this interface.
 
 ### SandboxFactory and injection
 
@@ -308,7 +308,23 @@ async def default_sandbox_factory(env_dir: Path, timeout: int) -> SandboxInterfa
 
 The first argument is the task's `environment/` directory (containing a Dockerfile and build context). Each backend converts this to its own image format internally (e.g. Modal builds a `modal.Image`).
 
-`cli_main()` accepts an optional `sandbox_factory` parameter. When `None`, it falls back to `default_sandbox_factory` (Modal). The factory flows through: `cli_main` -> `HarborDatasetBuilder` -> `HarborEnvGroupBuilder.make_envs()`.
+`cli_main()` accepts an optional `sandbox_factory` parameter. When `None`, it uses the factory for `sandbox_backend`: `default_sandbox_factory` (Modal) by default, or `sail_sandbox_factory`. The factory flows through: `cli_main` -> `HarborDatasetBuilder` -> `HarborEnvGroupBuilder.make_envs()`.
+
+The agent's commands run in the `workdir` the task declares under `[environment]` in `task.toml`, or in `/` if it declares none. Both built-in factories create a declared `workdir` that the image lacks, as Harbor does.
+
+`sail_sandbox_factory` is the Sail equivalent. It boots the prebuilt image named in the task's `task.toml` when there is one, and otherwise builds the Dockerfile. A task that names a prebuilt image and has no Dockerfile gets the files in its `environment/` directory uploaded to its working directory, as Harbor does. From `task.toml` it also takes:
+
+- `cpus`, `memory_mb`, and `storage_mb` (or the deprecated `memory` and `storage` strings Harbor still accepts), as the Sailbox's CPU count and its memory and disk limits. Sail rounds the memory and disk limits up to the sizes it supports, and gives every Sailbox at least 16 GiB of memory.
+- `build_timeout_sec`, as the time allowed for the image pull or build (600 seconds when unset, as in Harbor).
+- `network_mode` under `[environment]`, enforced as the Sailbox's egress policy: `no-network` (which the deprecated `allow_internet = false` also means) or `allowlist` with its `allowed_hosts`.
+
+The factory runs each task in one Linux container with one network policy, and grades it in the same Sailbox. A Sailbox does not run the image's `ENTRYPOINT` or `CMD`, so no service starts. Before pulling or building the image, it rejects:
+
+- `os = "windows"`, or a request for GPUs or a TPU.
+- A `docker-compose.yaml` in `environment/`.
+- A `healthcheck` or `[[steps]]`.
+- A verifier in a separate environment (`environment_mode = "separate"` or a `[verifier.environment]` table).
+- An `[agent]` or `[verifier]` network policy that differs from the environment's.
 
 ## Run without a Harbor server
 
@@ -319,7 +335,9 @@ uv pip install -e '.[modal,harbor]'
 ```
 
 `harbor` is only needed to download a dataset by name; `.[modal]` is enough when `dataset`
-is a folder of tasks. Launch training:
+is a folder of tasks. To run the sandboxes on [Sail](https://docs.sailresearch.com/sailbox-sdk)
+instead, install the `sail` extra in place of `modal`, set `SAIL_API_KEY`, and add
+`sandbox_backend=sail` to the command. Launch training:
 
 ```bash
 python -m tinker_cookbook.recipes.harbor_rl.train \
@@ -356,11 +374,11 @@ work as in training. So do `harbor_server_url=http://127.0.0.1:8390` in place of
 `harbor_hub=true`, for [your own Harbor server](#train-through-your-own-harbor-server), and
 `harbor_environment` with it; name the dataset as that section does, for example
 `dataset=terminal-bench@2.0`. Harbor then runs the sandboxes, the agent's tools and the grader,
-so setting `sandbox_timeout`, `command_timeout`, `grader_timeout` or a custom `sandbox_factory`
-raises a `ValueError`.
+so setting `sandbox_backend`, `sandbox_timeout`, `command_timeout`, `grader_timeout` or a custom
+`sandbox_factory` raises a `ValueError`.
 
-Without Harbor, the evaluation creates Modal sandboxes itself, as in
-[Run without a Harbor server](#run-without-a-harbor-server):
+Without Harbor, the evaluation creates Modal sandboxes itself, or Sailboxes with
+`sandbox_backend=sail`, as in [Run without a Harbor server](#run-without-a-harbor-server):
 
 ```bash
 python -m tinker_cookbook.recipes.harbor_rl.eval \
