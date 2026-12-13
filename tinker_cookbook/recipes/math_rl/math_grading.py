@@ -167,7 +167,7 @@ def _strip_string(string: str) -> str:
     # fix sqrt3 --> sqrt{3}
     string = _fix_sqrt(string)
 
-    # remove spaces
+    string = _inject_implicit_mixed_number(string)
     string = string.replace(" ", "")
 
     # \frac1b or \frac12 --> \frac{1}{b} and \frac{1}{2}, etc. Even works with \frac1{72} (but not \frac{72}1). Also does a/b --> \\frac{a}{b}
@@ -290,14 +290,9 @@ def _str_to_int(x_str: str) -> int:
     return int(x)
 
 
-def _inject_implicit_mixed_number(step: str):
-    """
-    Automatically make a mixed number evalable
-    e.g. 7 3/4 => 7+3/4
-    """
-    p1 = re.compile("([0-9]) +([0-9])")
-    step = p1.sub("\\1+\\2", step)  ## implicit mults
-    return step
+def _inject_implicit_mixed_number(step: str) -> str:
+    """Expand mixed numbers before stripping spaces, e.g. -7 3/4 becomes -(7+3/4)."""
+    return re.sub(r"(?<!\d)(-?)(\d+) +(\d+/\d+)", r"\1(\2+\3)", step)
 
 
 def _strip_properly_formatted_commas(expr: str):
