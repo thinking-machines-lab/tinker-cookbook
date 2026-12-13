@@ -1,4 +1,5 @@
-"""Tests for RLTestSetEvaluator.last_result (BenchmarkResult integration)."""
+"""Tests for RLTestSetEvaluator: last_result (BenchmarkResult integration) and
+isolation between overlapping evaluations."""
 
 from __future__ import annotations
 
@@ -10,7 +11,7 @@ from unittest.mock import patch
 import pytest
 import tinker
 
-from tinker_cookbook.completers import TokensWithLogprobs
+from tinker_cookbook.completers import StopCondition, TokenCompleter, TokensWithLogprobs
 from tinker_cookbook.eval.benchmarks._types import BenchmarkResult
 from tinker_cookbook.rl.metric_util import RLTestSetEvaluator
 from tinker_cookbook.rl.types import (
@@ -97,7 +98,7 @@ class _RecordingSamplingClient:
     def __init__(self):
         self.temperatures: list[float] = []
 
-    async def sample_async(
+    async def sample(
         self,
         *,
         prompt: tinker.ModelInput,
@@ -122,7 +123,7 @@ def _make_evaluator(name: str, builders: list[EnvGroupBuilder]) -> RLTestSetEval
     """Create a minimal RLTestSetEvaluator without requiring a full dataset."""
     evaluator = object.__new__(RLTestSetEvaluator)
     evaluator.name = name
-    evaluator.env_group_builders_P = builders
+    evaluator.rollout_loops_P = builders
     evaluator.last_result = None
     return evaluator
 
@@ -247,7 +248,7 @@ class TestTemperature:
         evaluator = RLTestSetEvaluator(dataset, 8, "val", 0, None, **kwargs)
         assert evaluator.name == "val"
         assert evaluator.num_groups_to_log == 0
-        assert evaluator.strategy is None
+        assert evaluator.catch_group_errors is False
         sampling_client = _RecordingSamplingClient()
 
         with patch("tinker_cookbook.rl.metric_util.get_rollout_executor", return_value=executor):
@@ -258,3 +259,106 @@ class TestTemperature:
         assert evaluator.last_result.num_examples == 1
         assert evaluator.last_result.num_errors == 0
         assert evaluator.last_result.score == 1.0
+
+
+class _Sandbox:
+    def __init__(self) -> None:
+        self.alive = True
+
+
+class _SandboxEnv(Env):
+    """Records whether its sandbox was still alive when it stepped."""
+
+    def __init__(self, sandbox: _Sandbox, alive_at_step: list[bool]) -> None:
+        self.sandbox = sandbox
+        self.alive_at_step = alive_at_step
+
+    async def initial_observation(self) -> tuple[tinker.ModelInput, list[int]]:
+        return tinker.ModelInput.from_ints([1]), []
+
+    async def step(self, action: list[int], *, extra: object = None) -> StepResult:
+        self.alive_at_step.append(self.sandbox.alive)
+        return StepResult(
+            reward=1.0,
+            episode_done=True,
+            next_observation=tinker.ModelInput.empty(),
+            next_stop_condition=[],
+        )
+
+
+class _SandboxBuilder(EnvGroupBuilder):
+    """Keeps the sandboxes its make_envs creates on the builder for cleanup,
+    like HarborEnvGroupBuilder."""
+
+    def __init__(self, alive_at_step: list[bool]) -> None:
+        self.alive_at_step = alive_at_step
+        self.created: list[_Sandbox] = []
+        self._sandboxes: list[_Sandbox] = []
+
+    async def make_envs(self) -> list[Env]:
+        self._sandboxes = [_Sandbox()]
+        self.created.extend(self._sandboxes)
+        return [_SandboxEnv(sandbox, self.alive_at_step) for sandbox in self._sandboxes]
+
+    async def cleanup(self) -> None:
+        for sandbox in self._sandboxes:
+            sandbox.alive = False
+        self._sandboxes.clear()
+
+
+class _CachedDataset(RLDataset):
+    """Returns the same builder objects on every call, like HarborDataset."""
+
+    def __init__(self, builders: list[EnvGroupBuilder]) -> None:
+        self.builders = builders
+
+    def get_batch(self, index: int) -> list[EnvGroupBuilder]:
+        return self.builders
+
+    def __len__(self) -> int:
+        return 1
+
+
+class _GatedPolicy(TokenCompleter):
+    def __init__(self) -> None:
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def __call__(
+        self, model_input: tinker.ModelInput, stop: StopCondition, *, max_tokens: int | None = None
+    ) -> TokensWithLogprobs:
+        self.started.set()
+        await self.release.wait()
+        return TokensWithLogprobs(tokens=[2], maybe_logprobs=[0.0])
+
+
+@pytest.mark.parametrize("first_eval_ends_by", ["finishing", "cancellation"])
+def test_overlapping_evals_keep_their_own_sandboxes(first_eval_ends_by: str):
+    """Async training can run evals of different steps at once. When the first
+    one ends, its cleanup must not destroy the sandboxes the second is using."""
+    alive_at_step: list[bool] = []
+    builder = _SandboxBuilder(alive_at_step)
+    evaluator = RLTestSetEvaluator(_CachedDataset([builder]), max_tokens=4)
+
+    async def run() -> None:
+        first_policy, second_policy = _GatedPolicy(), _GatedPolicy()
+        first = asyncio.create_task(evaluator.eval_token_completer(first_policy))
+        await first_policy.started.wait()
+        second = asyncio.create_task(evaluator.eval_token_completer(second_policy))
+        await second_policy.started.wait()
+        if first_eval_ends_by == "finishing":
+            first_policy.release.set()
+            await first
+        else:
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+        second_policy.release.set()
+        await second
+
+    asyncio.run(run())
+    # The second eval's sandbox was alive when it stepped (the first eval's
+    # step comes first if it finished), and every sandbox was cleaned up.
+    assert alive_at_step == ([True, True] if first_eval_ends_by == "finishing" else [True])
+    assert len(builder.created) == 2
+    assert not any(sandbox.alive for sandbox in builder.created)

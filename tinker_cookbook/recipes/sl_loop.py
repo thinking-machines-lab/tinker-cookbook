@@ -5,6 +5,7 @@ Uses existing modules but with a simple, flat training loop.
 
 import logging
 import time
+from collections import deque
 
 import chz
 import datasets
@@ -12,7 +13,7 @@ import tinker
 
 from tinker_cookbook import checkpoint_utils, cli_utils, model_info, renderers
 from tinker_cookbook.supervised.common import compute_bpb, compute_mean_nll
-from tinker_cookbook.supervised.data import conversation_to_datum
+from tinker_cookbook.supervised.data import conversation_to_datums
 from tinker_cookbook.tokenizer_utils import get_tokenizer
 from tinker_cookbook.utils import ml_log
 from tinker_cookbook.utils.git_rev import recipe_user_metadata
@@ -87,13 +88,13 @@ def main(config: Config):
     if resume_info:
         training_client = service_client.create_training_client_from_state_with_optimizer(
             resume_info.state_path
-        )
+        ).result()
         start_batch = resume_info.batch
         logger.info(f"Resuming from batch {start_batch}")
     else:
         training_client = service_client.create_lora_training_client(
             base_model=config.model_name, rank=config.lora_rank
-        )
+        ).result()
         start_batch = 0
 
     # Training loop (single epoch)
@@ -105,16 +106,51 @@ def main(config: Config):
     # Shuffle dataset
     train_dataset = train_dataset.shuffle(seed=0)
 
-    for batch_idx in range(start_batch, n_train_batches):
-        if config.max_steps is not None and batch_idx >= config.max_steps:
-            break
+    next_batch = start_batch
+    pending = deque()
 
-        start_time = time.time()
-        step = batch_idx
+    def finish_batch(
+        step: int,
+        batch: list[tinker.Datum],
+        current_lr: float,
+        start_time: float,
+        fwd_bwd_future: tinker.APIFuture[tinker.ForwardBackwardOutput],
+        optim_step_future: tinker.APIFuture[tinker.OptimStepResponse],
+    ) -> None:
+        nonlocal next_batch
+        fwd_bwd_result = fwd_bwd_future.result()
+        optim_result = optim_step_future.result()
+        next_batch = step + 1
         metrics = {}
+        if optim_result.metrics:
+            metrics.update(optim_result.metrics)
 
-        # Save checkpoint
+        # Compute train metrics
+        train_logprobs = [x["logprobs"] for x in fwd_bwd_result.loss_fn_outputs]
+        train_weights = [d.loss_fn_inputs["weights"] for d in batch]
+        train_target_tokens = [d.loss_fn_inputs["target_tokens"] for d in batch]
+        train_nll = compute_mean_nll(train_logprobs, train_weights)
+        # Bits per byte: a tokenizer-independent counterpart to train_mean_nll.
+        train_bpb = compute_bpb(train_logprobs, train_weights, train_target_tokens, tokenizer)
+
+        metrics.update(
+            num_sequences=len(batch),
+            num_tokens=sum(d.model_input.length for d in batch),
+            learning_rate=current_lr,
+            train_mean_nll=train_nll,
+            train_mean_bpb=train_bpb,
+            progress=step / n_train_batches,
+            time_latency=time.time() - start_time,
+        )
+        ml_logger.log_metrics(metrics=metrics, step=step)
+
+    for batch_idx in range(start_batch, total_steps):
+        step = batch_idx
+
+        # Drain before submitting this batch so weights and the resume cursor agree.
         if config.save_every > 0 and step % config.save_every == 0 and step > 0:
+            while pending:
+                finish_batch(*pending.popleft())
             checkpoint_utils.save_checkpoint(
                 training_client=training_client,
                 name=f"{step:06d}",
@@ -123,6 +159,8 @@ def main(config: Config):
                 loop_state={"batch": batch_idx},
                 ttl_seconds=config.ttl_seconds,
             )
+
+        start_time = time.time()
 
         # Linear learning rate schedule
         lr_mult = max(0.0, 1.0 - step / n_train_batches)
@@ -135,44 +173,25 @@ def main(config: Config):
         batch_rows = train_dataset.select(range(batch_start, batch_end))
 
         batch = [
-            conversation_to_datum(
+            datum
+            for row in batch_rows
+            for datum in conversation_to_datums(
                 row["messages"],  # type: ignore
                 renderer,
                 config.max_length,
                 config.train_on_what,
             )
-            for row in batch_rows
         ]
 
-        # Training step
+        # Submit one step ahead before waiting; this client's requests run in order.
         fwd_bwd_future = training_client.forward_backward(batch, loss_fn="cross_entropy")
         optim_step_future = training_client.optim_step(adam_params)
+        pending.append((step, batch, current_lr, start_time, fwd_bwd_future, optim_step_future))
+        if len(pending) >= 2:
+            finish_batch(*pending.popleft())
 
-        fwd_bwd_result = fwd_bwd_future.result()
-        optim_result = optim_step_future.result()
-
-        if optim_result.metrics:
-            metrics.update(optim_result.metrics)
-
-        # Compute train metrics
-        train_logprobs = [x["logprobs"] for x in fwd_bwd_result.loss_fn_outputs]
-        train_weights = [d.loss_fn_inputs["weights"] for d in batch]
-        train_target_tokens = [d.loss_fn_inputs["target_tokens"] for d in batch]
-        train_nll = compute_mean_nll(train_logprobs, train_weights)
-        # Bits per byte: a tokenizer-independent counterpart to train_mean_nll.
-        train_bpb = compute_bpb(train_logprobs, train_weights, train_target_tokens, tokenizer)
-
-        # Log metrics
-        metrics.update(
-            num_sequences=len(batch),
-            num_tokens=sum(d.model_input.length for d in batch),
-            learning_rate=current_lr,
-            train_mean_nll=train_nll,
-            train_mean_bpb=train_bpb,
-            progress=step / n_train_batches,
-            time_total=time.time() - start_time,
-        )
-        ml_logger.log_metrics(metrics=metrics, step=step)
+    while pending:
+        finish_batch(*pending.popleft())
 
     # Save final checkpoint
     checkpoint_utils.save_checkpoint(
@@ -180,7 +199,7 @@ def main(config: Config):
         name="final",
         log_path=config.log_path,
         kind="both",
-        loop_state={"batch": n_train_batches},
+        loop_state={"batch": next_batch},
         ttl_seconds=None,
     )
 

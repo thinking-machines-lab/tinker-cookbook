@@ -9,8 +9,11 @@ envs as needed.
 Group reward computation and logging remain in
 :func:`~tinker_cookbook.rl.rollouts.do_group_rollout`.
 
+An env group builder returns its strategy from
+:meth:`~tinker_cookbook.rl.types.EnvGroupBuilder.rollout_strategy`.
+
 Implementations must be pickleable (frozen dataclasses with primitive fields)
-because they are bundled into ``_RolloutTask`` for cross-process dispatch.
+because builders that carry one are dispatched across processes.
 """
 
 from __future__ import annotations
@@ -62,8 +65,13 @@ class RolloutStrategy(ABC):
 
     @property
     def catches_group_errors(self) -> bool:
-        """If True, group-level errors (``make_envs``, ``compute_group_rewards``)
-        are caught and the group is skipped.  If False, they propagate."""
+        """Whether this strategy is meant to run with group-level errors
+        (``make_envs``, ``compute_group_rewards``, or anything else raised by
+        ``RolloutLoop.run``) caught and the group skipped.
+
+        Catching is turned on by the caller (``catch_group_errors``); the RL
+        training loop reads this from the model's default strategy when
+        ``Config.catch_group_errors`` is unset."""
         return False
 
     @abstractmethod
@@ -75,8 +83,7 @@ class RolloutStrategy(ABC):
         """Create envs, run rollouts, and return results.
 
         May raise on unrecoverable errors (e.g. retry budget exhausted).
-        The caller (:func:`do_group_rollout`) handles group-level error
-        recovery based on :attr:`catches_group_errors`.
+        Callers that pass ``catch_group_errors`` skip the group instead.
 
         Args:
             env_group_builder (EnvGroupBuilder): Builder used to create the

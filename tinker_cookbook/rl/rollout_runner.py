@@ -307,8 +307,10 @@ async def run_rollout(
             are used where the explicit ``limits`` / ``parse_errors``
             arguments were not given.  The env-side pieces (tool execution,
             termination policy on the grader) are *not* applied here — pass
-            the same config to ``build_agent_tool_env`` for those, and its
-            ``termination`` to ``do_group_rollout`` for the reward semantics.
+            the same config to ``build_agent_tool_env`` for those, and return
+            its ``termination`` from ``EnvGroupBuilder.termination_policy()``
+            (or attach it with ``with_rollout_settings``) for the reward
+            semantics.
 
     Returns:
         Trajectory: The complete (or gracefully truncated) sequence of

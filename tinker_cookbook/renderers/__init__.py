@@ -127,6 +127,7 @@ def get_renderer(
     Args:
         name (str): Renderer name. Supported values:
             - ``"role_colon"``: Simple role:content format
+            - ``"inkling2_role_colon"``: role colon format of Inkling-2-Mini-Base, rendered by tml-renderers
             - ``"llama3"``: Llama 3 chat format
             - ``"qwen3"``: Qwen3 with thinking enabled
             - ``"qwen3_vl"``: Qwen3 vision-language with thinking
@@ -141,6 +142,11 @@ def get_renderer(
             - ``"qwen3_8_medium_reasoning"``: Qwen3.8 with thinking, reasoning effort medium
             - ``"qwen3_8_low_reasoning"``: Qwen3.8 with thinking, reasoning effort low
             - ``"qwen3_8_disable_thinking"``: Qwen3.8 with thinking disabled
+            - ``"qwen4_high_reasoning"``: Qwen4 with thinking (reasoning effort high, the default)
+            - ``"qwen4_xhigh_reasoning"``: Qwen4 with thinking, reasoning effort xhigh
+            - ``"qwen4_low_reasoning"``: Qwen4 with thinking, reasoning effort low
+            - ``"qwen4_disable_thinking"``: Qwen4 with thinking disabled
+            - ``"qwen4_strip_thinking_history"``: Qwen4 with thinking; reasoning before the last user message is dropped (encoder ``preserve_thinking=False``)
             - ``"deepseekv3"``: DeepSeek V3 (defaults to non-thinking mode)
             - ``"deepseekv3_disable_thinking"``: DeepSeek V3 non-thinking (alias)
             - ``"deepseekv3_thinking"``: DeepSeek V3 thinking mode
@@ -159,6 +165,11 @@ def get_renderer(
             - ``"kimi_k26"``: Kimi K2.6 with thinking enabled (HF default — same token output as ``kimi_k25``)
             - ``"kimi_k26_disable_thinking"``: Kimi K2.6 with thinking disabled
             - ``"kimi_k26_preserve_thinking"``: Kimi K2.6 with thinking enabled and historical ``<think>...</think>`` blocks preserved (HF ``preserve_thinking=true``); use for long-horizon agents / multi-turn RL
+            - ``"kimi_k31_pro_max_reasoning"``: Kimi K3.1-Pro with max reasoning effort
+            - ``"kimi_k31_pro_high_reasoning"``: Kimi K3.1-Pro with high reasoning effort
+            - ``"kimi_k31_pro_low_reasoning"``: Kimi K3.1-Pro with low reasoning effort
+            - ``"kimi_k31_pro_disable_thinking"``: Kimi K3.1-Pro with thinking disabled
+            - ``"kimi_k31_pro_no_reasoning_effort"``: Kimi K3.1-Pro with thinking and no effort message
             - ``"nemotron3"``: Nemotron-3 with full reasoning
             - ``"nemotron3_low_thinking"``: Nemotron-3 with low-effort reasoning (Super only)
             - ``"nemotron3_disable_thinking"``: Nemotron-3 with reasoning off
@@ -226,9 +237,11 @@ def get_renderer(
         Glm5_3Renderer,
     )
     from tinker_cookbook.renderers.gpt_oss import GptOssRenderer
+    from tinker_cookbook.renderers.inkling2_role_colon import Inkling2RoleColonRenderer
     from tinker_cookbook.renderers.kimi_k2 import KimiK2Renderer
     from tinker_cookbook.renderers.kimi_k25 import KimiK25DisableThinkingRenderer, KimiK25Renderer
     from tinker_cookbook.renderers.kimi_k26 import KimiK26PreserveThinkingRenderer
+    from tinker_cookbook.renderers.kimi_k31_pro import KimiK31ProRenderer
     from tinker_cookbook.renderers.llama3 import Llama3Renderer
     from tinker_cookbook.renderers.nemotron3 import (
         Nemotron3DisableThinkingRenderer,
@@ -249,6 +262,7 @@ def get_renderer(
     )
     from tinker_cookbook.renderers.qwen3_5 import Qwen3_5DisableThinkingRenderer, Qwen3_5Renderer
     from tinker_cookbook.renderers.qwen3_8 import Qwen3_8DisableThinkingRenderer, Qwen3_8Renderer
+    from tinker_cookbook.renderers.qwen4 import Qwen4Renderer
     from tinker_cookbook.renderers.role_colon import RoleColonRenderer
     from tinker_cookbook.renderers.tml_v0 import TmlV0Renderer
 
@@ -287,6 +301,16 @@ def get_renderer(
         )
     elif name == "qwen3_8_disable_thinking":
         renderer = Qwen3_8DisableThinkingRenderer(tokenizer, image_processor=image_processor)
+    elif name == "qwen4_high_reasoning":
+        renderer = Qwen4Renderer(tokenizer, reasoning_effort="high")
+    elif name == "qwen4_xhigh_reasoning":
+        renderer = Qwen4Renderer(tokenizer, reasoning_effort="xhigh")
+    elif name == "qwen4_low_reasoning":
+        renderer = Qwen4Renderer(tokenizer, reasoning_effort="low")
+    elif name == "qwen4_disable_thinking":
+        renderer = Qwen4Renderer(tokenizer, support_thinking=False)
+    elif name == "qwen4_strip_thinking_history":
+        renderer = Qwen4Renderer(tokenizer, strip_thinking_from_history=True)
     elif name == "deepseekv3":
         # Default to non-thinking mode (matches HF template default behavior)
         renderer = DeepSeekV3DisableThinkingRenderer(tokenizer)
@@ -323,6 +347,16 @@ def get_renderer(
         renderer = KimiK25DisableThinkingRenderer(tokenizer, image_processor=image_processor)
     elif name == "kimi_k26_preserve_thinking":
         renderer = KimiK26PreserveThinkingRenderer(tokenizer, image_processor=image_processor)
+    elif name == "kimi_k31_pro_max_reasoning":
+        renderer = KimiK31ProRenderer(tokenizer, reasoning_effort="max")
+    elif name == "kimi_k31_pro_high_reasoning":
+        renderer = KimiK31ProRenderer(tokenizer, reasoning_effort="high")
+    elif name == "kimi_k31_pro_low_reasoning":
+        renderer = KimiK31ProRenderer(tokenizer, reasoning_effort="low")
+    elif name == "kimi_k31_pro_disable_thinking":
+        renderer = KimiK31ProRenderer(tokenizer, support_thinking=False)
+    elif name == "kimi_k31_pro_no_reasoning_effort":
+        renderer = KimiK31ProRenderer(tokenizer, reasoning_effort=None)
     elif name == "nemotron3":
         renderer = Nemotron3Renderer(tokenizer)
     elif name == "nemotron3_low_thinking":
@@ -351,6 +385,8 @@ def get_renderer(
         renderer = GptOssRenderer(tokenizer, use_system_prompt=True, reasoning_effort="high")
     elif name == "tml_v0":
         renderer = TmlV0Renderer(tokenizer)
+    elif name == "inkling2_role_colon":
+        renderer = Inkling2RoleColonRenderer(tokenizer)
     else:
         raise RendererError(
             f"Unknown renderer: {name}. If this is a custom renderer, please register it via register_renderer()."

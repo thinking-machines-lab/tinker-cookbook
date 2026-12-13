@@ -2,7 +2,8 @@
 
 Provides :class:`InterleavedRLDatasetBuilder`, which blends multiple
 :class:`RLDatasetBuilder` sources into a single training dataset. Each
-training batch contains :class:`EnvGroupBuilder` instances drawn from
+training batch contains :class:`RolloutLoop` instances (typically
+:class:`EnvGroupBuilder`) drawn from
 different sources according to configured weights. Groups are never
 mixed across domains — each group comes from a single source,
 preserving GRPO's within-group advantage centering.
@@ -27,7 +28,7 @@ from collections.abc import Sequence
 import chz
 
 from tinker_cookbook.rl.dataset_utils import cycle_permutation
-from tinker_cookbook.rl.types import EnvGroupBuilder, RLDataset, RLDatasetBuilder
+from tinker_cookbook.rl.types import RLDataset, RLDatasetBuilder, RolloutLoop
 from tinker_cookbook.utils.misc_utils import safezip
 
 logger = logging.getLogger(__name__)
@@ -61,7 +62,7 @@ class _InterleavedRLDataset(RLDataset):
     Args:
         sources: Built RLDatasets to blend.
         weights: Relative weight per source (auto-normalized to sum to 1).
-        groups_per_batch: Number of :class:`EnvGroupBuilder` instances per
+        groups_per_batch: Number of :class:`RolloutLoop` instances per
             output batch.
         total_batches: Fixed number of batches. If ``None``, computed as
             the smallest source exhaustion point (no cycling).
@@ -208,8 +209,8 @@ class _InterleavedRLDataset(RLDataset):
 
         return schedule, source_counts
 
-    def _resolve_flat_idx(self, src_idx: int, flat_idx: int) -> EnvGroupBuilder:
-        """Resolve a flat group index to the actual EnvGroupBuilder.
+    def _resolve_flat_idx(self, src_idx: int, flat_idx: int) -> RolloutLoop:
+        """Resolve a flat group index to the actual rollout loop.
 
         Converts ``flat_idx`` to ``(batch_idx, within_batch_idx)`` via
         integer division by the source's groups-per-batch, then fetches
@@ -233,8 +234,8 @@ class _InterleavedRLDataset(RLDataset):
             )
         return src_batch[within_idx]
 
-    def get_batch(self, index: int) -> Sequence[EnvGroupBuilder]:
-        """Return a blended batch of EnvGroupBuilders for the given step.
+    def get_batch(self, index: int) -> Sequence[RolloutLoop]:
+        """Return a blended batch of rollout loops for the given step.
 
         Deterministic: the same ``(seed, index)`` always returns the same
         group configuration, enabling checkpoint-based recovery. The
@@ -245,7 +246,7 @@ class _InterleavedRLDataset(RLDataset):
             index: The batch index (``0 <= index < len(self)``).
 
         Returns:
-            Exactly ``groups_per_batch`` EnvGroupBuilders, each from a
+            Exactly ``groups_per_batch`` rollout loops, each from a
             single source.
         """
         if not (0 <= index < self._total_batches):
@@ -266,18 +267,19 @@ class InterleavedRLDatasetBuilder(RLDatasetBuilder):
     """Blend multiple RL dataset sources for multi-domain training.
 
     Produces a single :class:`RLDataset` whose batches contain
-    :class:`EnvGroupBuilder` instances drawn from multiple source
+    :class:`RolloutLoop` instances drawn from multiple source
     datasets according to configured weights. This enables multi-domain
     RL training where different problem types (e.g., MCQA, code,
     structured output) are mixed within each training batch.
 
     **How it works.** Each source is an :class:`RLDatasetBuilder` that
-    produces a problem set (a list of :class:`EnvGroupBuilder` factories).
+    produces a problem set (a list of :class:`RolloutLoop` instances,
+    typically :class:`EnvGroupBuilder` factories).
     The interleaved builder flattens each source's groups into a single
     index space, then builds a precomputed schedule that assigns each
     group slot in each batch to a specific source and group. At training
     time, the training loop calls ``get_batch(i)`` which returns the
-    scheduled :class:`EnvGroupBuilder` instances — rollouts happen
+    scheduled :class:`RolloutLoop` instances — rollouts happen
     on-policy with the current model, so no rollouts are wasted.
 
     **Deterministic schedule.** The full batch schedule is determined
@@ -293,14 +295,14 @@ class InterleavedRLDatasetBuilder(RLDatasetBuilder):
     always on-policy — the same problem produces different rollouts
     as the model improves, and reshuffling ensures diverse batches.
 
-    **Group-level blending.** Each :class:`EnvGroupBuilder` in a batch
+    **Group-level blending.** Each :class:`RolloutLoop` in a batch
     comes from exactly one source. This preserves GRPO's within-group
     advantage centering, which requires all rollouts in a group to
     share the same problem. Sources can have different numbers of
     groups per batch — the interleaved dataset addresses groups
     individually, not by source batch.
 
-    **Per-domain metrics.** The existing :meth:`EnvGroupBuilder.logging_tags`
+    **Per-domain metrics.** The existing :meth:`RolloutLoop.logging_tags`
     mechanism works automatically — if your source builders return tags
     like ``["mcqa"]`` and ``["workbench"]``, training logs will show
     per-domain metrics (e.g., ``env/mcqa/reward``, ``env/workbench/reward``)
@@ -314,10 +316,10 @@ class InterleavedRLDatasetBuilder(RLDatasetBuilder):
             are auto-normalized to sum to 1 (e.g., ``[55, 30, 15]`` and
             ``[0.55, 0.30, 0.15]`` are equivalent). All weights must be
             positive.
-        groups_per_batch: Number of :class:`EnvGroupBuilder` instances
+        groups_per_batch: Number of :class:`RolloutLoop` instances
             (problems) per output batch. This controls how many groups
             are in each batch, not how many rollouts per group — each
-            source's ``EnvGroupBuilder`` independently determines its
+            source's rollout loop independently determines its
             own ``group_size`` (number of rollouts per problem). Sources
             with different groups-per-batch compose correctly.
         total_batches: Fixed number of training batches. With cycling,
@@ -342,6 +344,12 @@ class InterleavedRLDatasetBuilder(RLDatasetBuilder):
     groups_per_batch: int
     total_batches: int | None = None
     seed: int = 0
+
+    def get_renderer_name(self) -> str | None:
+        names = {source.get_renderer_name() for source in self.sources}
+        if len(names) == 1:
+            return next(iter(names))
+        return None
 
     async def __call__(self) -> tuple[RLDataset, RLDataset | None]:
         """Build the interleaved training dataset.

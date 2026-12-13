@@ -17,15 +17,15 @@ dependencies = [
     "datasets>=2.14.0",
     "huggingface_hub>=0.20.0",
     "numpy>=1.24.0",
-    "pillow>=10.0.0",
+    "pillow>=10.1.0",
     "pydantic>=2.0.0",
     "pyrage>=1.4.0",  # age decryption of temporary external weights exports
     "rich>=13.0.0",
     "safetensors>=0.4.0",
     "termcolor>=2.0.0",
     "tiktoken>=0.12.0", # Required for Kimi tokenizer
-    "tinker>=0.35.0",
-    "tml-renderers>=0.0.1",
+    "tinker>=0.38.0",
+    "tml-renderers>=0.5.2",
     "torch>=2.10", # tml_renderers uses libtorch's stable C ABI, added in 2.10
     "tqdm>=4.60.0",
     # Known-bad releases are excluded rather than capping the upper bound:
@@ -52,6 +52,9 @@ dev = [
 audio = [
     "jiwer>=3.0.0",
     "soundfile>=0.12.0",
+]
+harbor = [
+    "harbor>=0.26.0; python_version >= '3.12'",
 ]
 math-rl = [
     "math-verify>=0.5.0",
@@ -169,9 +172,9 @@ exclude = ["*_test.py", "**/results/"]
 
 [tool.uv]
 exclude-newer = "7 days"
-# tinker is our own SDK, and the cookbook often requires a release that is only days old.
-# Its dependencies still go through the cooldown.
-exclude-newer-package = { tinker = false }
+# tinker and tml-renderers are our own packages, and the cookbook often requires a release that
+# is only days old. Their dependencies still go through the cooldown.
+exclude-newer-package = { tinker = false, tml-renderers = false }
 
 [tool.pytest.ini_options]
 testpaths = ["tinker_cookbook", "tests"]

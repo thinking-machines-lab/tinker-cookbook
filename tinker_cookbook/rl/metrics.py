@@ -30,7 +30,7 @@ async def score_sequences(
 ) -> tuple[list[list[float | None]], TokenUsage]:
     """Prompt logprobs of each sequence under ``sampling_client``, plus what the calls used.
 
-    Each sequence is sent as one ``sample_async`` request with
+    Each sequence is sent as one ``sample`` request with
     ``include_prompt_logprobs=True`` and ``max_tokens=1``: the same request
     ``compute_logprobs`` makes, but keeping the whole ``SampleResponse`` so
     the usage it reports can be counted. Requests run concurrently.
@@ -43,12 +43,12 @@ async def score_sequences(
     """
     responses = await asyncio.gather(
         *[
-            sampling_client.sample_async(
+            sampling_client.sample(
                 prompt=sequence_input,
                 num_samples=1,
                 sampling_params=tinker.SamplingParams(max_tokens=1),
                 include_prompt_logprobs=True,
-            )
+            ).coroutine()
             for sequence_input in sequence_inputs
         ]
     )
@@ -82,6 +82,10 @@ def compute_kl_sample_train(
         dict[str, float]: Dictionary with keys:
             - ``optim/kl_sample_train_v1``: Mean logprob difference (first-order KL estimate).
             - ``optim/kl_sample_train_v2``: Half mean squared logprob difference (second-order KL).
+            - ``optim/sample_train_mismatch_frac``: Fraction of action tokens whose sampling
+              and training logprobs differ at all. Exactly 0 when the sampler and trainer are
+              bitwise matched, even where the KL estimates round to 0 but are not.
+            - ``optim/sample_train_max_abs_diff``: Largest absolute logprob difference.
             - ``optim/entropy``: Estimated entropy of the sampling distribution.
     """
     all_diffs: list[torch.Tensor] = []
@@ -110,6 +114,8 @@ def compute_kl_sample_train(
     return {
         "optim/kl_sample_train_v1": kl_sample_train_v1,
         "optim/kl_sample_train_v2": kl_sample_train_v2,
+        "optim/sample_train_mismatch_frac": (flat_diffs != 0).float().mean().item(),
+        "optim/sample_train_max_abs_diff": flat_diffs.abs().max().item(),
         "optim/entropy": entropy_sample,
     }
 

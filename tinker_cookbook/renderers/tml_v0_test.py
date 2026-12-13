@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import pickle
 import wave
 from pathlib import Path
 from typing import Any, cast
@@ -8,6 +9,7 @@ import pytest
 import tinker
 from PIL import Image
 
+from tinker_cookbook.model_info import get_recommended_renderer_name
 from tinker_cookbook.renderers import (
     AudioPart,
     ImagePart,
@@ -16,6 +18,7 @@ from tinker_cookbook.renderers import (
     ToolCall,
     TrainOnWhat,
     get_renderer,
+    tml_renderers_adapter,
     tml_v0,
 )
 from tinker_cookbook.supervised.data import conversation_to_datum
@@ -23,36 +26,9 @@ from tinker_cookbook.third_party.tml_renderers_compat import tinker_messages_to_
 from tinker_cookbook.tokenizer_utils import ensure_tml_renderers_importable, get_tokenizer
 
 
-class _FakeTmlRenderersChat:
-    class AuthorKind:
-        User = "user"
-
-    class MessageList:
-        pass
-
-    class Message:
-        def __init__(self, kind):
-            self.kind = kind
-
-    class OpenAIMessage:
-        def __init__(self, role):
-            self.role = role
-
-
-@pytest.fixture
-def mock_tml_renderers_chat(monkeypatch: pytest.MonkeyPatch) -> type[_FakeTmlRenderersChat]:
-    monkeypatch.setattr(
-        tml_v0,
-        "import_module",
-        lambda module="tml_renderers": _FakeTmlRenderersChat,
-    )
-    return _FakeTmlRenderersChat
-
-
 def _require_tml_renderers() -> None:
     ensure_tml_renderers_importable()
     chat = tml_v0.import_module("tml_renderers.chat")
-    __import__("tml_renderers.v0")
     __import__("tml_renderers.tinker")
     assert hasattr(chat, "OpenAIMessage")
 
@@ -65,53 +41,28 @@ def _messages() -> list[Message]:
     ]
 
 
-def _renderer() -> tml_v0.TmlV0Renderer:
+# The wheel tokenizer and renderer classes each model must get, so every parametrized test also
+# checks routing.
+_INKLING_TOKENIZERS = {
+    "thinkingmachines/Inkling": ("O200kBaseChatTokenizer", "Inkling"),
+    "thinkingmachines/Inkling-2-Small": ("H200kBaseChatTokenizer", "Inkling2"),
+    "thinkingmachines/Inkling-2-Mini": ("H200kBaseChatTokenizer", "Inkling2"),
+}
+_INKLING_MODELS = list(_INKLING_TOKENIZERS)
+
+
+def _renderer(model_name: str = "thinkingmachines/Inkling") -> tml_v0.TmlV0Renderer:
     _require_tml_renderers()
-    tokenizer = get_tokenizer("thinkingmachines/Inkling")
-    return cast(tml_v0.TmlV0Renderer, get_renderer("tml_v0", tokenizer))
+    tokenizer = get_tokenizer(model_name)
+    renderer = cast(tml_v0.TmlV0Renderer, get_renderer("tml_v0", tokenizer))
+    tokenizer_class, renderer_class = _INKLING_TOKENIZERS[model_name]
+    assert type(renderer.tokenizer.tml_tokenizer).__name__ == tokenizer_class
+    assert type(renderer._tml_renderer).__name__ == renderer_class
+    return renderer
 
 
 def _input_len(model_input) -> int:
     return sum(int(chunk.length) for chunk in model_input.chunks)
-
-
-@pytest.mark.parametrize("version", ["2.10.0", "2.12.0+cu130", "3.0.0"])
-def test_validate_torch_version_accepts_supported_versions(
-    monkeypatch: pytest.MonkeyPatch, version: str
-) -> None:
-    monkeypatch.setattr(tml_v0.torch, "__version__", version)
-    tml_v0._validate_torch_version()
-
-
-def test_validate_torch_version_rejects_unsupported_version(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(tml_v0.torch, "__version__", "2.9.1")
-    with pytest.raises(RuntimeError, match=r"requires PyTorch 2\.10 or newer; found 2\.9\.1"):
-        tml_v0._validate_torch_version()
-
-
-def test_native_tml_renderers_inputs_pass_through(
-    mock_tml_renderers_chat: type[_FakeTmlRenderersChat],
-) -> None:
-    messages = [
-        mock_tml_renderers_chat.Message(mock_tml_renderers_chat.AuthorKind.User),
-        mock_tml_renderers_chat.OpenAIMessage("user"),
-    ]
-    message_list = mock_tml_renderers_chat.MessageList()
-
-    assert tml_v0._messages_to_render_input(cast(Any, messages)) is messages
-    assert tml_v0._messages_to_render_input(cast(Any, message_list)) is message_list
-
-
-def test_selective_sft_rejects_native_tml_renderers_inputs(
-    mock_tml_renderers_chat: type[_FakeTmlRenderersChat],
-) -> None:
-    with pytest.raises(NotImplementedError, match="selective train_on_what"):
-        tml_v0._cookbook_messages_to_sft_input(
-            cast(Any, [mock_tml_renderers_chat.OpenAIMessage("assistant")]),
-            TrainOnWhat.LAST_ASSISTANT_MESSAGE,
-        )
 
 
 def test_inkling_tokenizer_resolves_to_tml_adapter() -> None:
@@ -247,9 +198,20 @@ def test_remote_image_url_fails_loudly() -> None:
         )
 
 
-def test_image_path_builds_tinker_chunk() -> None:
-    renderer = _renderer()
-    image = Image.new("RGB", (64, 48), (30, 200, 120))
+# A 120-pixel width is three 40-pixel patches. For Inkling, Tinker also counts a fourth,
+# padding-only patch column. Inkling-2-Small and Inkling-2-Mini take images too but count no
+# padding-only column. Tinker rejects an image with a wrong token count.
+@pytest.mark.parametrize(
+    ("model_name", "expected_tokens"),
+    [
+        ("thinkingmachines/Inkling", 4 * 2),
+        ("thinkingmachines/Inkling-2-Small", 3 * 2),
+        ("thinkingmachines/Inkling-2-Mini", 3 * 2),
+    ],
+)
+def test_image_path_builds_tinker_chunk(model_name: str, expected_tokens: int) -> None:
+    renderer = _renderer(model_name)
+    image = Image.new("RGB", (120, 80), (30, 200, 120))
     model_input = renderer.build_generation_prompt(
         [
             Message(
@@ -268,6 +230,12 @@ def test_image_path_builds_tinker_chunk() -> None:
     assert len(image_chunks) == 1
     assert image_chunks[0].format == "jpeg"
     assert image_chunks[0].data
+    assert image_chunks[0].expected_tokens == expected_tokens
+
+
+def test_tml_v0_rejects_another_tokenizer() -> None:
+    with pytest.raises(TypeError, match="Inkling tokenizer"):
+        get_renderer("tml_v0", get_tokenizer("moonshotai/Kimi-K3.1-Pro"))
 
 
 def test_openai_audio_path_builds_tinker_chunk(tmp_path: Path) -> None:
@@ -320,8 +288,9 @@ def test_empty_partial_assistant_message_fails_loudly() -> None:
         renderer.build_generation_prompt(_messages(), prefill="")
 
 
-def test_tool_calls_are_accepted_through_oss_messages() -> None:
-    renderer = _renderer()
+@pytest.mark.parametrize("model_name", _INKLING_MODELS)
+def test_tool_calls_are_accepted_through_oss_messages(model_name: str) -> None:
+    renderer = _renderer(model_name)
     messages = [
         Message(role="user", content="What's the weather?"),
         Message(
@@ -343,13 +312,13 @@ def test_tool_calls_are_accepted_through_oss_messages() -> None:
     assert _input_len(model_input) > 0
 
 
-def test_parsed_tml_tool_call_returns_cookbook_tool_call_object() -> None:
+@pytest.mark.parametrize("model_name", _INKLING_MODELS)
+def test_parsed_tml_tool_call_returns_cookbook_tool_call_object(model_name: str) -> None:
     _require_tml_renderers()
     chat = cast(Any, tml_v0.import_module("tml_renderers.chat"))
-    tml_v0_module = cast(Any, tml_v0.import_module("tml_renderers.v0"))
 
-    renderer = _renderer()
-    tml_renderer = tml_v0_module.Renderer(renderer.tokenizer.tml_tokenizer)
+    renderer = _renderer(model_name)
+    tml_renderer = renderer._tml_renderer
     tool_message = chat.Message(
         content=chat.InvokeTool(
             chat.StructuredToolCall(
@@ -381,8 +350,9 @@ def test_parsed_tml_tool_call_returns_cookbook_tool_call_object() -> None:
     assert '"San Francisco"' in tool_calls[0].function.arguments
 
 
-def test_tool_declarations_emit_tool_declare_prefix() -> None:
-    renderer = _renderer()
+@pytest.mark.parametrize("model_name", _INKLING_MODELS)
+def test_tool_declarations_emit_tool_declare_prefix(model_name: str) -> None:
+    renderer = _renderer(model_name)
 
     prefix = renderer.create_conversation_prefix_with_tools(
         [
@@ -483,6 +453,27 @@ def test_native_tml_renderers_openai_messages_are_accepted_directly() -> None:
     assert float(weights.sum()) > 0
 
 
+def _turn_id(part: Any) -> int | None:
+    metadata = part.message_metadata
+    return None if metadata is None else metadata.product_metadata.turn_id
+
+
+def test_each_openai_message_input_is_its_own_turn() -> None:
+    _require_tml_renderers()
+    chat = cast(Any, tml_v0.import_module("tml_renderers.chat"))
+    user = chat.Author(chat.AuthorKind.User)
+    messages = [
+        chat.OpenAIMessage(author=user, content=[chat.Text("one")]),
+        chat.OpenAIMessage(author=user, content=[chat.Text("two")]),
+        chat.Message(chat.Text("three"), user),
+    ]
+
+    parts = tml_renderers_adapter._native_sft_messages(messages)
+
+    # The Message after the OpenAIMessages keeps its own metadata.
+    assert [_turn_id(part) for part in parts] == [0, 1, None]
+
+
 def test_native_tml_renderers_message_list_is_accepted_directly() -> None:
     _require_tml_renderers()
     chat = cast(Any, tml_v0.import_module("tml_renderers.chat"))
@@ -522,9 +513,10 @@ def test_selective_sft_modes_require_cookbook_dict_messages_for_masking() -> Non
         renderer.build_supervised_example(openai_messages, TrainOnWhat.LAST_ASSISTANT_MESSAGE)
 
 
-def test_extension_property_holds_multiturn() -> None:
+@pytest.mark.parametrize("model_name", _INKLING_MODELS)
+def test_extension_property_holds_multiturn(model_name: str) -> None:
     """Prove the `has_extension_property=True` claim on a real multi-turn conversation."""
-    renderer = _renderer()
+    renderer = _renderer(model_name)
     messages = [
         Message(role="system", content="You are concise."),
         Message(role="user", content="What is 2+2?"),
@@ -540,3 +532,58 @@ def test_extension_property_holds_multiturn() -> None:
         prompt_before_second_assistant[: len(sequence_through_first_assistant)]
         == sequence_through_first_assistant
     )
+
+
+@pytest.mark.parametrize("suffix", ["", ":peft:262144"])
+@pytest.mark.parametrize(
+    "base_model", ["thinkingmachines/Inkling-2-Small", "thinkingmachines/Inkling-2-Mini"]
+)
+def test_h200k_renderer_discovery_and_round_trip(base_model: str, suffix: str) -> None:
+    model_name = base_model + suffix
+    renderer = get_renderer(get_recommended_renderer_name(model_name), get_tokenizer(model_name))
+    assert isinstance(renderer, tml_v0.TmlV0Renderer)
+    tokenizers = tml_v0.import_module("tml_renderers.tokenizers")
+    text = "Hello Inkling! The quick brown fox jumps over the lazy dog. 東京"
+    assert renderer.tokenizer.encode(text) == tokenizers.H200kBaseChatTokenizer().encode_ordinary(
+        text
+    )
+    assert renderer.tokenizer.encode(text) != get_tokenizer("thinkingmachines/Inkling").encode(text)
+    prompt = renderer.build_generation_prompt(_messages()[:-1]).to_ints()
+    renderer = pickle.loads(pickle.dumps(renderer))
+    assert renderer.build_generation_prompt(_messages()[:-1]).to_ints() == prompt
+    model_input, weights = renderer.build_supervised_example(_messages())
+    tokens = model_input.to_ints()
+    assert tokens[: len(prompt)] == prompt
+    assert not weights[: len(prompt)].any()
+    assert weights[len(prompt) :].sum() > 0
+    message, termination = renderer.parse_response(tokens[len(prompt) :])
+    assert termination.is_clean
+    assert message["content"] == "Hello."
+
+
+@pytest.mark.parametrize(
+    "model_name",
+    [
+        "thinkingmachines/Inkling-Small",
+        "thinkingmachines/Inkling-2-Small",
+        "thinkingmachines/Inkling-2-Mini",
+    ],
+)
+@pytest.mark.parametrize("effort", [0.7, 0.2])
+def test_explicit_effort_preserves_sampling_sft_and_pickle_parity(
+    model_name: str, effort: float
+) -> None:
+    tokenizer = get_tokenizer(model_name)
+    renderer = get_renderer("tml_v0", tokenizer)
+    assert isinstance(renderer, tml_v0.TmlV0Renderer)
+    prompt = renderer.build_generation_prompt(_messages()[:-1], effort=effort).to_ints()
+    assert f"Thinking effort level: {effort}" in tokenizer.decode(prompt)
+    model_input, weights = renderer.build_supervised_example(_messages(), effort=effort)
+    assert model_input.to_ints()[: len(prompt)] == prompt
+    assert not weights[: len(prompt)].any()
+    assert weights[len(prompt) :].sum() > 0
+    restored = pickle.loads(pickle.dumps(renderer))
+    assert restored.build_generation_prompt(_messages()[:-1], effort=effort).to_ints() == prompt
+    default_prompt = renderer.build_generation_prompt(_messages()[:-1]).to_ints()
+    assert "Thinking effort level: 0.9" in tokenizer.decode(default_prompt)
+    assert default_prompt != prompt

@@ -54,6 +54,29 @@ class TestQwen3_8:
         assert attrs.is_audio_in is False
 
 
+class TestQwen4:
+    """Qwen4 has its own chat format, so it must not get the qwen3_5 renderer."""
+
+    @pytest.mark.parametrize("suffix", ["", ":peft:262144"])
+    def test_qwen4_uses_qwen4_renderers(self, suffix: str):
+        assert get_recommended_renderer_names("Qwen/Qwen4-35B-A3B" + suffix) == [
+            "qwen4_high_reasoning",
+            "qwen4_xhigh_reasoning",
+            "qwen4_low_reasoning",
+            "qwen4_disable_thinking",
+            "qwen4_strip_thinking_history",
+        ]
+
+    def test_qwen4_attributes(self):
+        attrs = get_model_attributes("Qwen/Qwen4-35B-A3B")
+        assert attrs.organization == "Qwen"
+        assert attrs.version_str == "4"
+        assert attrs.size_str == "35B-A3B"
+        assert attrs.is_chat is True
+        assert attrs.is_vl is True
+        assert attrs.is_audio_in is False
+
+
 class TestNemotron3:
     def test_lightning_uses_ultra_format_renderer(self):
         assert (
@@ -214,6 +237,28 @@ class TestGlm5_3:
         ]
 
 
+class TestKimiK31Pro:
+    def test_peft_suffix_uses_kimi_k31_pro_renderer(self):
+        assert get_recommended_renderer_name(
+            "moonshotai/Kimi-K3.1-Pro:peft:262144"
+        ) == get_recommended_renderer_name("moonshotai/Kimi-K3.1-Pro")
+
+    def test_attributes(self):
+        attrs = get_model_attributes("moonshotai/Kimi-K3.1-Pro")
+        assert attrs.organization == "moonshotai"
+        assert attrs.version_str == "K3.1"
+        assert attrs.size_str == "2.8T-A104B"
+        assert attrs.is_chat is True
+        assert attrs.is_vl is True
+        assert get_recommended_renderer_names("moonshotai/Kimi-K3.1-Pro") == [
+            "kimi_k31_pro_max_reasoning",
+            "kimi_k31_pro_high_reasoning",
+            "kimi_k31_pro_low_reasoning",
+            "kimi_k31_pro_disable_thinking",
+            "kimi_k31_pro_no_reasoning_effort",
+        ]
+
+
 class TestInkling:
     """Inkling models are rendered by the standalone tml-renderers package rather
     than a cookbook renderer, and are the only lineup members taking audio input."""
@@ -232,7 +277,9 @@ class TestInkling:
         assert attrs.is_chat is True
         assert attrs.is_vl is True
         assert attrs.is_audio_in is True
-        assert get_recommended_renderer_names("thinkingmachines/Inkling") == ["tml_v0"]
+        assert get_recommended_renderer_names("thinkingmachines/Inkling") == [
+            "tml_v0",
+        ]
 
     def test_inkling_small_uses_tml_v0_renderer(self):
         assert get_recommended_renderer_name("thinkingmachines/Inkling-Small") == "tml_v0"
@@ -250,18 +297,48 @@ class TestInkling:
         assert attrs.is_chat is True
         assert attrs.is_vl is True
         assert attrs.is_audio_in is True
-        assert get_recommended_renderer_names("thinkingmachines/Inkling-Small") == ["tml_v0"]
+        assert get_recommended_renderer_names("thinkingmachines/Inkling-Small") == [
+            "tml_v0",
+        ]
+
+    @pytest.mark.parametrize("suffix", ["", ":peft:262144"])
+    @pytest.mark.parametrize(
+        ("base_model", "size_str"),
+        [
+            ("thinkingmachines/Inkling-2-Small", "594B-A17B"),
+            ("thinkingmachines/Inkling-2-Mini", "26B-A5B"),
+        ],
+    )
+    def test_inkling_2_capabilities(self, base_model: str, size_str: str, suffix: str):
+        attrs = get_model_attributes(base_model + suffix)
+        assert attrs.version_str == "2"
+        assert attrs.size_str == size_str
+        assert attrs.is_chat and attrs.is_vl
+        assert not attrs.is_audio_in
+        assert get_recommended_renderer_name(base_model + suffix) == "tml_v0"
+
+    @pytest.mark.parametrize("suffix", ["", ":peft:262144"])
+    def test_inkling_2_mini_base_is_text_only_inkling2_role_colon(self, suffix: str):
+        model_name = "thinkingmachines/Inkling-2-Mini-Base" + suffix
+        attrs = get_model_attributes(model_name)
+        assert attrs.size_str == "26B-A5B"
+        assert not attrs.is_chat
+        assert not attrs.is_vl
+        assert not attrs.is_audio_in
+        assert get_recommended_renderer_names(model_name) == ["inkling2_role_colon"]
 
     def test_untabled_inkling_id_falls_back_to_prefix_defaults(self):
         """An Inkling id with no table entry still resolves, so a later addition
         to the lineup works before it is tabled instead of raising.
         """
-        attrs = get_model_attributes("thinkingmachines/Inkling-2")
+        attrs = get_model_attributes("thinkingmachines/Inkling-Untabled")
         assert attrs.organization == "thinkingmachines"
         assert attrs.is_chat is True
         assert attrs.is_vl is True
         assert attrs.is_audio_in is True
-        assert get_recommended_renderer_names("thinkingmachines/Inkling-2") == ["tml_v0"]
+        assert get_recommended_renderer_names("thinkingmachines/Inkling-Untabled") == [
+            "tml_v0",
+        ]
 
 
 class TestWarnIfRendererNotRecommended:

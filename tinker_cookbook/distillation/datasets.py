@@ -24,6 +24,7 @@ from tinker_cookbook.rl.types import (
     EnvGroupBuilder,
     RLDataset,
     RLDatasetBuilder,
+    RolloutLoop,
     StepResult,
 )
 from tinker_cookbook.tokenizer_utils import get_tokenizer
@@ -61,25 +62,25 @@ class CompositeDataset:
     def __len__(self) -> int:
         return self.length
 
-    def get_batch(self, i_batch: int) -> tuple[list[EnvGroupBuilder], list[int]]:
+    def get_batch(self, i_batch: int) -> tuple[list[RolloutLoop], list[int]]:
         """
         Get a batch by sampling from each dataset according to groups_per_batch.
 
         Returns:
-            env_group_builders: List of all env group builders
-            dataset_indices: List of dataset indices corresponding to each env group builder
+            rollout_loops: List of all rollout loops
+            dataset_indices: List of dataset indices corresponding to each rollout loop
         """
-        all_env_group_builders = []
+        all_rollout_loops: list[RolloutLoop] = []
         all_dataset_indices = []
 
         for dataset_idx, (dataset, _groups_per_batch) in enumerate(
             zip(self.datasets, self.groups_per_batch_list)
         ):
-            env_group_builders = dataset.get_batch(i_batch)
-            all_env_group_builders.extend(env_group_builders)
-            all_dataset_indices.extend([dataset_idx] * len(env_group_builders))
+            rollout_loops = dataset.get_batch(i_batch)
+            all_rollout_loops.extend(rollout_loops)
+            all_dataset_indices.extend([dataset_idx] * len(rollout_loops))
 
-        return all_env_group_builders, all_dataset_indices
+        return all_rollout_loops, all_dataset_indices
 
 
 class PromptOnlyEnv(ProblemEnv):

@@ -176,7 +176,9 @@ def create_dpo_clients(
         tuple[tinker.TrainingClient, tinker.SamplingClient]: A pair of
             (training client, reference sampling client).  The reference
             client is a frozen snapshot of the initial weights used to
-            compute reference log-probabilities for the DPO loss.
+            compute reference log-probabilities for the DPO loss.  A resumed
+            run gets the weights the run first started from, not the resumed
+            ones.
     """
     if resume_info:
         # Resuming interrupted DPO training - load weights + optimizer state
@@ -186,8 +188,9 @@ def create_dpo_clients(
         )
         training_client = service_client.create_training_client_from_state_with_optimizer(
             resume_info.state_path, user_metadata=user_metadata
-        )
+        ).result()
         logger.info(f"Resumed DPO training from {resume_info.state_path}")
+        return training_client, create_initial_reference_client(config, service_client)
     elif config.load_checkpoint_path:
         # Starting fresh DPO from checkpoint - load weights only (fresh optimizer)
         checkpoint_utils.check_renderer_name_for_checkpoint(
@@ -195,15 +198,40 @@ def create_dpo_clients(
         )
         training_client = service_client.create_training_client_from_state(
             config.load_checkpoint_path, user_metadata=user_metadata
-        )
+        ).result()
         logger.info(f"Loaded weights from {config.load_checkpoint_path}")
     else:
         training_client = service_client.create_lora_training_client(
             base_model=config.model_name, rank=config.lora_rank, user_metadata=user_metadata
-        )
+        ).result()
     # Create a sampling client for the reference model from the training client
-    reference_client = training_client.save_weights_and_get_sampling_client()
+    reference_client = training_client.save_weights_and_get_sampling_client().result()
     return training_client, reference_client
+
+
+def create_initial_reference_client(
+    config: Config, service_client: tinker.ServiceClient
+) -> tinker.SamplingClient:
+    """Sampling client for the weights a run started from, for a run that is being resumed.
+
+    The DPO reference model is the model before any DPO update.  The resumed
+    training client holds updated weights, so the reference is rebuilt from the
+    config: the weights in ``load_checkpoint_path`` when the run started from a
+    checkpoint, otherwise the base model (a new LoRA adapter leaves it unchanged).
+
+    Args:
+        config (Config): DPO configuration of the run being resumed.
+        service_client (tinker.ServiceClient): Shared service client.
+
+    Returns:
+        tinker.SamplingClient: Reference client for the run's initial weights.
+    """
+    if config.load_checkpoint_path:
+        initial_client = service_client.create_training_client_from_state(
+            config.load_checkpoint_path
+        ).result()
+        return initial_client.save_weights_and_get_sampling_client().result()
+    return service_client.create_sampling_client(base_model=config.model_name)
 
 
 def compute_dpo_loss(
@@ -382,7 +410,7 @@ def do_update(
             # Compute reference log probabilities in parallel
             async def compute_all_ref_logprobs():
                 return await asyncio.gather(
-                    *[reference_client.compute_logprobs_async(seq) for seq in full_sequences]
+                    *[reference_client.compute_logprobs(seq).coroutine() for seq in full_sequences]
                 )
 
             all_ref_logprobs = asyncio.run(compute_all_ref_logprobs())

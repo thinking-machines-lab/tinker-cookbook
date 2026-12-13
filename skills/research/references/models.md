@@ -6,16 +6,21 @@ Full listing of available models with types, architecture, and sizes.
 
 | Model | Type | Arch | Size |
 |-------|------|------|------|
+| `thinkingmachines/Inkling-2-Small` | Hybrid + Vision | MoE | Large |
+| `thinkingmachines/Inkling-2-Mini` | Hybrid + Vision | MoE | Medium |
+| `thinkingmachines/Inkling-2-Mini-Base` | Base | MoE | Medium |
 | `thinkingmachines/Inkling` | Hybrid + Audio + Vision | MoE | Large |
 | `thinkingmachines/Inkling-Small` | Hybrid + Audio + Vision | MoE | Medium |
 
 These models render through `tml-renderers` (a standard Cookbook dependency) and require an explicit
 thinking-effort value at sampling and training time. Use the `inkling` skill for the details.
+The exception is the base model `Inkling-2-Mini-Base`: it uses the `inkling2_role_colon` renderer and takes no thinking effort.
 
 ## Qwen family
 
 | Model | Type | Arch | Size |
 |-------|------|------|------|
+| `Qwen/Qwen4-35B-A3B` | Hybrid + Vision | MoE | Medium |
 | `Qwen/Qwen3.8-27B` | Hybrid + Vision | Dense | Medium |
 | `Qwen/Qwen3.6-35B-A3B` | Hybrid + Vision | MoE | Medium |
 | `Qwen/Qwen3.6-27B` | Hybrid + Vision | Dense | Medium |
@@ -48,6 +53,7 @@ Use the `_disable_thinking` renderer variant when you want direct instruction-fo
 | `deepseek-ai/DeepSeek-V4.1-Flash` | Hybrid | MoE | Large |
 | `deepseek-ai/DeepSeek-V4.1-Flash-1017` | Hybrid | MoE | Large |
 | `moonshotai/Kimi-K2.6` | Hybrid + Vision | MoE | Large |
+| `moonshotai/Kimi-K3.1-Pro` | Hybrid + Vision | MoE | Large |
 | `zai-org/GLM-5.3` | Reasoning | MoE | Large |
 | `zai-org/GLM-5.3-Flash` | Reasoning | MoE | Large |
 

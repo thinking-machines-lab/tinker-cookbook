@@ -11,9 +11,8 @@ import logging
 
 import chz
 
-from tinker_cookbook.recipes.harbor_rl.harbor_env import HarborDataset, HarborDatasetBuilder
+from tinker_cookbook.recipes.harbor_rl.harbor_env import HarborDatasetBuilder
 from tinker_cookbook.renderers.base import Message
-from tinker_cookbook.rl.types import RLDataset
 
 logger = logging.getLogger(__name__)
 
@@ -26,10 +25,3 @@ async def zero_reward(history: list[Message]) -> tuple[float, dict[str, float]]:
 @chz.chz
 class HarborDistillationDatasetBuilder(HarborDatasetBuilder):
     """Build a distillation dataset over Harbor tasks (zero reward, KL only)."""
-
-    async def __call__(self) -> tuple[RLDataset, RLDataset | None]:
-        train_dataset = HarborDataset(
-            env_group_builders=self._make_env_group_builders(self.group_size),
-            batch_size=self.batch_size,
-        )
-        return train_dataset, None

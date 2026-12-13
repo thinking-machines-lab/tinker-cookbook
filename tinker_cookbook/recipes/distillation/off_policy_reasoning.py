@@ -28,7 +28,7 @@ from tinker_cookbook.renderers import Message, TrainOnWhat
 from tinker_cookbook.supervised import train
 from tinker_cookbook.supervised.data import (
     StreamingSupervisedDatasetFromHFDataset,
-    conversation_to_datum,
+    conversation_to_datums,
 )
 from tinker_cookbook.supervised.types import (
     ChatDatasetBuilder,
@@ -61,7 +61,7 @@ class OpenThoughts3Builder(ChatDatasetBuilder):
             else TrainOnWhat.ALL_ASSISTANT_MESSAGES
         )
 
-        def map_fn(row: dict) -> tinker.Datum:
+        def flatmap_fn(row: dict) -> list[tinker.Datum]:
             # Convert OpenThoughts3 format (from/value) to standard format (role/content)
             conversations = row.get("conversations", [])
             messages: list[Message] = [
@@ -71,7 +71,7 @@ class OpenThoughts3Builder(ChatDatasetBuilder):
                 }
                 for msg in conversations
             ]
-            return conversation_to_datum(
+            return conversation_to_datums(
                 messages, self.renderer, self.common_config.max_length, train_on_what
             )
 
@@ -79,7 +79,7 @@ class OpenThoughts3Builder(ChatDatasetBuilder):
             hf_dataset=ds,
             batch_size=self.common_config.batch_size,
             length=self.max_prompts,
-            map_fn=map_fn,
+            flatmap_fn=flatmap_fn,
             buffer_size=self.buffer_size,
         )
 

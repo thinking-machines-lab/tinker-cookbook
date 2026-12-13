@@ -122,7 +122,7 @@ The relationship between dimensions in RL:
 - Advantages are normalized within each group (across the `_G` dimension)
 
 Examples:
-- `env_group_builders_P`: A list of environment builders, one per problem
+- `rollout_loops_P`: A list of rollout loops, one per problem
 - `trajectories_G`: Multiple trajectories from attempts at the same problem
 - `rewards_G`: Rewards for each attempt within a group
 - `tokens_P_G_T`: Tokens with problem, group, and time dimensions

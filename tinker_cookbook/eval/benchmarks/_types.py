@@ -101,6 +101,13 @@ class BenchmarkResultDict(TypedDict):
 # per request via context_window so prompt + max_tokens never exceeds it.
 # See https://tinker-docs.thinkingmachines.ai/tinker/models/
 _MODEL_EVAL_DEFAULTS: dict[str, dict[str, int | float]] = {
+    # Qwen4 — Hybrid (thinking), 64K context
+    "Qwen/Qwen4-35B-A3B": {"max_tokens": 65536, "context_window": 65536, "timeout_seconds": 1800},
+    "Qwen/Qwen4-35B-A3B:peft:262144": {
+        "max_tokens": 262144,
+        "context_window": 262144,
+        "timeout_seconds": 1800,
+    },
     # Qwen3.6 — Hybrid (thinking), 64K context
     "Qwen/Qwen3.6-35B-A3B": {
         "max_tokens": 65536,
@@ -224,6 +231,64 @@ _MODEL_EVAL_DEFAULTS: dict[str, dict[str, int | float]] = {
     "zai-org/GLM-5.3-Flash:peft:262144": {
         "max_tokens": 262144,
         "context_window": 262144,
+        "timeout_seconds": 1800,
+    },
+    # Inkling — Hybrid (thinking effort), 64K and 256K context
+    "thinkingmachines/Inkling": {
+        "max_tokens": 65536,
+        "context_window": 65536,
+        "timeout_seconds": 1800,
+    },
+    "thinkingmachines/Inkling:peft:262144": {
+        "max_tokens": 262144,
+        "context_window": 262144,
+        "timeout_seconds": 1800,
+    },
+    "thinkingmachines/Inkling-Small": {
+        "max_tokens": 65536,
+        "context_window": 65536,
+        "timeout_seconds": 1800,
+    },
+    "thinkingmachines/Inkling-Small:peft:262144": {
+        "max_tokens": 262144,
+        "context_window": 262144,
+        "timeout_seconds": 1800,
+    },
+    "thinkingmachines/Inkling-2-Small": {
+        "max_tokens": 65536,
+        "context_window": 65536,
+        "timeout_seconds": 1800,
+    },
+    "thinkingmachines/Inkling-2-Small:peft:262144": {
+        "max_tokens": 262144,
+        "context_window": 262144,
+        "timeout_seconds": 1800,
+    },
+    "thinkingmachines/Inkling-2-Mini": {
+        "max_tokens": 65536,
+        "context_window": 65536,
+        "timeout_seconds": 1800,
+    },
+    "thinkingmachines/Inkling-2-Mini:peft:262144": {
+        "max_tokens": 262144,
+        "context_window": 262144,
+        "timeout_seconds": 1800,
+    },
+    # Inkling — Base, 64K and 256K context
+    "thinkingmachines/Inkling-2-Mini-Base": {
+        "max_tokens": 65536,
+        "context_window": 65536,
+        "timeout_seconds": 1800,
+    },
+    "thinkingmachines/Inkling-2-Mini-Base:peft:262144": {
+        "max_tokens": 262144,
+        "context_window": 262144,
+        "timeout_seconds": 1800,
+    },
+    # The free-tier id of Inkling-2-Mini, 64K context
+    "thinkingmachines/Inkling-2-Mini:peft:65536:free": {
+        "max_tokens": 65536,
+        "context_window": 65536,
         "timeout_seconds": 1800,
     },
 }

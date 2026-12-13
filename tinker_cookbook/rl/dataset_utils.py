@@ -6,7 +6,7 @@ import functools
 import random
 from collections.abc import Sequence
 
-from tinker_cookbook.rl.types import EnvGroupBuilder, RLDataset
+from tinker_cookbook.rl.types import RLDataset, RolloutLoop
 
 
 @functools.lru_cache(maxsize=64)
@@ -63,7 +63,7 @@ class EpochCycledRLDataset(RLDataset):
         self.num_epochs = num_epochs
         self.shuffle_seed = shuffle_seed
 
-    def get_batch(self, index: int) -> Sequence[EnvGroupBuilder]:
+    def get_batch(self, index: int) -> Sequence[RolloutLoop]:
         if not (0 <= index < len(self)):
             raise IndexError(f"Batch index {index} out of range (len={len(self)})")
         return self.inner.get_batch(epoch_batch_index(index, len(self.inner), self.shuffle_seed))

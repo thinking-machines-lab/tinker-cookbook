@@ -89,7 +89,7 @@ class TestRolloutTask:
         # to verify the dataclass + builder pickle. Full integration requires a server.
         task = _RolloutTask(
             sampling_client=None,  # type: ignore[arg-type]
-            env_group_builder=builder,
+            rollout_loop=builder,
             max_tokens=256,
             temperature=1.0,
             remove_constant_reward_groups=False,
@@ -100,8 +100,8 @@ class TestRolloutTask:
         assert restored.max_tokens == 256
         assert restored.temperature == 1.0
         assert restored.remove_constant_reward_groups is False
-        assert restored.env_group_builder.num_envs == 2
-        assert restored.env_group_builder.env_thunk.args[2]._renderer_name == "qwen3_5"
+        assert restored.rollout_loop.num_envs == 2
+        assert restored.rollout_loop.env_thunk.args[2]._renderer_name == "qwen3_5"
 
 
 class TestRolloutExecutorContextVar:

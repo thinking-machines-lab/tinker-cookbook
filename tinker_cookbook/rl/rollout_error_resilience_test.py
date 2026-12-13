@@ -11,6 +11,7 @@ import tinker
 
 from tinker_cookbook.completers import TokenCompleter, TokensWithLogprobs
 from tinker_cookbook.exceptions import AllTrajectoriesFailedError, ConfigurationError
+from tinker_cookbook.rl.rollout_settings import with_rollout_settings
 from tinker_cookbook.rl.rollout_strategy import (
     FailFast,
     RetryOnFailure,
@@ -264,7 +265,11 @@ class TestRetryOnFailureStrategy:
     def test_no_errors_returns_all_trajectories(self):
         builder = _FakeEnvGroupBuilder(n_envs=2)
         policy = _FakePolicy()
-        tg = asyncio.run(do_group_rollout(builder, policy, strategy=RetryOnFailure(max_retries=3)))
+        tg = asyncio.run(
+            do_group_rollout(
+                with_rollout_settings(builder, strategy=RetryOnFailure(max_retries=3)), policy
+            )
+        )
         assert len(tg.trajectories_G) == 2
         assert tg.rollout_errors == []
 
@@ -273,7 +278,11 @@ class TestRetryOnFailureStrategy:
         builder = _FakeEnvGroupBuilder(n_envs=2)
         # Call index 1 fails, but retry (index 2) succeeds
         policy = _FakePolicy(fail_indices={1})
-        tg = asyncio.run(do_group_rollout(builder, policy, strategy=RetryOnFailure(max_retries=3)))
+        tg = asyncio.run(
+            do_group_rollout(
+                with_rollout_settings(builder, strategy=RetryOnFailure(max_retries=3)), policy
+            )
+        )
         # Original success + retry success = 2 trajectories
         assert len(tg.trajectories_G) == 2
         assert len(tg.rollout_errors) == 1
@@ -283,7 +292,11 @@ class TestRetryOnFailureStrategy:
         """Retry calls make_envs again to get a fresh environment."""
         builder = _FakeEnvGroupBuilder(n_envs=2)
         policy = _FakePolicy(fail_indices={1})  # one failure triggers one retry
-        asyncio.run(do_group_rollout(builder, policy, strategy=RetryOnFailure(max_retries=3)))
+        asyncio.run(
+            do_group_rollout(
+                with_rollout_settings(builder, strategy=RetryOnFailure(max_retries=3)), policy
+            )
+        )
         # Initial make_envs + 1 retry make_envs
         assert builder.make_envs_call_count == 2
 
@@ -293,7 +306,11 @@ class TestRetryOnFailureStrategy:
         # All calls fail (indices 0,1 initial + 2,3,4 retries = 5 total calls)
         policy = _FakePolicy(fail_indices={0, 1, 2, 3, 4})
         with pytest.raises(RuntimeError, match="fake error"):
-            asyncio.run(do_group_rollout(builder, policy, strategy=RetryOnFailure(max_retries=3)))
+            asyncio.run(
+                do_group_rollout(
+                    with_rollout_settings(builder, strategy=RetryOnFailure(max_retries=3)), policy
+                )
+            )
 
     def test_budget_exhausted_cancels_and_raises(self):
         """When retry budget runs out, cancel remaining tasks and re-raise."""
@@ -303,26 +320,42 @@ class TestRetryOnFailureStrategy:
         # After 2 retries exhausted, next failure re-raises
         policy = _FakePolicy(fail_indices={2, 3, 4, 5})
         with pytest.raises(RuntimeError, match="fake error"):
-            asyncio.run(do_group_rollout(builder, policy, strategy=RetryOnFailure(max_retries=2)))
+            asyncio.run(
+                do_group_rollout(
+                    with_rollout_settings(builder, strategy=RetryOnFailure(max_retries=2)), policy
+                )
+            )
 
     def test_zero_retries_raises_on_any_failure(self):
         """max_retries=0 means no retries — any failure crashes the group."""
         builder = _FakeEnvGroupBuilder(n_envs=4)
         policy = _FakePolicy(fail_indices={2})
         with pytest.raises(RuntimeError, match="fake error"):
-            asyncio.run(do_group_rollout(builder, policy, strategy=RetryOnFailure(max_retries=0)))
+            asyncio.run(
+                do_group_rollout(
+                    with_rollout_settings(builder, strategy=RetryOnFailure(max_retries=0)), policy
+                )
+            )
 
     def test_cancelled_error_not_swallowed(self):
         builder = _FakeEnvGroupBuilder(n_envs=2)
         policy = _FakePolicy(fail_indices={0}, error=asyncio.CancelledError())
         with pytest.raises(asyncio.CancelledError):
-            asyncio.run(do_group_rollout(builder, policy, strategy=RetryOnFailure(max_retries=3)))
+            asyncio.run(
+                do_group_rollout(
+                    with_rollout_settings(builder, strategy=RetryOnFailure(max_retries=3)), policy
+                )
+            )
 
     def test_keyboard_interrupt_not_swallowed(self):
         builder = _FakeEnvGroupBuilder(n_envs=2)
         policy = _FakePolicy(fail_indices={0}, error=KeyboardInterrupt())
         with pytest.raises(KeyboardInterrupt):
-            asyncio.run(do_group_rollout(builder, policy, strategy=RetryOnFailure(max_retries=3)))
+            asyncio.run(
+                do_group_rollout(
+                    with_rollout_settings(builder, strategy=RetryOnFailure(max_retries=3)), policy
+                )
+            )
 
     def test_make_envs_failure_during_retry_propagates(self):
         """If make_envs() fails during retry, the error propagates."""
@@ -340,7 +373,11 @@ class TestRetryOnFailureStrategy:
         builder = _FailOnSecondMakeEnvs()
         policy = _FakePolicy(fail_indices={1})  # triggers a retry
         with pytest.raises(RuntimeError, match="container pool exhausted"):
-            asyncio.run(do_group_rollout(builder, policy, strategy=RetryOnFailure(max_retries=3)))
+            asyncio.run(
+                do_group_rollout(
+                    with_rollout_settings(builder, strategy=RetryOnFailure(max_retries=3)), policy
+                )
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -366,11 +403,10 @@ class TestImplErrorHandling:
                     max_tokens=100,
                     temperature=1.0,
                     do_remove_constant_reward_groups=False,
-                    strategy=FailFast(),
                 )
             )
 
-    def test_retry_strategy_returns_none_on_group_error(self):
+    def test_catch_group_errors_returns_none_on_group_error(self):
         builder = _FakeEnvGroupBuilder(n_envs=2)
         sampling_client = MagicMock(spec=tinker.SamplingClient)
         with patch(
@@ -384,7 +420,7 @@ class TestImplErrorHandling:
                     max_tokens=100,
                     temperature=1.0,
                     do_remove_constant_reward_groups=False,
-                    strategy=RetryOnFailure(max_retries=3),
+                    catch_group_errors=True,
                 )
             )
         assert result is None
@@ -403,7 +439,7 @@ class TestImplErrorHandling:
                     max_tokens=100,
                     temperature=1.0,
                     do_remove_constant_reward_groups=False,
-                    strategy=RetryOnFailure(max_retries=3),
+                    catch_group_errors=True,
                 )
             )
         assert result is None

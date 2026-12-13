@@ -244,7 +244,7 @@ class ForecastEvaluator(RLTestSetEvaluator):
     ) -> dict[str, float]:
         metrics = super()._collect_eval_metrics(results, rollout_summary_export, store=store)
         pairs_by_tag: dict[str, list[tuple[float, int]]] = defaultdict(list)
-        for builder, group in zip(self.env_group_builders_P, results):
+        for builder, group in zip(self.rollout_loops_P, results):
             if group is None:
                 continue
             tags = ["all", *builder.logging_tags()]

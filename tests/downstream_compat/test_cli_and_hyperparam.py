@@ -7,9 +7,10 @@ import pytest
 
 from tinker_cookbook.cli_utils import check_log_dir
 from tinker_cookbook.hyperparam_utils import (
-    get_lora_lr_over_full_finetune_lr,
+    get_lora_lr_multiplier,
     get_lora_param_count,
     get_lr,
+    transfer_lr,
 )
 from tinker_cookbook.model_info import (
     get_deepseek_info,
@@ -229,6 +230,15 @@ _REFERENCE_PARAMS_PER_RANK: dict[str, dict[tuple[bool, bool, bool], int]] = {
         (False, True, False): 1_013_760,
         (False, False, True): 250_368,
     },
+    "Qwen/Qwen4-35B-A3B": {
+        (True, True, True): 17_545_728,
+        (True, True, False): 17_295_360,
+        (True, False, True): 16_531_968,
+        (True, False, False): 16_281_600,
+        (False, True, True): 1_264_128,
+        (False, True, False): 1_013_760,
+        (False, False, True): 250_368,
+    },
     "deepseek-ai/DeepSeek-V3.1": {
         (True, True, True): 96_883_776,
         (True, True, False): 96_747_328,
@@ -346,6 +356,15 @@ _REFERENCE_PARAMS_PER_RANK: dict[str, dict[tuple[bool, bool, bool], int]] = {
         (False, True, False): 1_940_288,
         (False, False, True): 171_008,
     },
+    "moonshotai/Kimi-K3.1-Pro": {
+        (True, True, True): 774_669_824,
+        (True, True, False): 774_498_816,
+        (True, False, True): 766_628_864,
+        (True, False, False): 766_457_856,
+        (False, True, True): 8_211_968,
+        (False, True, False): 8_040_960,
+        (False, False, True): 171_008,
+    },
     "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16": {
         (True, True, True): 12_064_768,
         (True, True, False): 11_931_008,
@@ -418,6 +437,33 @@ _REFERENCE_PARAMS_PER_RANK: dict[str, dict[tuple[bool, bool, bool], int]] = {
         (False, True, False): 3_424_256,
         (False, False, True): 207_168,
     },
+    "thinkingmachines/Inkling-2-Small": {
+        (True, True, True): 130_618_176,
+        (True, True, False): 130_412_544,
+        (True, False, True): 128_271_168,
+        (True, False, False): 128_065_536,
+        (False, True, True): 2_552_640,
+        (False, True, False): 2_347_008,
+        (False, False, True): 205_632,
+    },
+    "thinkingmachines/Inkling-2-Mini": {
+        (True, True, True): 11_597_376,
+        (True, True, False): 11_394_048,
+        (True, False, True): 10_986_048,
+        (True, False, False): 10_782_720,
+        (False, True, True): 814_656,
+        (False, True, False): 611_328,
+        (False, False, True): 203_328,
+    },
+    "thinkingmachines/Inkling-2-Mini-Base": {
+        (True, True, True): 11_597_376,
+        (True, True, False): 11_394_048,
+        (True, False, True): 10_986_048,
+        (True, False, False): 10_782_720,
+        (False, True, True): 814_656,
+        (False, True, False): 611_328,
+        (False, False, True): 203_328,
+    },
     "thinkingmachines/Inkling-Small": {
         (True, True, True): 66_020_672,
         (True, True, False): 65_815_552,
@@ -463,10 +509,15 @@ class TestHyperparamUtils:
 
         assert_params(get_lr, ["model_name", "is_lora"])
 
-    def test_get_lora_lr_over_full_finetune_lr_signature(self):
+    def test_get_lora_lr_multiplier_signature(self):
         from tests.downstream_compat.sig_helpers import assert_params
 
-        assert_params(get_lora_lr_over_full_finetune_lr, ["model_name", "lora_alpha"])
+        assert_params(get_lora_lr_multiplier, ["model_name"])
+
+    def test_transfer_lr_signature(self):
+        from tests.downstream_compat.sig_helpers import assert_params
+
+        assert_params(transfer_lr, ["lr", "from_model", "to_model"])
 
     def test_get_lora_param_count_signature(self):
         from tests.downstream_compat.sig_helpers import assert_params
@@ -477,7 +528,7 @@ class TestHyperparamUtils:
         )
 
     def test_get_lr_returns_float(self):
-        lr = get_lr("Qwen/Qwen3-8B", is_lora=True)
+        lr = get_lr("Qwen/Qwen3-8B")
         assert isinstance(lr, float)
         assert lr > 0
 

@@ -18,6 +18,7 @@ from tinker_cookbook.recipes.code_rl.deepcoder_tool import (
 from tinker_cookbook.recipes.code_rl.lcb_utils import fetch_live_code_bench_system_prompt
 from tinker_cookbook.renderers import get_renderer
 from tinker_cookbook.renderers.base import Message, Renderer
+from tinker_cookbook.rl.rollout_strategy import FailFast, RetryOnFailure, RolloutStrategy
 from tinker_cookbook.rl.types import Env, EnvGroupBuilder, RLDataset, RLDatasetBuilder
 from tinker_cookbook.sandbox import SandboxBackend
 from tinker_cookbook.tool_use import build_agent_tool_env
@@ -182,6 +183,14 @@ class DeepcoderEnvGroupBuilder(EnvGroupBuilder):
     max_trajectory_tokens: int = 32 * 1024
     max_generation_tokens: int | None = None
     context_overflow_reward: float = -0.1
+    # Retry budget for failed trajectory rollouts (container crash, sandbox
+    # flake, etc.). None = crash on any error.
+    rollout_max_retries: int | None = None
+
+    def rollout_strategy(self) -> RolloutStrategy:
+        if self.rollout_max_retries is None:
+            return FailFast()
+        return RetryOnFailure(max_retries=self.rollout_max_retries)
 
     async def make_envs(self) -> Sequence[Env]:
         # Renderer is stateless, share across all envs in group
@@ -252,6 +261,7 @@ class DeepcoderDatasetBuilder(RLDatasetBuilder):
     seed: int = 0
     max_generation_tokens: int | None = None
     context_overflow_reward: float = -0.1
+    rollout_max_retries: int | None = None
 
     async def __call__(self) -> tuple[RLDataset, RLDataset | None]:
         # Load train tasks
@@ -268,6 +278,7 @@ class DeepcoderDatasetBuilder(RLDatasetBuilder):
                 format_coef=self.format_coef,
                 max_generation_tokens=self.max_generation_tokens,
                 context_overflow_reward=self.context_overflow_reward,
+                rollout_max_retries=self.rollout_max_retries,
             )
             for task in train_tasks
         ]
@@ -290,6 +301,7 @@ class DeepcoderDatasetBuilder(RLDatasetBuilder):
                 format_coef=self.format_coef,
                 max_generation_tokens=self.max_generation_tokens,
                 context_overflow_reward=self.context_overflow_reward,
+                rollout_max_retries=self.rollout_max_retries,
             )
             for task in test_tasks
         ]
