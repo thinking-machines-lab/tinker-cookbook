@@ -255,10 +255,10 @@ class TestFailFastStrategy:
             sibling_cleaned_up = asyncio.Event()
 
             class SlowEnv(_FakeEnv):
-                async def step(self, action, *, extra=None):
+                async def step(self, action, *, extra=None) -> StepResult:
                     sibling_started.set()
                     try:
-                        await asyncio.Future()
+                        return await asyncio.Future[StepResult]()
                     finally:
                         await asyncio.sleep(0)
                         sibling_cleaned_up.set()
