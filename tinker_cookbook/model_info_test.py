@@ -172,21 +172,22 @@ class TestDeepSeekV4_1:
         ]
 
 
-class TestDeepSeekV4_1Flash1017:
-    def test_peft_suffix_uses_deepseekv4_1_renderer(self):
-        assert (
-            get_recommended_renderer_name("deepseek-ai/DeepSeek-V4.1-Flash-1017:peft:262144")
-            == "deepseekv4_1"
-        )
+@pytest.mark.parametrize(
+    "model_name",
+    ["deepseek-ai/DeepSeek-V4.1-Flash-1017", "deepseek-ai/DeepSeek-V4.1-Flash-1214"],
+)
+class TestDeepSeekV4_1FlashCheckpoints:
+    def test_peft_suffix_uses_deepseekv4_1_renderer(self, model_name):
+        assert get_recommended_renderer_name(f"{model_name}:peft:262144") == "deepseekv4_1"
 
-    def test_attributes(self):
-        attrs = get_model_attributes("deepseek-ai/DeepSeek-V4.1-Flash-1017")
+    def test_attributes(self, model_name):
+        attrs = get_model_attributes(model_name)
         assert attrs.organization == "deepseek-ai"
         assert attrs.version_str == "4.1"
         assert attrs.size_str == "552B-A16B"
         assert attrs.is_chat is True
         assert attrs.is_vl is False
-        assert get_recommended_renderer_names("deepseek-ai/DeepSeek-V4.1-Flash-1017") == [
+        assert get_recommended_renderer_names(model_name) == [
             "deepseekv4_1",
             "deepseekv4_1_low_reasoning",
             "deepseekv4_1_max_reasoning",
