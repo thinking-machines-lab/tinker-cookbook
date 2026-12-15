@@ -120,6 +120,21 @@ def compute_kl_sample_train(
     }
 
 
+def _target_logprobs(prompt_logprobs: list[float | None], mask: torch.Tensor) -> torch.Tensor:
+    """Align prompt scores with targets, allowing gaps only outside the action mask."""
+    scores = prompt_logprobs[1:]
+    if len(scores) != len(mask):
+        raise ValueError(f"Expected {len(mask)} target logprobs, got {len(scores)}")
+    if None not in scores:
+        return torch.tensor(scores)
+    for index, score in enumerate(scores):
+        if score is None:
+            if mask[index]:
+                raise ValueError(f"Missing logprob for action at target index {index}")
+            scores[index] = 0.0
+    return torch.tensor(scores)
+
+
 @trace.scope
 async def compute_post_kl(
     data_D: list[tinker.Datum], post_sampling_client: tinker.SamplingClient
@@ -156,7 +171,7 @@ async def compute_post_kl(
     prev_logprobs_D = [datum.loss_fn_inputs["logprobs"].to_torch() for datum in data_D]
     action_masks = [datum.loss_fn_inputs["mask"].to_torch() > 0 for datum in data_D]
     flat_diffs = [
-        (prev_logprobs - torch.tensor(new_logprobs[1:]))[action_mask]
+        (prev_logprobs - _target_logprobs(new_logprobs, action_mask))[action_mask]
         for new_logprobs, prev_logprobs, action_mask in safezip(
             new_logprobs_D, prev_logprobs_D, action_masks
         )
@@ -212,7 +227,7 @@ async def incorporate_kl_penalty(
     sampled_logprobs_D = [datum.loss_fn_inputs["logprobs"].to_torch() for datum in data_D]
     float_masks = [datum.loss_fn_inputs["mask"].to_torch().float() for datum in data_D]
     logprob_diffs = [
-        (sampled_logprobs - torch.tensor(base_logprobs[1:])) * mask
+        (sampled_logprobs - _target_logprobs(base_logprobs, mask)) * mask
         for base_logprobs, sampled_logprobs, mask in safezip(
             base_logprobs_D, sampled_logprobs_D, float_masks
         )

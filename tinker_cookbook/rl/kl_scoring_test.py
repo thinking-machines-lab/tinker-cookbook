@@ -22,6 +22,7 @@ class _ScoringClient:
     def __init__(
         self, logprob_at: float, *, cache_hits: int = 0, returned_tokens: list[int] | None = None
     ) -> None:
+        self.prompt_scores: list[float | None] | None = None
         self.logprob_at = logprob_at
         self.cache_hits = cache_hits
         self.returned_tokens = [7] if returned_tokens is None else returned_tokens
@@ -57,7 +58,9 @@ class _ScoringClient:
                     )
                 ],
                 prompt_cache_hit_tokens=self.cache_hits,
-                _prompt_logprobs_list=logprobs,
+                _prompt_logprobs_list=self.prompt_scores
+                if self.prompt_scores is not None
+                else logprobs,
             )
         )
         return AwaitableConcurrentFuture(future)
@@ -141,3 +144,30 @@ def test_incorporate_kl_penalty_matches_compute_logprobs_and_reports_usage():
     )
     assert out == {"kl_policy_base": pytest.approx(avg)}
     assert usage == TokenUsage(sampled=2, prefill_cached=2, prefill_uncached=5)
+
+
+def test_kl_ignores_unscored_observations():
+    # The first score has no target. Two actions straddle a masked observation.
+    datum = _datum(4, -2.0)
+    datum.loss_fn_inputs["mask"] = tinker.TensorData.from_torch(torch.tensor([0.0, 1.0, 0.0, 1.0]))
+    client = _ScoringClient(-2.0)
+    client.prompt_scores = [None, None, -3.0, None, -1.0]
+    post, _ = asyncio.run(rl_metrics.compute_post_kl([datum], cast(Any, client)))
+    assert post == {"kl_pre_post_v1": 0.0, "kl_pre_post_v2": 0.5}
+    penalty, _ = asyncio.run(
+        rl_metrics.incorporate_kl_penalty([datum], cast(Any, client), 0.5, 0.0)
+    )
+    assert penalty == {"kl_policy_base": 0.0}
+    assert datum.loss_fn_inputs["advantages"].to_torch().tolist() == [0.0, -0.5, 0.0, 0.5]
+
+
+@pytest.mark.parametrize("scores", [[None, -1.0, None], [None, -1.0]])
+def test_kl_rejects_missing_action_scores(scores: list[float | None]):
+    datum = _datum(2, -2.0)
+    client = _ScoringClient(-2.0)
+    client.prompt_scores = scores
+    with pytest.raises(ValueError, match="logprob"):
+        asyncio.run(rl_metrics.compute_post_kl([datum], cast(Any, client)))
+    with pytest.raises(ValueError, match="logprob"):
+        asyncio.run(rl_metrics.incorporate_kl_penalty([datum], cast(Any, client), 0.5, 0.0))
+    assert datum.loss_fn_inputs["advantages"].to_torch().tolist() == [0.0, 0.0]
