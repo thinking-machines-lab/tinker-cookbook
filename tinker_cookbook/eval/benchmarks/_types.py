@@ -215,6 +215,12 @@ _MODEL_EVAL_DEFAULTS: dict[str, dict[str, int | float]] = {
         "context_window": 262144,
         "timeout_seconds": 1800,
     },
+    # DeepSeek V4.1 Flash 1214 (256K) — Hybrid (thinking), 256K context
+    "deepseek-ai/DeepSeek-V4.1-Flash-1214:peft:262144": {
+        "max_tokens": 262144,
+        "context_window": 262144,
+        "timeout_seconds": 1800,
+    },
     # Kimi — Reasoning, 32K context
     "moonshotai/Kimi-K2.6": {"max_tokens": 32768, "context_window": 32768, "timeout_seconds": 1800},
     "moonshotai/Kimi-K2.6:peft:131072": {

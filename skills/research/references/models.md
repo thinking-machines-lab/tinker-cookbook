@@ -52,6 +52,7 @@ Use the `_disable_thinking` renderer variant when you want direct instruction-fo
 | `deepseek-ai/DeepSeek-V3.1` | Hybrid | MoE | Large |
 | `deepseek-ai/DeepSeek-V4.1-Flash` | Hybrid | MoE | Large |
 | `deepseek-ai/DeepSeek-V4.1-Flash-1017` | Hybrid | MoE | Large |
+| `deepseek-ai/DeepSeek-V4.1-Flash-1214` | Hybrid | MoE | Large |
 | `moonshotai/Kimi-K2.6` | Hybrid + Vision | MoE | Large |
 | `moonshotai/Kimi-K3.1-Pro` | Hybrid + Vision | MoE | Large |
 | `zai-org/GLM-5.3` | Reasoning | MoE | Large |
@@ -60,9 +61,10 @@ Use the `_disable_thinking` renderer variant when you want direct instruction-fo
 GLM-5.3 and GLM-5.3-Flash are served only as the long-context variants
 `zai-org/GLM-5.3:peft:262144` and `zai-org/GLM-5.3-Flash:peft:262144`.
 Pass those ids to `ServiceClient`; the cookbook's own helpers accept either form.
-DeepSeek-V4.1-Flash is likewise served as `deepseek-ai/DeepSeek-V4.1-Flash:peft:262144`,
-or `deepseek-ai/DeepSeek-V4.1-Flash-1017:peft:262144` for the newer `DeepSeek-V4.1-Flash-1017`
-(display name `DeepSeek-V4.1-Flash-1017 (256K)`).
+DeepSeek-V4.1-Flash is likewise served as `deepseek-ai/DeepSeek-V4.1-Flash:peft:262144`.
+The newer checkpoints are `deepseek-ai/DeepSeek-V4.1-Flash-1017:peft:262144` and, newest,
+`deepseek-ai/DeepSeek-V4.1-Flash-1214:peft:262144` (display names `DeepSeek-V4.1-Flash-1017 (256K)`
+and `DeepSeek-V4.1-Flash-1214 (256K)`).
 
 ## Model types explained
 

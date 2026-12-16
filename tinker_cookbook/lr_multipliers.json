@@ -12,6 +12,7 @@
     "Qwen/Qwen4-35B-A3B": 0.73,
     "deepseek-ai/DeepSeek-V4.1-Flash": 0.9,
     "deepseek-ai/DeepSeek-V4.1-Flash-1017": 0.9,
+    "deepseek-ai/DeepSeek-V4.1-Flash-1214": 0.91,
     "moonshotai/Kimi-K2.6": 0.68,
     "moonshotai/Kimi-K3.1-Pro": 0.44,
     "nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16": 0.92,

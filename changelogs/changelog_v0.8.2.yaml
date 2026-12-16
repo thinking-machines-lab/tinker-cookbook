@@ -4,18 +4,13 @@ New:
     simple role colon format, for example `System: Be brief.\n\nUser: hi\n\nAssistant:`, and stops
     at `"\n\nUser:"`. It renders text only. `get_lr()` returns a calibrated learning rate for it.
   - >-
-    Run `python -m tinker_cookbook.recipes.harbor_rl.train dataset=<dataset>` to train on any
+    Run `python -m tinker_cookbook.recipes.harbor_rl.train dataset=<dataset>` or
+    `python -m tinker_cookbook.recipes.harbor_rl.eval dataset=<dataset>` to train or evaluate on any
     Harbor dataset. `dataset` takes a folder of tasks or a Harbor dataset name, which Harbor
-    downloads on first use. `eval_dataset` evaluates a second dataset every `eval_every` steps, and
-    `num_eval_tasks` holds out tasks of `dataset` instead.
-  - >-
-    Set `harbor_hub=true` on the `harbor_rl` recipe to run rollouts on Harbor Hub, with your key in
-    `HARBOR_API_KEY`. Add `harbor_organization=<organization-name>` to use an organization's
-    concurrency limit.
-  - >-
-    Run `python -m tinker_cookbook.recipes.harbor_rl.eval dataset=<dataset>` to evaluate a model on
-    any Harbor dataset. It takes the same Harbor options as training: `harbor_hub`,
-    `harbor_organization`, `harbor_server_url`, `harbor_environment`, and `harbor_agent`.
+    downloads on first use. For training, `eval_dataset` evaluates a second dataset every
+    `eval_every` steps, and `num_eval_tasks` holds out tasks of `dataset` instead. Set
+    `harbor_hub=true`, with your key in `HARBOR_API_KEY`, to run rollouts on Harbor Hub, and
+    `harbor_organization=<organization-name>` to use an organization's concurrency limit.
 Changes: []
 Fixed:
   - >-
