@@ -77,7 +77,8 @@ class Config:
             the training (and optionally evaluation) dataset.
         learning_rate (float): Peak learning rate. Default ``1e-4``.
         lr_schedule (LRSchedule): Learning-rate schedule type.
-        warmup_ratio (float): Fraction of steps for linear warmup. Default ``0.0`` (disabled).
+        warmup_steps (int | float): Linear warmup steps or a fraction of total steps
+            below 1. Default ``0`` (disabled).
             Default ``"linear"`` decay.
         num_epochs (int): Number of passes over the dataset. Default ``1``.
         lora_rank (int): LoRA rank for the adapter. Default ``32``.
@@ -143,7 +144,7 @@ class Config:
     # Training parameters
     learning_rate: float = 1e-4
     lr_schedule: LRSchedule = "linear"
-    warmup_ratio: float = 0.0
+    warmup_steps: int | float = 0
     num_epochs: int = 1
 
     # Model parameters
@@ -444,7 +445,7 @@ async def main(config: Config):
 
             learning_rate = config.learning_rate * compute_schedule_lr_multiplier(
                 lr_schedule=config.lr_schedule,
-                warmup_ratio=config.warmup_ratio,
+                warmup_steps=config.warmup_steps,
                 step=step,
                 total_steps=total_steps,
             )

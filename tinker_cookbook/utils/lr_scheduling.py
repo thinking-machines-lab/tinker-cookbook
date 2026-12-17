@@ -12,7 +12,7 @@ LRSchedule = Literal["linear", "cosine", "constant"]
 
 
 def compute_schedule_lr_multiplier(
-    lr_schedule: LRSchedule, step: int, total_steps: int, *, warmup_ratio: float = 0.0
+    lr_schedule: LRSchedule, step: int, total_steps: int, *, warmup_steps: int | float = 0
 ) -> float:
     """Compute the learning-rate multiplier for a given step.
 
@@ -24,14 +24,15 @@ def compute_schedule_lr_multiplier(
             ``"constant"``.
         step (int): Current training step (0-indexed).
         total_steps (int): Total number of training steps, including warmup.
-        warmup_ratio (float): Fraction of steps for linear warmup, rounded up.
+        warmup_steps (int | float): Values below 1 are fractions of total steps,
+            rounded up. Values of 1 or more are truncated to whole steps.
             The first update uses ``1 / warmup_steps`` of the base rate.
 
     Returns:
         float: Multiplier in ``[0, 1]`` to apply to the base learning rate.
 
     Raises:
-        ConfigurationError: If the schedule, step count, or warmup ratio is invalid.
+        ConfigurationError: If the schedule, step count, or warmup duration is invalid.
 
     Example::
 
@@ -40,10 +41,10 @@ def compute_schedule_lr_multiplier(
     """
     if total_steps <= 0:
         raise ConfigurationError(f"total_steps must be positive, got {total_steps}")
-    if not 0 <= warmup_ratio < 1:
-        raise ConfigurationError(f"warmup_ratio must be in [0, 1), got {warmup_ratio}")
+    if not 0 <= warmup_steps < math.inf:
+        raise ConfigurationError(f"warmup_steps must be finite and nonnegative, got {warmup_steps}")
 
-    warmup_steps = math.ceil(total_steps * warmup_ratio)
+    warmup_steps = math.ceil(total_steps * warmup_steps) if warmup_steps < 1 else int(warmup_steps)
     if step < warmup_steps:
         return (step + 1) / warmup_steps
 
