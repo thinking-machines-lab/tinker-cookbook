@@ -26,7 +26,7 @@ def compute_schedule_lr_multiplier(
         total_steps (int): Total number of training steps, including warmup.
         warmup_steps (int | float): Values below 1 are fractions of total steps,
             rounded up. Values of 1 or more are truncated to whole steps.
-            The first update uses ``1 / warmup_steps`` of the base rate.
+            With warmup enabled, the learning rate starts at zero.
 
     Returns:
         float: Multiplier in ``[0, 1]`` to apply to the base learning rate.
@@ -46,7 +46,7 @@ def compute_schedule_lr_multiplier(
 
     warmup_steps = math.ceil(total_steps * warmup_steps) if warmup_steps < 1 else int(warmup_steps)
     if step < warmup_steps:
-        return (step + 1) / warmup_steps
+        return step / warmup_steps
 
     step -= warmup_steps
     total_steps -= warmup_steps
