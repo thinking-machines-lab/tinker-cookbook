@@ -1778,3 +1778,88 @@ class TestPackedInt4:
         scale = torch.ones(1, 1, dtype=torch.bfloat16)
         result = dequantize_int4_group(packed, scale, (1, 8), group_size=8)
         assert torch.allclose(result.float(), torch.full((1, 8), 2.0))
+
+    def test_unpack_and_pack_match_bitshift_reference_exhaustively(self):
+        """Byte-vectorized pack/unpack matches bit-shift reference across all byte lanes, dtypes, and strides."""
+        shifts = torch.arange(0, 32, 4, dtype=torch.int32)
+        all_bytes = torch.arange(256, dtype=torch.uint8)
+        for lane in range(4):
+            raw = torch.zeros((256, 4), dtype=torch.uint8)
+            raw[:, lane] = all_bytes
+            packed = raw.view(torch.int32)
+            ref = (packed.unsqueeze(-1) >> shifts) & 0xF
+            ref = torch.where(ref >= 8, ref - 16, ref).reshape(256, 8).to(torch.int8)
+            unpacked = unpack_int4(packed)
+            assert torch.equal(unpacked, ref)
+            assert torch.equal(pack_int4(unpacked), packed)
+
+        # Non-contiguous slices and non-int8 integer dtypes
+        torch.manual_seed(0)
+        vals = torch.randint(-8, 8, (16, 64), dtype=torch.int8)
+        ref_packed = pack_int4(vals)
+        for dtype in (torch.int8, torch.int16, torch.int32, torch.int64):
+            assert torch.equal(pack_int4(vals.to(dtype)), ref_packed)
+        assert torch.equal(
+            unpack_int4(ref_packed[::2, 1::2]),
+            unpack_int4(ref_packed).reshape(16, 8, 8)[::2, 1::2, :].reshape(8, 32),
+        )
+        assert torch.equal(pack_int4(vals[::2, :]), ref_packed[::2, :])
+
+    def test_pack_unpack_quantize_empty_tensors(self):
+        """Empty 2D tensors preserve expected output shapes and dtypes."""
+        for rows, cols in ((0, 32), (4, 0)):
+            packed = torch.empty((rows, cols // 8), dtype=torch.int32)
+            vals = torch.empty((rows, cols), dtype=torch.int8)
+            assert unpack_int4(packed).shape == (rows, cols)
+            assert pack_int4(vals).shape == (rows, cols // 8)
+            bf16 = torch.empty((rows, cols), dtype=torch.bfloat16)
+            q_packed, q_scale = quantize_int4_group(bf16, group_size=32)
+            assert q_packed.shape == (rows, cols // 8)
+            assert q_scale.shape == (rows, cols // 32)
+            assert dequantize_int4_group(q_packed, q_scale, (rows, cols), group_size=32).shape == (
+                rows,
+                cols,
+            )
+
+    def test_dequantize_bf16_exact_across_all_bf16_scales_and_padded_cols(self):
+        """BF16 dequant matches float32 multiply+cast bit-for-bit, including padded columns and float32 scales."""
+        all_bf16_scales = (
+            torch.arange(65536, dtype=torch.int16).view(torch.bfloat16).reshape(65536, 1)
+        )
+        all_int4 = torch.arange(-8, 8, dtype=torch.int8).unsqueeze(0).expand(65536, 16).contiguous()
+        packed = pack_int4(all_int4)
+        got = dequantize_int4_group(packed, all_bf16_scales, (65536, 16), group_size=16)
+        ref = (all_int4.float() * all_bf16_scales.float()).to(torch.bfloat16)
+        assert torch.equal(torch.isnan(got), torch.isnan(ref))
+        non_nan = ~torch.isnan(ref)
+        assert torch.equal(got.view(torch.int16)[non_nan], ref.view(torch.int16)[non_nan])
+
+        # Padded packed columns (80 unpacked cols trimmed to 64) with both bf16 and fp32 scales
+        torch.manual_seed(1)
+        padded_packed = torch.randint(-(2**31), 2**31 - 1, (8, 10), dtype=torch.int32)
+        for scale_dtype in (torch.bfloat16, torch.float32):
+            scale = torch.rand((8, 2), dtype=scale_dtype) + 0.01
+            got_pad = dequantize_int4_group(padded_packed, scale, (8, 64), group_size=32)
+            ref_pad = (
+                (
+                    unpack_int4(padded_packed)[:, :64].reshape(8, 2, 32).float()
+                    * scale.unsqueeze(-1).float()
+                )
+                .reshape(8, 64)
+                .to(torch.bfloat16)
+            )
+            assert torch.equal(got_pad.view(torch.int16), ref_pad.view(torch.int16))
+
+    def test_quantize_chunked_cpu_matches_reference_and_preserves_input(self):
+        """Multi-chunk CPU quantization (>1M elements) matches reference bit-for-bit without mutating float32 input."""
+        torch.manual_seed(2)
+        tensor = torch.randn((600, 2048), dtype=torch.float32) * 0.25
+        original = tensor.clone()
+        packed, scale = quantize_int4_group(tensor, group_size=32)
+        assert torch.equal(tensor, original)
+
+        grouped = original.reshape(600, -1, 32)
+        ref_scale = (grouped.abs().amax(dim=-1) / 7.0).clamp(min=1e-12)
+        ref_q = (grouped / ref_scale.unsqueeze(-1)).round().clamp(-8, 7).to(torch.int8)
+        assert torch.equal(packed, pack_int4(ref_q.reshape(600, 2048)))
+        assert torch.equal(scale.view(torch.int16), ref_scale.to(torch.bfloat16).view(torch.int16))
