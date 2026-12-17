@@ -5,13 +5,13 @@ from tinker_cookbook.utils.lr_scheduling import LRSchedule, compute_schedule_lr_
 
 
 @pytest.mark.parametrize("schedule", ["linear", "cosine", "constant"])
-@pytest.mark.parametrize("warmup_steps", [2, 0.3, 2.5])
+@pytest.mark.parametrize("warmup_steps", [4, 0.5, 4.5])
 def test_warmup_precedes_schedule(schedule: LRSchedule, warmup_steps: int | float):
     rates = [
-        compute_schedule_lr_multiplier(schedule, i, 5, warmup_steps=warmup_steps) for i in range(5)
+        compute_schedule_lr_multiplier(schedule, i, 7, warmup_steps=warmup_steps) for i in range(7)
     ]
-    assert rates[:2] == [0.5, 1.0]
-    assert rates[2:] == [compute_schedule_lr_multiplier(schedule, i, 3) for i in range(3)]
+    assert rates[:5] == [0.0, 0.25, 0.5, 0.75, 1.0]
+    assert rates[4:] == [compute_schedule_lr_multiplier(schedule, i, 3) for i in range(3)]
 
 
 def test_one_is_one_warmup_step():
