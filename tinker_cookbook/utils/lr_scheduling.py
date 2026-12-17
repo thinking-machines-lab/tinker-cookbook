@@ -25,7 +25,8 @@ def compute_schedule_lr_multiplier(
         step (int): Current training step (0-indexed).
         total_steps (int): Total number of training steps, including warmup.
         warmup_steps (int | float): Values below 1 are fractions of total steps,
-            rounded up. Values of 1 or more are truncated to whole steps.
+            rounded up to the next whole training step. Values of 1 or more are
+            truncated to whole steps.
             With warmup enabled, the learning rate starts at zero.
 
     Returns:
