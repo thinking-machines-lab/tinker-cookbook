@@ -74,7 +74,10 @@ class HarborReward:
                 workdir="/root",
             )
             if setup.exit_code != 0:
-                raise RuntimeError("Could not reset Harbor verifier outputs")
+                logger.debug("Harbor verifier reset stderr: %s", setup.stderr[:500])
+                raise RuntimeError(
+                    f"Could not reset Harbor verifier outputs (exit_code={setup.exit_code})"
+                )
             result = await self.sandbox.run_command(
                 "bash /tests/test.sh",
                 workdir="/root",
