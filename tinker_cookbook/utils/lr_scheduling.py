@@ -11,8 +11,10 @@ LRSchedule = Literal["linear", "cosine", "constant"]
 """Type alias for supported learning-rate schedule names."""
 
 
-def compute_schedule_lr_multiplier(lr_schedule: LRSchedule, step: int, total_steps: int) -> float:
-    """Compute the learning-rate decay multiplier for a given step.
+def compute_schedule_lr_multiplier(
+    lr_schedule: LRSchedule, step: int, total_steps: int, *, warmup_ratio: float = 0.0
+) -> float:
+    """Compute the learning-rate multiplier for a given step.
 
     The returned value should be multiplied by the base learning rate to
     obtain the effective LR at this step.
@@ -21,13 +23,15 @@ def compute_schedule_lr_multiplier(lr_schedule: LRSchedule, step: int, total_ste
         lr_schedule (LRSchedule): One of ``"linear"``, ``"cosine"``, or
             ``"constant"``.
         step (int): Current training step (0-indexed).
-        total_steps (int): Total number of training steps.
+        total_steps (int): Total number of training steps, including warmup.
+        warmup_ratio (float): Fraction of steps for linear warmup, rounded up.
+            The first update uses ``1 / warmup_steps`` of the base rate.
 
     Returns:
         float: Multiplier in ``[0, 1]`` to apply to the base learning rate.
 
     Raises:
-        ConfigurationError: If *lr_schedule* is not a recognized schedule.
+        ConfigurationError: If the schedule, step count, or warmup ratio is invalid.
 
     Example::
 
@@ -36,6 +40,15 @@ def compute_schedule_lr_multiplier(lr_schedule: LRSchedule, step: int, total_ste
     """
     if total_steps <= 0:
         raise ConfigurationError(f"total_steps must be positive, got {total_steps}")
+    if not 0 <= warmup_ratio < 1:
+        raise ConfigurationError(f"warmup_ratio must be in [0, 1), got {warmup_ratio}")
+
+    warmup_steps = math.ceil(total_steps * warmup_ratio)
+    if step < warmup_steps:
+        return (step + 1) / warmup_steps
+
+    step -= warmup_steps
+    total_steps -= warmup_steps
     if lr_schedule == "linear":
         return 1 - step / total_steps
     elif lr_schedule == "cosine":
