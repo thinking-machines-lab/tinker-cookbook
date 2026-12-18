@@ -31,7 +31,7 @@ from tinker_cookbook.rl.rollouts import (
 from tinker_cookbook.rl.types import RLDataset, RolloutLoop, TrajectoryGroup
 from tinker_cookbook.utils import logtree
 from tinker_cookbook.utils.deprecation import warn_deprecated
-from tinker_cookbook.utils.misc_utils import all_same, dict_mean
+from tinker_cookbook.utils.misc_utils import all_same, dict_mean, safezip
 
 logger = logging.getLogger(__name__)
 
@@ -80,7 +80,7 @@ def compute_trajectory_metrics(
         dict[str, float]: Flat dictionary of prefixed metric names to values.
     """
     tag2trajgroups = defaultdict(list)
-    for taglist, trajectory_group in zip(taglist_P, trajectory_groups_P):
+    for taglist, trajectory_group in safezip(taglist_P, trajectory_groups_P):
         for tag in taglist:
             tag2trajgroups[tag].append(trajectory_group)
     out = {}

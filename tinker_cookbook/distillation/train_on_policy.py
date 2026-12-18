@@ -324,7 +324,7 @@ async def do_sync_training(
             # Get batch and sample trajectories
             rollout_loops_P, dataset_indices_P = dataset.get_batch(i_batch)
             async with trace.scope_span("sample"):
-                trajectory_groups_P = await asyncio.gather(
+                trajectory_groups_raw = await asyncio.gather(
                     *[
                         asyncio.create_task(
                             do_group_rollout_and_filter_constant_reward(
@@ -339,11 +339,16 @@ async def do_sync_training(
                         for i, builder in enumerate(rollout_loops_P)
                     ],
                 )
-            trajectory_groups_P = [
-                trajectory_group
-                for trajectory_group in trajectory_groups_P
-                if trajectory_group is not None
+            kept = [
+                (rollout_loop, dataset_idx, tg)
+                for rollout_loop, dataset_idx, tg in safezip(
+                    rollout_loops_P, dataset_indices_P, trajectory_groups_raw
+                )
+                if tg is not None
             ]
+            rollout_loops_P = [item[0] for item in kept]
+            dataset_indices_P = [item[1] for item in kept]
+            trajectory_groups_P: list[TrajectoryGroup] = [item[2] for item in kept]
 
             # Train step
             sampling_client, train_step_metrics = await do_train_step_and_get_sampling_client(
