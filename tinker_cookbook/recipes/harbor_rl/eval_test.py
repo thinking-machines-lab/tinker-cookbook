@@ -413,6 +413,33 @@ def _run_eval_module(monkeypatch: pytest.MonkeyPatch, *args: str) -> None:
     runpy.run_path(harbor_eval.__file__, run_name="__main__")
 
 
+@pytest.mark.asyncio
+async def test_run_eval_without_harbor_uses_the_factory_for_sandbox_backend(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, service_client: Mock
+) -> None:
+    backends: list[str] = []
+
+    async def sandbox_factory(env_dir: Path, timeout: int) -> Any:
+        raise RuntimeError("image build failed")
+
+    def sandbox_factory_for(backend: str) -> Any:
+        backends.append(backend)
+        return sandbox_factory
+
+    monkeypatch.setattr(harbor_eval, "sandbox_factory_for", sandbox_factory_for)
+    monkeypatch.setattr(harbor_eval, "get_renderer", Mock())
+
+    results = await run_eval(
+        EvalConfig(
+            model_name=MODEL_NAME, sandbox_backend="sail", output_path=str(tmp_path / "results")
+        ),
+        [_task(tmp_path, "task-0")],
+    )
+
+    assert backends == ["sail"]
+    assert [r.error for r in results] == ["image build failed"]
+
+
 def test_eval_module_evaluates_the_dataset_folder_and_prints_a_summary(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

@@ -30,8 +30,8 @@ from tinker_cookbook.recipes.harbor_rl.harbor_env import (
     HarborTask,
     SandboxFactory,
     _initial_messages,
-    default_sandbox_factory,
     resolve_harbor_tasks,
+    sandbox_factory_for,
 )
 from tinker_cookbook.recipes.harbor_rl.harbor_tools import HarborBashTool, HarborReward
 from tinker_cookbook.recipes.harbor_rl.train import (
@@ -45,6 +45,7 @@ from tinker_cookbook.renderers import get_renderer
 from tinker_cookbook.renderers.base import Renderer
 from tinker_cookbook.rl.rollouts import do_single_rollout
 from tinker_cookbook.rl.types import Metrics, Trajectory
+from tinker_cookbook.sandbox import CloudSandboxBackend
 from tinker_cookbook.tool_use import build_agent_tool_env
 from tinker_cookbook.utils.git_rev import recipe_user_metadata
 from tinker_cookbook.utils.ml_log import dump_config
@@ -64,6 +65,7 @@ class EvalConfig(HarborOptions):
     sandbox_timeout: int = 3600
     command_timeout: int = 120
     grader_timeout: int = 60
+    sandbox_backend: CloudSandboxBackend = "modal"
     max_tasks: int | None = None
     checkpoint_url: str | None = None
     base_url: str | None = None
@@ -79,7 +81,7 @@ class DatasetEvalConfig(EvalConfig):
 
 # With harbor_server_url or harbor_hub, Harbor runs the sandboxes and the grader, so the
 # evaluation has nowhere to apply these options.
-_DIRECT_MODE_OPTIONS = ("sandbox_timeout", "command_timeout", "grader_timeout")
+_DIRECT_MODE_OPTIONS = ("sandbox_backend", "sandbox_timeout", "command_timeout", "grader_timeout")
 
 
 # A finished rollout: its trajectory, its reward and the grader's metrics.
@@ -107,7 +109,9 @@ async def _sandbox_rollout(
     """Run the agent loop on the task in a new sandbox and grade it there."""
     sandbox = await sandbox_factory(task.task_dir / "environment", config.sandbox_timeout)
     try:
-        bash_tool = HarborBashTool(sandbox, command_timeout=config.command_timeout)
+        bash_tool = HarborBashTool(
+            sandbox, command_timeout=config.command_timeout, workdir=task.workdir
+        )
         reward_fn = HarborReward(
             tests_dir=task.task_dir / "tests",
             sandbox=sandbox,
@@ -245,7 +249,8 @@ async def run_eval(
     Args:
         config: Evaluation configuration.
         tasks: List of HarborTask to evaluate.
-        sandbox_factory: Factory for creating sandboxes (defaults to Modal).
+        sandbox_factory: Factory for creating sandboxes. Defaults to the one for
+            ``config.sandbox_backend``.
 
     Returns:
         List of per-task results.
@@ -316,7 +321,7 @@ async def run_eval(
                 task,
                 policy,
                 renderer,
-                sandbox_factory or default_sandbox_factory,
+                sandbox_factory or sandbox_factory_for(config.sandbox_backend),
                 config,
             )
             for task in tasks

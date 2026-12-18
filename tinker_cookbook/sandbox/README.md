@@ -2,7 +2,7 @@
 
 This directory contains code execution backends for sandboxed evaluation (e.g., grading code in RL environments).
 
-There are currently two available backends: SandboxFusion for local execution and Modal for cloud execution.
+There are currently three available backends: SandboxFusion for local execution, and Modal and Sail for cloud execution.
 
 ## Backends
 
@@ -65,3 +65,36 @@ print(result.stdout)
 Environment variables:
 
 - `MODAL_POOL_SIZE`: Number of sandboxes in the pool (default: 32)
+
+### Sail (cloud)
+
+[Sailboxes](https://docs.sailresearch.com/sailbox-sdk) are Sail's cloud sandboxes. Requires the `sail` extra and an API key: `export SAIL_API_KEY=...`
+
+Example usage:
+
+```python
+from tinker_cookbook.sandbox.sail_sandbox import SailSandbox, SailSandboxPool
+
+# Single sandbox (conforms to SandboxInterface)
+sandbox = await SailSandbox.create()
+await sandbox.write_file("/workspace/code.py", "print('hello')")
+result = await sandbox.run_command("python3 /workspace/code.py", workdir="/workspace")
+print(result.stdout)
+await sandbox.cleanup()
+
+# Pool for concurrent execution (recommended for RL workloads)
+pool = SailSandboxPool(pool_size=32)
+result = await pool.run_in_workdir(
+    files={"code.py": "print('hello')"},
+    command=["python3", "code.py"],
+)
+print(result.stdout)
+await pool.terminate()
+```
+
+A Sailbox has no lifetime cap unless you pass `max_lifetime_seconds` to `SailSandbox.create`. Sail puts an idle Sailbox to sleep and wakes it on the next operation. `SailSandboxPool` terminates the Sailboxes it has created when Python exits, including on Ctrl-C. If the process is killed by a signal such as `SIGTERM`, Sail terminates each pooled Sailbox once it has sat idle for an hour. Set the pool's `terminate_after_idle_seconds` to change that, or pass it to `SailSandbox.create` to give a single Sailbox an idle limit.
+
+Environment variables:
+
+- `SAIL_POOL_SIZE`: Number of sandboxes in the pool (default: 32)
+- `SAIL_CREATION_RATE_LIMIT`: Max sandboxes created per second (default: 4)

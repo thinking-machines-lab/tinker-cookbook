@@ -11,6 +11,7 @@ import tinker
 
 from tinker_cookbook.renderers.base import Renderer
 from tinker_cookbook.rl.types import Env
+from tinker_cookbook.sandbox import CloudSandboxBackend
 
 # ---------------------------------------------------------------------------
 # Type aliases — reuse RL conventions where possible
@@ -388,11 +389,17 @@ class BenchmarkConfig:
     """Renderer for the judge model. If None, uses the candidate renderer."""
 
     # Sandbox (for benchmarks that execute code: mbpp, livecodebench, terminal_bench, swe_bench)
+    sandbox_backend: CloudSandboxBackend = field(default="modal", kw_only=True)
+    """Backend that creates sandboxes when ``sandbox_factory`` is ``None``.
+    Modal needs ``pip install 'tinker-cookbook[modal]'``; Sail needs
+    ``pip install 'tinker-cookbook[sail]'`` and ``SAIL_API_KEY``.
+    """
+
     sandbox_factory: Callable[[], Any] | None = None
     """Async callable returning a :class:`~tinker_cookbook.sandbox.SandboxInterface`.
     Signature: ``async def factory() -> SandboxInterface``.
     Called once per eval example to create an isolated execution environment.
-    When ``None``, defaults to Modal (requires ``pip install 'tinker-cookbook[modal]'``).
+    When ``None``, sandboxes come from ``sandbox_backend``.
 
     Example::
 
@@ -709,7 +716,8 @@ class BenchmarkBuilder(ABC):
     # Requirements — validated by the runner before calling make_envs().
     requires_sandbox: bool = False
     """If True, this benchmark executes code in a sandbox. The runner
-    validates that ``config.sandbox_factory`` is set or Modal is importable."""
+    validates that ``config.sandbox_factory`` is set or the extra for
+    ``config.sandbox_backend`` is installed."""
     requires_judge: bool = False
     """If True, this benchmark uses an LLM judge. The runner validates
     that ``config.judge_sampling_client`` is set."""
