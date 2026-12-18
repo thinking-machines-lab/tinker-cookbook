@@ -222,6 +222,8 @@ def main(config: Config):
             logprobs_G_T: list[list[float]] = []
             sequence_ids_G: list[str] = []
             for sequence in sample_result.sequences:
+                if not sequence.tokens:
+                    raise ValueError("Expected at least one token per completion")
                 sampled_tokens = sequence.tokens
                 sampled_logprobs = sequence.logprobs
                 assert sampled_logprobs is not None
@@ -248,8 +250,8 @@ def main(config: Config):
                 sampled_tokens_G_T, logprobs_G_T, advantages_G, sequence_ids_G
             ):
                 ob_len = prompt.length - 1
-                # A one-token completion has an empty shift; keep it as a target and
-                # skip the empty input chunk (the server rejects empty chunks).
+                # A lone EOS is still a target. The prompt already predicts it,
+                # so there's no input chunk to append.
                 model_input = prompt
                 if len(sampled_tokens) > 1:
                     model_input = prompt.append(types.EncodedTextChunk(tokens=sampled_tokens[:-1]))
