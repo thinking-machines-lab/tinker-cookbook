@@ -98,6 +98,7 @@ Additional setup:
 - **IFBench**: Also requires ``uv pip install 'ifbench @ git+https://github.com/allenai/IFBench.git'`` (not on PyPI). The benchmark raises ``ImportError`` without it.
 - **HF auth (gated)**: Set `HF_TOKEN` or run `huggingface-cli login` for gated datasets (GPQA).
 - **Modal auth**: Run `modal token new` for sandbox benchmarks (MBPP, LiveCodeBench, Terminal Bench, SWE-bench).
+- **Other sandboxes**: Pass any `SandboxInterface` factory as `BenchmarkConfig(sandbox_factory=...)`, e.g. `functools.partial(BoxdSandbox.create, timeout=1800)` from `tinker_cookbook/sandbox/boxd_sandbox.py` for MBPP and LiveCodeBench.
 - **`judge_sampling_client`**: Benchmarks using LLM-as-judge or user simulation require a separate Tinker sampling client for the judge model. Pass via `BenchmarkConfig(judge_sampling_client=..., judge_renderer=...)`.
 
 ### Browse results
