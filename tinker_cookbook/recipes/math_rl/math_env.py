@@ -84,7 +84,9 @@ def safe_grade(given_answer: str, ground_truth: str, grader: str = "sympy", time
     if grader == "sympy":
         grader_func = grade_answer
     elif grader == "math_verify":
-        grader_func = grade_answer_math_verify
+        # run_with_timeout_signal calls the grader in a worker thread, where math_verify's
+        # signal-based timeouts raise, so turn them off.
+        grader_func = partial(grade_answer_math_verify, timeout_seconds=0)
     else:
         raise ValueError(f"Invalid grader: {grader}")
     out = run_with_timeout_signal(
