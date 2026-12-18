@@ -11,8 +11,10 @@ LRSchedule = Literal["linear", "cosine", "constant"]
 """Type alias for supported learning-rate schedule names."""
 
 
-def compute_schedule_lr_multiplier(lr_schedule: LRSchedule, step: int, total_steps: int) -> float:
-    """Compute the learning-rate decay multiplier for a given step.
+def compute_schedule_lr_multiplier(
+    lr_schedule: LRSchedule, step: int, total_steps: int, *, warmup_steps: int | float = 0
+) -> float:
+    """Compute the learning-rate multiplier for a given step.
 
     The returned value should be multiplied by the base learning rate to
     obtain the effective LR at this step.
@@ -21,13 +23,17 @@ def compute_schedule_lr_multiplier(lr_schedule: LRSchedule, step: int, total_ste
         lr_schedule (LRSchedule): One of ``"linear"``, ``"cosine"``, or
             ``"constant"``.
         step (int): Current training step (0-indexed).
-        total_steps (int): Total number of training steps.
+        total_steps (int): Total number of training steps, including warmup.
+        warmup_steps (int | float): Values below 1 are fractions of total steps,
+            rounded up to the next whole training step. Values of 1 or more are
+            truncated to whole steps.
+            With warmup enabled, the learning rate starts at zero.
 
     Returns:
         float: Multiplier in ``[0, 1]`` to apply to the base learning rate.
 
     Raises:
-        ConfigurationError: If *lr_schedule* is not a recognized schedule.
+        ConfigurationError: If the schedule, step count, or warmup duration is invalid.
 
     Example::
 
@@ -36,6 +42,15 @@ def compute_schedule_lr_multiplier(lr_schedule: LRSchedule, step: int, total_ste
     """
     if total_steps <= 0:
         raise ConfigurationError(f"total_steps must be positive, got {total_steps}")
+    if not 0 <= warmup_steps < math.inf:
+        raise ConfigurationError(f"warmup_steps must be finite and nonnegative, got {warmup_steps}")
+
+    warmup_steps = math.ceil(total_steps * warmup_steps) if warmup_steps < 1 else int(warmup_steps)
+    if step < warmup_steps:
+        return step / warmup_steps
+
+    step -= warmup_steps
+    total_steps -= warmup_steps
     if lr_schedule == "linear":
         return 1 - step / total_steps
     elif lr_schedule == "cosine":
