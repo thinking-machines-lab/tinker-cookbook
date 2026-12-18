@@ -1,0 +1,9 @@
+New: []
+Changes:
+  - >-
+    `sample_decision()` uses less memory on long prompts by storing target tokens and
+    scores only for the answer position.
+Fixed: []
+Deprecations: []
+Breaking changes: []
+Dependencies: []

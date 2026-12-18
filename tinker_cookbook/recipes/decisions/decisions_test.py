@@ -137,12 +137,15 @@ def _mock_sampling_client(logprobs_by_label: list[float]) -> MagicMock:
     ) -> MagicMock:
         assert num_samples == 1
         assert sampling_params.max_tokens == 1
-        target = target_prompt_logprobs.to_torch(pad_value=-1)
-        assert list(target.shape) == [prompt.length - 1, len(logprobs_by_label)]
-        (row,) = torch.nonzero(target[:, 0] != -1).flatten().tolist()
-        dense = torch.zeros_like(target, dtype=torch.float32)
-        dense[row, :] = torch.tensor(logprobs_by_label)
-        return MagicMock(target_prompt_logprobs=tinker.TensorData.from_torch(dense))
+        assert target_prompt_logprobs.shape == [prompt.length - 1, len(logprobs_by_label)]
+        logprobs = tinker.TensorData(
+            data=logprobs_by_label,
+            dtype="float32",
+            shape=target_prompt_logprobs.shape,
+            sparse_crow_indices=target_prompt_logprobs.sparse_crow_indices,
+            sparse_col_indices=target_prompt_logprobs.sparse_col_indices,
+        )
+        return MagicMock(target_prompt_logprobs=logprobs)
 
     client = MagicMock()
     client.sample = AsyncMock(side_effect=sample)

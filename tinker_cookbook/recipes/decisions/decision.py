@@ -30,20 +30,27 @@ async def sample_decision(
     """
     labels = rendering.labels
     # Row i of target_prompt_logprobs scores prompt position i + 1.
-    target_ids = torch.full((len(rendering.tokens) - 1, len(labels)), -1, dtype=torch.int64)
-    target_ids[rendering.choice_pos - 1] = torch.tensor(
-        [rendering.label_tokens[label] for label in labels], dtype=torch.int64
+    num_labels = len(labels)
+    row_offsets = [0] * rendering.choice_pos
+    row_offsets.extend([num_labels] * (len(rendering.tokens) - rendering.choice_pos))
+    target_ids = tinker.TensorData(
+        data=[rendering.label_tokens[label] for label in labels],
+        dtype="int64",
+        shape=[len(rendering.tokens) - 1, num_labels],
+        sparse_crow_indices=row_offsets,
+        sparse_col_indices=list(range(num_labels)),
     )
     response = await sampling_client.sample(
         prompt=tinker.ModelInput.from_ints(rendering.tokens),
         num_samples=1,
         sampling_params=tinker.SamplingParams(max_tokens=1),
-        target_prompt_logprobs=tinker.TensorData.from_torch_sparse(target_ids, pad_value=-1),
+        target_prompt_logprobs=target_ids,
     )
     if response.target_prompt_logprobs is None:
         raise RuntimeError("The sampling response did not include target_prompt_logprobs.")
-    logprobs = response.target_prompt_logprobs.to_torch()[rendering.choice_pos - 1]
-    probabilities = torch.softmax(logprobs.float(), dim=0).tolist()
+    # The response preserves the request's CSR layout, so its values are in label order.
+    logprobs = torch.tensor(response.target_prompt_logprobs.data, dtype=torch.float32)
+    probabilities = torch.softmax(logprobs, dim=0).tolist()
     return dict(zip(labels, probabilities, strict=True))
 
 
