@@ -624,6 +624,7 @@ class Config:
     log_path: str = chz.field(munger=lambda _, s: str(Path(s).expanduser()))
     # Evaluation cadence in training iterations (0 = disabled).
     eval_every: int = 20
+    eval_temperature: float = 1.0
     # Checkpoint cadence in training iterations (0 = disabled).
     save_every: int = 20
     # Optional evaluators run during training.
@@ -2996,6 +2997,7 @@ async def main(
                     with_default_rollout_settings(maybe_test_dataset, strategy=strategy_to_fill),
                     max_tokens=config.max_tokens,
                     catch_group_errors=catch_group_errors,
+                    temperature=config.eval_temperature,
                 )
             )
 
