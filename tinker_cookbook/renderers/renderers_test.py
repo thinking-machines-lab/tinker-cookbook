@@ -264,6 +264,52 @@ def get_tool_call_gen_conversation() -> list[Message]:
     return get_tool_call_conversation()[:-1]
 
 
+def get_parallel_tool_call_conversation() -> list[Message]:
+    """Tool use with two parallel calls, so two tool responses follow each other.
+
+    Ends with assistant (for supervised tests).
+    """
+    return [
+        {"role": "user", "content": "What's the weather in Paris and in Rome?"},
+        {
+            "role": "assistant",
+            "content": "I'll check both cities.",
+            "tool_calls": [
+                ToolCall(
+                    function=ToolCall.FunctionBody(
+                        name="get_weather", arguments='{"location": "Paris"}'
+                    ),
+                    id="call_1",
+                ),
+                ToolCall(
+                    function=ToolCall.FunctionBody(
+                        name="get_weather", arguments='{"location": "Rome"}'
+                    ),
+                    id="call_2",
+                ),
+            ],
+        },
+        {
+            "role": "tool",
+            "content": '{"temperature": 20, "condition": "cloudy"}',
+            "tool_call_id": "call_1",
+            "name": "get_weather",
+        },
+        {
+            "role": "tool",
+            "content": '{"temperature": 25, "condition": "sunny"}',
+            "tool_call_id": "call_2",
+            "name": "get_weather",
+        },
+        {"role": "assistant", "content": "Paris is cloudy at 20 and Rome is sunny at 25."},
+    ]
+
+
+def get_parallel_tool_call_gen_conversation() -> list[Message]:
+    """Parallel tool calls for generation testing (ends with the second tool response)."""
+    return get_parallel_tool_call_conversation()[:-1]
+
+
 def get_4turn_thinking_conversation() -> list[Message]:
     """4-turn conversation with ThinkingPart in assistant messages.
 
@@ -435,6 +481,16 @@ CONVERSATION_REGISTRY: dict[str, tuple[Callable[[], list[Message]], str, bool]] 
     "system_2turn": (get_system_message_2turn_conversation, "2-turn with system message", False),
     "tool_call": (get_tool_call_conversation, "tool call conversation (supervised)", True),
     "tool_call_gen": (get_tool_call_gen_conversation, "tool call conversation (generation)", True),
+    "parallel_tool_call": (
+        get_parallel_tool_call_conversation,
+        "parallel tool call conversation (supervised)",
+        True,
+    ),
+    "parallel_tool_call_gen": (
+        get_parallel_tool_call_gen_conversation,
+        "parallel tool call conversation (generation)",
+        True,
+    ),
     "thinking_4turn": (get_4turn_thinking_conversation, "4-turn with thinking", False),
     "thinking_and_tool": (
         get_multiturn_thinking_and_tool_conversation,
@@ -567,6 +623,7 @@ _GENERATION_CONVERSATIONS = [
     "basic_3turn",
     "system_3turn",
     "tool_call_gen",
+    "parallel_tool_call_gen",
 ]
 
 
@@ -707,6 +764,7 @@ _SUPERVISED_CONVERSATIONS = [
     "basic_2turn",
     "system_2turn",
     "tool_call",
+    "parallel_tool_call",
 ]
 
 

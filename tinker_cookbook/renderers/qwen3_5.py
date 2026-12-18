@@ -75,10 +75,6 @@ class Qwen3_5Renderer(Qwen3VLRenderer):
     populated by the base build_generation_prompt/build_supervised_example.
     """
 
-    # The Qwen3.5-family templates wrap a run of consecutive tool responses in a
-    # single <|im_start|>user block (gated on loop.previtem/nextitem).
-    groups_consecutive_tool_responses = True
-
     @property
     def has_extension_property(self) -> bool:
         """Qwen3.5 cannot claim the extension property, even with thinking preserved.
