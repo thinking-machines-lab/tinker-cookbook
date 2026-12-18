@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import asyncio
 import pickle
+import warnings
 from collections.abc import Sequence
 from typing import Any, cast
 
+import pytest
 import tinker
 
 from tinker_cookbook.completers import TokenCompleter, TokensWithLogprobs
@@ -36,9 +38,11 @@ from tinker_cookbook.rl.rollout_presets import (
     simple,
 )
 from tinker_cookbook.rl.rollout_runner import run_rollout
+from tinker_cookbook.rl.rollout_settings import with_rollout_settings
 from tinker_cookbook.rl.rollout_strategy import (
     FailFast,
     MinViableGroup,
+    RetryOnFailure,
     RolloutResult,
     RolloutStrategy,
 )
@@ -319,10 +323,12 @@ class TestAgenticEndToEnd:
         # clamped to min(reward, 0.0) after compute_group_rewards.
         group = asyncio.run(
             do_group_rollout(
-                _NoEnvsBuilder(),
+                with_rollout_settings(
+                    _NoEnvsBuilder(),
+                    strategy=_PrebuiltStrategy([traj], [env]),
+                    termination=cfg.termination,
+                ),
                 policy,
-                strategy=_PrebuiltStrategy([traj], [env]),
-                termination=cfg.termination,
             )
         )
         assert group.get_total_rewards() == [0.0]
@@ -369,10 +375,16 @@ class TestModelDefaults:
             assert default_rollout_config_for_model(name) == agentic()
 
     def test_inkling_family_models_default_to_agentic(self):
-        assert default_rollout_config_for_model("thinkingmachines/Inkling-2") == agentic()
+        assert default_rollout_config_for_model("thinkingmachines/Inkling-Untabled") == agentic()
 
     def test_other_models_default_to_simple(self):
-        for name in ("Qwen/Qwen3.5-4B", "meta-llama/Llama-3.2-1B", "thinkingmachines/Model"):
+        for name in (
+            "Qwen/Qwen3.5-4B",
+            "meta-llama/Llama-3.2-1B",
+            "thinkingmachines/Model",
+            "thinkingmachines/Inkling-2-Mini-Base",
+            "thinkingmachines/Inkling-2-Mini-Base:peft:262144",
+        ):
             assert default_rollout_config_for_model(name) == simple()
 
     def test_inkling_strategy_is_min_viable_group(self):
@@ -385,7 +397,8 @@ class TestModelDefaults:
         )
 
     def test_other_models_strategy_is_fail_fast(self):
-        assert isinstance(default_rollout_strategy_for_model("Qwen/Qwen3.5-4B"), FailFast)
+        for name in ("Qwen/Qwen3.5-4B", "thinkingmachines/Inkling-2-Mini-Base"):
+            assert isinstance(default_rollout_strategy_for_model(name), FailFast)
 
 
 class TestTrainerDefaultResolution:
@@ -399,28 +412,67 @@ class TestTrainerDefaultResolution:
             model_name: str
             termination: Any = None
             rollout_error_tolerance: Any = None
+            catch_group_errors: bool | None = None
 
         return train, cast(Any, _Cfg(model_name=model_name, **overrides))
 
     def test_inkling_gets_agentic_termination_and_min_viable_group(self):
         train, cfg = self._config("thinkingmachines/Inkling")
-        assert train.Config.effective_termination(cfg) == agentic().termination
-        assert isinstance(train.Config.effective_rollout_strategy(cfg), MinViableGroup)
+        assert train._default_termination(cfg) == agentic().termination
+        assert isinstance(train._default_rollout_strategy(cfg), MinViableGroup)
+        assert train.Config.effective_catch_group_errors(cfg) is True
 
     def test_other_models_get_no_termination_and_fail_fast(self):
         train, cfg = self._config("Qwen/Qwen3.5-4B")
-        assert train.Config.effective_termination(cfg) is None
-        assert isinstance(train.Config.effective_rollout_strategy(cfg), FailFast)
+        assert train._default_termination(cfg) is None
+        assert isinstance(train._default_rollout_strategy(cfg), FailFast)
+        assert train.Config.effective_catch_group_errors(cfg) is False
 
-    def test_explicit_values_win_over_model_default(self):
+    def test_explicit_catch_group_errors_wins_over_model_default(self):
+        train, cfg = self._config("thinkingmachines/Inkling", catch_group_errors=False)
+        assert train.Config.effective_catch_group_errors(cfg) is False
+        train, cfg = self._config("Qwen/Qwen3.5-4B", catch_group_errors=True)
+        assert train.Config.effective_catch_group_errors(cfg) is True
+
+    def test_deprecated_config_overrides_win_over_model_default(self):
         explicit = TerminationRewardPolicy(zero_reward_on_limit=False)
         train, cfg = self._config(
             "thinkingmachines/Inkling",
             termination=explicit,
             rollout_error_tolerance=False,
         )
-        assert train.Config.effective_termination(cfg) is explicit
-        assert isinstance(train.Config.effective_rollout_strategy(cfg), FailFast)
+        assert train._default_termination(cfg) is explicit
+        assert isinstance(train._default_rollout_strategy(cfg), FailFast)
+        assert train.Config.effective_catch_group_errors(cfg) is False
+        with pytest.warns(DeprecationWarning) as caught:
+            train._warn_deprecated_rollout_overrides(cfg)
+        assert [str(w.message).split("'")[1] for w in caught] == [
+            "Config.rollout_error_tolerance",
+            "Config.termination",
+        ]
+
+    def test_deprecated_rollout_error_tolerance_still_turns_on_group_error_catching(self):
+        """On a model whose default is FailFast, an error-tolerant
+        rollout_error_tolerance keeps skipping failed groups, as it did before
+        catch_group_errors existed."""
+        for tolerance in (True, RetryOnFailure(max_retries=1), MinViableGroup()):
+            train, cfg = self._config("Qwen/Qwen3.5-4B", rollout_error_tolerance=tolerance)
+            assert train.Config.effective_catch_group_errors(cfg) is True
+        train, cfg = self._config("Qwen/Qwen3.5-4B", rollout_error_tolerance=False)
+        assert train.Config.effective_catch_group_errors(cfg) is False
+
+    def test_default_config_emits_no_deprecation_warning(self):
+        train, cfg = self._config("thinkingmachines/Inkling")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            train._warn_deprecated_rollout_overrides(cfg)
+
+    def test_deprecated_effective_accessors_warn_and_still_resolve(self):
+        train, cfg = self._config("thinkingmachines/Inkling")
+        with pytest.warns(DeprecationWarning, match="Config.effective_termination"):
+            assert train.Config.effective_termination(cfg) == agentic().termination
+        with pytest.warns(DeprecationWarning, match="Config.effective_rollout_strategy"):
+            assert isinstance(train.Config.effective_rollout_strategy(cfg), MinViableGroup)
 
 
 class TestModelNameDefault:

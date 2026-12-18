@@ -18,21 +18,6 @@ Usage:
 
     # Apply the token to your current shell:
     eval "$(./get_access_token.py)"
-
-Tip: combine this with `copy_checkpoint.py` for cross-org checkpoint copies.
-Run it once against each org's credential to mint a source token and a
-destination token, then pass the source token to the copy script:
-
-    export TINKER_CREDENTIAL_CMD="<source-org credential command>"
-    export SRC_TINKER_ACCESS_TOKEN="$(./get_access_token.py | cut -d= -f2-)"
-
-    export TINKER_CREDENTIAL_CMD="<destination-org credential command>"
-    eval "$(./get_access_token.py)"   # sets TINKER_API_KEY to the destination token
-
-    python -m tinker_cookbook.scripts.copy_checkpoint \\
-        --source-path tinker://<run-id>:train:0/weights/<name> \\
-        --source-access-token "$SRC_TINKER_ACCESS_TOKEN" \\
-        --destination-project-id <project-id>
 """
 
 import json

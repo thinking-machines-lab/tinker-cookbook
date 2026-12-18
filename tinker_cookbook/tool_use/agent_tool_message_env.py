@@ -384,7 +384,8 @@ def build_agent_tool_env(
     :func:`~tinker_cookbook.rl.rollout_presets.agentic`) that drives the
     env-side knobs here, the runner-side budgets when the same config is
     passed to ``run_rollout``, and the reward semantics when its
-    ``termination`` is passed to ``do_group_rollout``.  The individual
+    ``termination`` is returned from ``EnvGroupBuilder.termination_policy()``
+    (or attached with ``with_rollout_settings``).  The individual
     keyword arguments below remain supported; where both are given, the
     explicit keyword wins.
 
@@ -418,7 +419,7 @@ def build_agent_tool_env(
         model_name: The model this env will run against. When set and
             ``rollout_config`` is not, the model's default configuration
             applies (:func:`~tinker_cookbook.rl.rollout_presets.default_rollout_config_for_model`:
-            ``thinkingmachines/Inkling`` models default to
+            ``thinkingmachines/Inkling`` models except the base model default to
             :func:`~tinker_cookbook.rl.rollout_presets.agentic`). Pass
             ``rollout_config=simple()`` to opt out of a model default.
         max_turns: Maximum turns before episode ends. Default ``None`` means

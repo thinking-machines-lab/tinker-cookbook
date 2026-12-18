@@ -1,0 +1,77 @@
+New:
+  - >-
+    Subclass `RolloutLoop` and implement `run(policy)` to integrate external rollout runners, such
+    as sandboxed coding agents or remote rollout servers, with RL training, evaluation, and
+    on-policy distillation without implementing step-by-step `Env` objects.
+    [`EnvGroupBuilder`](https://tinker-docs.thinkingmachines.ai/cookbook/api-reference/rl/envgroupbuilder/)
+    now inherits from `RolloutLoop`, so existing builders and datasets work unchanged.
+  - >-
+    Override `rollout_strategy()` and `termination_policy()` on
+    [`EnvGroupBuilder`](https://tinker-docs.thinkingmachines.ai/cookbook/api-reference/rl/envgroupbuilder/)
+    to configure retries and limit-termination rewards per builder, or attach them without
+    subclassing using `with_rollout_settings()` and `with_default_rollout_settings()`. Builders
+    that leave either unset still inherit the model's defaults during RL training.
+  - >-
+    Set `catch_group_errors=True` on
+    [`rl.train.Config`](https://tinker-docs.thinkingmachines.ai/cookbook/api-reference/rl/config/),
+    `RLTestSetEvaluator`, or `do_group_rollout_and_filter_constant_reward()` to log and skip
+    groups whose rollout raises an unhandled error instead of stopping the run.
+  - >-
+    Call `TokensWithLogprobs.from_sample_response(sample_result)` to build a
+    [`TokensWithLogprobs`](https://tinker-docs.thinkingmachines.ai/cookbook/api-reference/completers/tokenswithlogprobs/)
+    from a single-sequence `tinker.SampleResponse` while preserving `sequence_id` and
+    `prompt_cache_hit_tokens` for provenance and cost accounting.
+Changes:
+  - >-
+    [`rl.train.Config`](https://tinker-docs.thinkingmachines.ai/cookbook/api-reference/rl/config/)
+    now resolves an unset `renderer_name` from `dataset_builder.get_renderer_name()` (which
+    defaults to `dataset_builder.renderer_name`), so callers no longer need to pass the renderer
+    name twice for checkpoint metadata, compatibility warnings, and resume checks. Override
+    `get_renderer_name()` on custom
+    [`RLDatasetBuilder`](https://tinker-docs.thinkingmachines.ai/cookbook/api-reference/rl/rldatasetbuilder/)
+    subclasses that store the renderer name under another field. Setting different renderer names
+    on `Config` and `dataset_builder` now raises `ConfigurationError`; match them or omit
+    `Config.renderer_name`.
+  - >-
+    RL training now records per-trajectory rollout errors whenever any builder uses an
+    error-tolerant strategy, even when `catch_group_errors` is `False`.
+Fixed:
+  - >-
+    Prevents constant-reward groups dropped by `remove_constant_reward_groups=True` in async and
+    streaming-minibatch RL training from incrementing `rollout_errors/groups_skipped` or losing
+    their recorded trajectory errors. This changes `rollout_errors/*` metrics when constant-reward
+    filtering is enabled.
+Deprecations:
+  - >-
+    `rl.train.Config.rollout_error_tolerance`, `Config.termination`,
+    `Config.effective_rollout_strategy()`, and `Config.effective_termination()` are deprecated and
+    will be removed in `0.9.0`. Configure `rollout_strategy()` and `termination_policy()` on each
+    [`EnvGroupBuilder`](https://tinker-docs.thinkingmachines.ai/cookbook/api-reference/rl/envgroupbuilder/)
+    (or via `with_rollout_settings()`) and set `Config.catch_group_errors` instead.
+  - >-
+    The `strategy` and `termination` parameters of `do_group_rollout()` and
+    `do_group_rollout_and_filter_constant_reward()`, and the `strategy` parameter of
+    `RLTestSetEvaluator`, are deprecated and will be removed in `0.9.0`. Configure them on each
+    [`EnvGroupBuilder`](https://tinker-docs.thinkingmachines.ai/cookbook/api-reference/rl/envgroupbuilder/)
+    and pass `catch_group_errors` instead. Passing them with a non-`EnvGroupBuilder` `RolloutLoop`
+    raises `TypeError`.
+  - >-
+    `rl.metric_util.dataset_to_env_group_builders()` is deprecated and will be removed in `0.9.0`.
+    Use `dataset_to_rollout_loops()` instead.
+Breaking changes:
+  - >-
+    Direct callers of `rl.train.do_sync_training()`,
+    `rl.train.do_sync_training_with_stream_minibatch()`, and `rl.train.do_async_training()` must
+    pass `catch_group_errors` instead of `strategy`. Configure rollout strategies on each
+    [`EnvGroupBuilder`](https://tinker-docs.thinkingmachines.ai/cookbook/api-reference/rl/envgroupbuilder/)
+    or wrap the dataset with `with_default_rollout_settings()`.
+  - >-
+    `WrappedTrajectoryGroup.env_group_builder` is renamed to `rollout_loop`, and
+    `RLTestSetEvaluator` now exposes `rollout_loops_P` and `catch_group_errors` instead of
+    `env_group_builders_P` and `strategy`. Keyword callers of `do_group_rollout()` and
+    `do_group_rollout_and_filter_constant_reward()` must rename `env_group_builder=` to
+    `rollout_loop=`, and keyword callers of `prepare_minibatch()` and
+    `do_train_step_and_get_sampling_client()` (in `rl.train` and `distillation.train_on_policy`)
+    must rename `env_group_builders_P=` to `rollout_loops_P=`; positional calls still work
+    unchanged.
+Dependencies: []

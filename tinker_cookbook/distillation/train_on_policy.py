@@ -39,13 +39,14 @@ from tinker_cookbook.rl.train import (
     train_step,
 )
 from tinker_cookbook.rl.types import (
-    EnvGroupBuilder,
+    RolloutLoop,
     TrajectoryGroup,
 )
 from tinker_cookbook.tokenizer_utils import Tokenizer, get_tokenizer
 from tinker_cookbook.utils import ml_log, trace
 from tinker_cookbook.utils.git_rev import recipe_user_metadata
 from tinker_cookbook.utils.misc_utils import iteration_dir, safezip
+from tinker_cookbook.utils.session_naming import resolve_session_display_name
 
 logger = logging.getLogger(__name__)
 
@@ -79,7 +80,7 @@ async def incorporate_kl_penalty(
     # Each datum uses its corresponding teacher sampling client
     teacher_logprobs_D = await asyncio.gather(
         *[
-            teacher_client.compute_logprobs_async(sequence_input)
+            teacher_client.compute_logprobs(sequence_input).coroutine()
             for teacher_client, sequence_input in zip(teacher_clients_D, full_sequence_inputs_D)
         ]
     )
@@ -157,6 +158,8 @@ class Config:
 
     wandb_project: str | None = None
     wandb_name: str | None = None
+    # Display name for the Tinker session; defaults to wandb_name when set.
+    session_name: str | None = None
 
     log_path: str = chz.field(munger=lambda _, s: str(Path(s).expanduser()))
     base_url: str | None = None
@@ -173,7 +176,7 @@ class Config:
 
 @trace.scope
 async def prepare_minibatch(
-    env_group_builders_P: Sequence[EnvGroupBuilder],
+    rollout_loops_P: Sequence[RolloutLoop],
     trajectory_groups_P: list[TrajectoryGroup],
     tokenizer: Tokenizer,
     dataset_indices_P: list[int],
@@ -185,7 +188,7 @@ async def prepare_minibatch(
 
     # Compute trajectory metrics
     metrics = {}
-    taglist_P = [env_group_builder.logging_tags() for env_group_builder in env_group_builders_P]
+    taglist_P = [rollout_loop.logging_tags() for rollout_loop in rollout_loops_P]
     metrics.update(compute_trajectory_metrics(trajectory_groups_P, taglist_P))
 
     # Assemble training data
@@ -234,7 +237,7 @@ async def do_train_step_and_get_sampling_client(
     checkpoint_mgr: checkpoint_utils.CheckpointManager,
     service_client: tinker.ServiceClient,
     tokenizer: Tokenizer,
-    env_group_builders_P: Sequence[EnvGroupBuilder],
+    rollout_loops_P: Sequence[RolloutLoop],
     trajectory_groups_P: list[TrajectoryGroup],
     dataset_indices_P: list[int],
     teacher_clients: list[tinker.SamplingClient],
@@ -244,7 +247,7 @@ async def do_train_step_and_get_sampling_client(
 
     metrics = {}
     data_D, prepare_minibatch_metrics = await prepare_minibatch(
-        env_group_builders_P,
+        rollout_loops_P,
         trajectory_groups_P,
         tokenizer,
         dataset_indices_P,
@@ -319,7 +322,7 @@ async def do_sync_training(
                         metrics.update({f"test/{k}": v for k, v in eval_metrics.items()})
 
             # Get batch and sample trajectories
-            env_group_builders_P, dataset_indices_P = dataset.get_batch(i_batch)
+            rollout_loops_P, dataset_indices_P = dataset.get_batch(i_batch)
             async with trace.scope_span("sample"):
                 trajectory_groups_P = await asyncio.gather(
                     *[
@@ -333,7 +336,7 @@ async def do_sync_training(
                             ),
                             name=f"sample_task_{i}",
                         )
-                        for i, builder in enumerate(env_group_builders_P)
+                        for i, builder in enumerate(rollout_loops_P)
                     ],
                 )
             trajectory_groups_P = [
@@ -350,7 +353,7 @@ async def do_sync_training(
                 checkpoint_mgr,
                 service_client,
                 tokenizer,
-                env_group_builders_P,
+                rollout_loops_P,
                 trajectory_groups_P,
                 dataset_indices_P,
                 teacher_clients,
@@ -402,9 +405,16 @@ async def main(
     else:
         start_batch = 0
 
+    session_display_name = resolve_session_display_name(
+        session_name=config.session_name,
+        wandb_name=config.wandb_name,
+    )
+    if session_display_name is not None:
+        logger.info(f"Tinker session display name: {session_display_name}")
     service_client = tinker.ServiceClient(
         base_url=config.base_url,
         user_metadata=recipe_user_metadata(config.recipe_name),
+        display_name=session_display_name,
     )
     user_metadata: dict[str, str] = {}
     if wandb_link := ml_logger.get_logger_url():
@@ -417,10 +427,8 @@ async def main(
         await checkpoint_utils.check_renderer_name_for_checkpoint_async(
             service_client, resume_info.state_path, config.renderer_name
         )
-        training_client = (
-            await service_client.create_training_client_from_state_with_optimizer_async(
-                resume_info.state_path, user_metadata=user_metadata
-            )
+        training_client = await service_client.create_training_client_from_state_with_optimizer(
+            resume_info.state_path, user_metadata=user_metadata
         )
         logger.info(f"Resumed training from {resume_info.state_path}")
     elif config.load_checkpoint_path:
@@ -428,12 +436,12 @@ async def main(
         await checkpoint_utils.check_renderer_name_for_checkpoint_async(
             service_client, config.load_checkpoint_path, config.renderer_name
         )
-        training_client = await service_client.create_training_client_from_state_async(
+        training_client = await service_client.create_training_client_from_state(
             config.load_checkpoint_path, user_metadata=user_metadata
         )
         logger.info(f"Loaded weights from {config.load_checkpoint_path}")
     else:
-        training_client = await service_client.create_lora_training_client_async(
+        training_client = await service_client.create_lora_training_client(
             config.model_name, rank=config.lora_rank, user_metadata=user_metadata
         )
 
@@ -457,13 +465,15 @@ async def main(
 
         # Create teacher sampling client
         teacher_config = dataset_config.teacher_config
-        teacher_client = service_client.create_sampling_client(base_model=teacher_config.base_model)
+        teacher_client = service_client.create_sampling_client(
+            base_model=teacher_config.base_model
+        ).result()
         # Load teacher checkpoint if specified
         if teacher_config.load_checkpoint_path is not None:
             teacher_client = service_client.create_sampling_client(
                 base_model=teacher_config.base_model,
                 model_path=teacher_config.load_checkpoint_path,
-            )
+            ).result()
         teacher_clients.append(teacher_client)
         logger.info(
             f"Created teacher sampling client for {teacher_config.base_model} "

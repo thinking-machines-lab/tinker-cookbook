@@ -7,7 +7,7 @@ Evals and other code should use the appropriate interface.
 """
 
 from dataclasses import dataclass
-from typing import TypeAlias
+from typing import Self, TypeAlias
 
 import tinker
 
@@ -25,12 +25,41 @@ class TokensWithLogprobs:
     tokens: list[int]
     maybe_logprobs: list[float] | None
     stop_reason: tinker.StopReason = "stop"
+    # Tinker's id for the sampled sequence, used for provenance; None if the completer has none.
+    # https://tinker-docs.thinkingmachines.ai/tinker/datum/#provenance
+    sequence_id: str | None = None
+    # Prompt tokens billed as prefix-cache hits for this sample (SampleResponse.prompt_cache_hit_tokens).
+    prompt_cache_hit_tokens: int = 0
 
     @property
     def logprobs(self) -> list[float]:
         if self.maybe_logprobs is None:
             raise ValueError("Logprobs are not available")
         return self.maybe_logprobs
+
+    @classmethod
+    def from_sample_response(cls, sample_result: tinker.SampleResponse) -> Self:
+        """Convert a single-sequence ``tinker.SampleResponse`` into ``TokensWithLogprobs``.
+
+        Copies tokens, logprobs, stop reason, ``sequence_id`` (for datum
+        provenance), and ``prompt_cache_hit_tokens`` (for prefix-cache and
+        cost accounting).
+        """
+        if len(sample_result.sequences) != 1:
+            raise ValueError(
+                f"Expected a single sampled sequence, got {len(sample_result.sequences)}"
+            )
+        sampled_seq = sample_result.sequences[0]
+        if sampled_seq.logprobs is None:
+            raise ValueError("Sampled sequence has no logprobs")
+
+        return cls(
+            tokens=sampled_seq.tokens,
+            maybe_logprobs=sampled_seq.logprobs,
+            stop_reason=sampled_seq.stop_reason,
+            sequence_id=sampled_seq.sequence_id,
+            prompt_cache_hit_tokens=sample_result.prompt_cache_hit_tokens,
+        )
 
 
 class TokenCompleter:
@@ -136,7 +165,7 @@ class TinkerTokenCompleter(TokenCompleter):
                 )
 
         # Sample from the model
-        sample_result = await self.sampling_client.sample_async(
+        sample_result = await self.sampling_client.sample(
             prompt=model_input,
             num_samples=1,
             sampling_params=tinker.SamplingParams(
@@ -146,15 +175,7 @@ class TinkerTokenCompleter(TokenCompleter):
             ),
         )
 
-        # Extract tokens, logprobs, and stop_reason from the first (and only) sample
-        sampled_seq = sample_result.sequences[0]
-        assert sampled_seq.logprobs is not None
-
-        return TokensWithLogprobs(
-            tokens=sampled_seq.tokens,
-            maybe_logprobs=sampled_seq.logprobs,
-            stop_reason=sampled_seq.stop_reason,
-        )
+        return TokensWithLogprobs.from_sample_response(sample_result)
 
 
 class TinkerMessageCompleter(MessageCompleter):
@@ -201,7 +222,7 @@ class TinkerMessageCompleter(MessageCompleter):
         model_input = self.renderer.build_generation_prompt(messages)
 
         # Sample from the model
-        response = await self.sampling_client.sample_async(
+        response = await self.sampling_client.sample(
             model_input,
             num_samples=1,
             sampling_params=tinker.SamplingParams(

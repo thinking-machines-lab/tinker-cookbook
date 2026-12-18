@@ -19,6 +19,7 @@ import tinker
 from tinker_cookbook.completers import TokenCompleter, TokensWithLogprobs
 from tinker_cookbook.renderers.base import Message
 from tinker_cookbook.rl.rollout_limits import TerminationRewardPolicy
+from tinker_cookbook.rl.rollout_settings import with_rollout_settings
 from tinker_cookbook.rl.rollout_strategy import RolloutResult, RolloutStrategy
 from tinker_cookbook.rl.rollouts import do_group_rollout
 from tinker_cookbook.rl.types import (
@@ -123,10 +124,10 @@ def _run_group(
     builder = _CountingGraderBuilder(rewards, delay_seconds=delay_seconds)
     group = asyncio.run(
         do_group_rollout(
-            builder,
+            with_rollout_settings(
+                builder, strategy=_PrebuiltStrategy(trajectories), termination=termination
+            ),
             _UnusedPolicy(),
-            strategy=_PrebuiltStrategy(trajectories),
-            termination=termination,
         )
     )
     return group, builder
@@ -334,18 +335,13 @@ class TestGraderMessageScope:
 
 
 class TestTrainerWiring:
-    """train.Config.termination must reach every group-rollout call in train.py."""
+    """Termination policies reach rollouts through the builders, not per-call arguments."""
 
-    def test_config_accepts_termination_policy(self):
-        from tinker_cookbook.rl import train
-
-        assert "termination" in dir(train.Config)
-
-    def test_all_train_call_sites_thread_termination(self):
-        """Every do_group_rollout_and_filter_constant_reward call in train.py
-        passes termination=config.termination, so a configured policy (e.g.
-        agentic().termination) is live in all execution modes (sync, async
-        off-policy, stream-minibatch)."""
+    def test_train_call_sites_pass_no_per_call_rollout_settings(self):
+        """No do_group_rollout_and_filter_constant_reward call in train.py passes
+        the deprecated strategy / termination overrides: in every execution mode
+        (sync, async off-policy, stream-minibatch) the builders carry them, and
+        main() fills the model defaults in once."""
         import ast
         import inspect
 
@@ -370,7 +366,5 @@ class TestTrainerWiring:
         assert calls, "expected at least one group-rollout call site in train.py"
         for call in calls:
             kwarg_names = {kw.arg for kw in call.keywords}
-            assert "termination" in kwarg_names, (
-                f"train.py line {call.lineno}: do_group_rollout_and_filter_constant_reward "
-                "call is missing termination=config.termination"
-            )
+            assert "catch_group_errors" in kwarg_names, f"train.py line {call.lineno}"
+            assert not {"strategy", "termination"} & kwarg_names, f"train.py line {call.lineno}"

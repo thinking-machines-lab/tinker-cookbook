@@ -267,11 +267,12 @@ class TerminationRewardPolicy:
     preserved — unlike a flat truncation penalty, which erases the grader's
     signal entirely.
 
+    An env group builder returns its policy from
+    :meth:`~tinker_cookbook.rl.types.EnvGroupBuilder.termination_policy`.
     Applied in :func:`~tinker_cookbook.rl.rollouts.do_group_rollout` after
     ``compute_group_rewards``, keyed off ``Trajectory.stop_reason``.  Only
     trajectories that carry a stop reason are affected; with no policy
-    configured (``None``, the default everywhere), rewards flow through
-    untouched.
+    (``None``), rewards flow through untouched.
 
     Grader-facing knobs (``grader_timeout_seconds``,
     ``pass_all_messages_to_grader``) take effect where grading actually runs:

@@ -3,7 +3,13 @@ from pathlib import Path
 
 import chz
 
-from tinker_cookbook.recipes.harbor_rl.eval import EvalConfig, TaskResult, run_eval
+from tinker_cookbook import cli_utils
+from tinker_cookbook.recipes.harbor_rl.eval import (
+    EvalConfig,
+    TaskResult,
+    print_summary,
+    run_eval,
+)
 from tinker_cookbook.recipes.harbor_rl.harbor_env import (
     default_sandbox_factory,
     load_harbor_tasks,
@@ -20,7 +26,7 @@ class CLIConfig:
     model_name: str = "moonshotai/Kimi-K2.6"
     checkpoint_url: str | None = None
     benchmarks: str = "terminal_bench"
-    output_path: str = "/tmp/tinker-full-reruns/harbor_eval"
+    output_path: str = cli_utils.runs_path("harbor_eval")
 
     max_turns: int = 200
     max_tokens: int = 8192
@@ -42,19 +48,6 @@ def parse_benchmarks(benchmarks: str) -> list[str]:
     if not names:
         raise ValueError("At least one benchmark must be specified")
     return names
-
-
-def print_summary(benchmark: str, results: list[TaskResult]) -> None:
-    total = len(results)
-    passed = sum(1 for result in results if result.error is None and result.reward > 0)
-    errored = sum(1 for result in results if result.error is not None)
-    failed = total - passed - errored
-    pass_rate = passed / total if total else 0.0
-    summary = (
-        f"{benchmark}: total={total} pass={passed} fail={failed} "
-        f"error={errored} pass_rate={pass_rate:.1%}"
-    )
-    print(summary)
 
 
 async def run_benchmark(cli_config: CLIConfig, benchmark: str) -> list[TaskResult]:

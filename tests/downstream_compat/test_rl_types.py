@@ -18,6 +18,7 @@ from tinker_cookbook.rl.types import (
     Observation,
     RLDataset,
     RLDatasetBuilder,
+    RolloutLoop,
     StepResult,
     Trajectory,
     TrajectoryGroup,
@@ -197,6 +198,52 @@ class TestEnvGroupBuilder:
 
         assert hasattr(EnvGroupBuilder, "logging_tags")
         assert_params(EnvGroupBuilder.logging_tags, [])
+
+    def test_rollout_settings_signatures(self):
+        from tests.downstream_compat.sig_helpers import assert_params
+
+        assert_params(EnvGroupBuilder.rollout_strategy, [])
+        assert_params(EnvGroupBuilder.termination_policy, [])
+        assert EnvGroupBuilder.__abstractmethods__ == frozenset({"make_envs"})
+
+
+# ---------------------------------------------------------------------------
+# RolloutLoop
+# ---------------------------------------------------------------------------
+
+
+class TestRolloutLoop:
+    def test_is_abstract(self):
+        assert inspect.isabstract(RolloutLoop)
+
+    def test_is_parent_of_env_group_builder(self):
+        assert issubclass(EnvGroupBuilder, RolloutLoop)
+        assert not issubclass(RolloutLoop, EnvGroupBuilder)
+
+    def test_run_is_the_only_abstract_method(self):
+        assert RolloutLoop.__abstractmethods__ == frozenset({"run"})
+        assert EnvGroupBuilder.__abstractmethods__ == frozenset({"make_envs"})
+
+    def test_run_signature(self):
+        from tests.downstream_compat.sig_helpers import assert_params
+
+        assert hasattr(RolloutLoop, "run")
+        assert inspect.iscoroutinefunction(RolloutLoop.run)
+        assert_params(RolloutLoop.run, ["policy"])
+        assert_params(EnvGroupBuilder.run, ["policy"])
+
+    def test_cleanup_signature(self):
+        from tests.downstream_compat.sig_helpers import assert_params
+
+        assert hasattr(RolloutLoop, "cleanup")
+        assert inspect.iscoroutinefunction(RolloutLoop.cleanup)
+        assert_params(RolloutLoop.cleanup, [])
+
+    def test_logging_tags_signature(self):
+        from tests.downstream_compat.sig_helpers import assert_params
+
+        assert hasattr(RolloutLoop, "logging_tags")
+        assert_params(RolloutLoop.logging_tags, [])
 
 
 # ---------------------------------------------------------------------------

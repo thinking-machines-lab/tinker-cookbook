@@ -1,0 +1,22 @@
+New:
+  - >-
+    Pass a `tinker://<run_id>/sampler_weights/<name>` path, as returned by
+    `TrainingClient.save_weights_for_sampler()`, to
+    [`weights.download()`](https://tinker-docs.thinkingmachines.ai/cookbook/api-reference/weights/download/).
+    It now downloads sampler checkpoints the same way it downloads `weights/` checkpoints. Before,
+    it raised `WeightsDownloadError`.
+Changes:
+  - >-
+    Benchmark evals default to 65,536 max tokens, a 65,536-token context window, and a 1,800-second
+    timeout for `thinkingmachines/Inkling-2-Mini:peft:65536:free`.
+  - >-
+    The `on_policy_multi_teacher` distillation recipe uses `Qwen/Qwen3.8-27B` as the DeepMath
+    teacher by default, instead of `Qwen/Qwen3.6-27B`.
+Fixed:
+  - >-
+    Prevents the GSM8K eval from scoring an exponent as the answer. A response containing `c**2`
+    and ending with `40` was scored as `2` instead of `40`. This changes GSM8K scores for
+    responses that contain exponents.
+Deprecations: []
+Breaking changes: []
+Dependencies: []

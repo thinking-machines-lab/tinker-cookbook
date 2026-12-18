@@ -6,7 +6,6 @@ import chz
 
 from tinker_cookbook import checkpoint_utils, cli_utils
 from tinker_cookbook.recipes.code_rl.code_env import DeepcoderDatasetBuilder
-from tinker_cookbook.rl.rollout_strategy import RetryOnFailure
 from tinker_cookbook.rl.train import AsyncConfig, Config, main
 from tinker_cookbook.sandbox import SandboxBackend
 
@@ -39,6 +38,9 @@ class CLIConfig:
     log_path: str | None = None
     wandb_project: str | None = None
     wandb_name: str | None = None
+    # Display name for the Tinker session; defaults to wandb_name, or the
+    # generated run name when wandb_name is unset.
+    session_name: str | None = None
     compute_post_kl: bool = False
     eval_every: int = 20
     save_every: int = 20
@@ -48,7 +50,9 @@ class CLIConfig:
 
     behavior_if_log_dir_exists: cli_utils.LogdirBehavior = "ask"
 
-    # Async rollout configuration
+    # Setting this enables async training; see AsyncConfig.sampling_steps_ahead.
+    sampling_steps_ahead: int | None = None
+    # Deprecated; use sampling_steps_ahead.
     max_steps_off_policy: int | None = None
 
     # Code execution sandbox configuration
@@ -81,7 +85,7 @@ async def cli_main(cli_config: CLIConfig) -> None:
     if cli_config.log_path is not None:
         log_path = cli_config.log_path
     else:
-        log_path = f"/tmp/tinker-examples/code_rl/{run_name}"
+        log_path = cli_utils.runs_path("code_rl", run_name)
 
     wandb_name = cli_config.wandb_name or run_name
 
@@ -93,6 +97,7 @@ async def cli_main(cli_config: CLIConfig) -> None:
         seed=cli_config.seed,
         sandbox_backend=cli_config.sandbox_backend,
         max_generation_tokens=cli_config.max_tokens,
+        rollout_max_retries=cli_config.rollout_max_retries,
     )
 
     config = Config(
@@ -105,6 +110,7 @@ async def cli_main(cli_config: CLIConfig) -> None:
         max_tokens=cli_config.max_tokens,
         wandb_project=cli_config.wandb_project,
         wandb_name=wandb_name,
+        session_name=cli_config.session_name or wandb_name,
         log_path=log_path,
         base_url=cli_config.base_url,
         load_checkpoint_path=cli_config.load_checkpoint_path,
@@ -114,15 +120,15 @@ async def cli_main(cli_config: CLIConfig) -> None:
         eval_every=cli_config.eval_every,
         save_every=cli_config.save_every,
         async_config=AsyncConfig(
+            sampling_steps_ahead=cli_config.sampling_steps_ahead,
             max_steps_off_policy=cli_config.max_steps_off_policy,
             groups_per_batch=cli_config.groups_per_batch,
         )
-        if cli_config.max_steps_off_policy is not None
+        if cli_config.sampling_steps_ahead is not None
+        or cli_config.max_steps_off_policy is not None
         else None,
         max_steps=cli_config.max_steps,
-        rollout_error_tolerance=RetryOnFailure(max_retries=cli_config.rollout_max_retries)
-        if cli_config.rollout_max_retries is not None
-        else False,
+        catch_group_errors=cli_config.rollout_max_retries is not None,
     )
 
     cli_utils.check_log_dir(log_path, behavior_if_exists=cli_config.behavior_if_log_dir_exists)

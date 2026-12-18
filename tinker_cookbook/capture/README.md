@@ -70,10 +70,11 @@ see the fork-vs-spawn notes under Limitations. Without the store daemon, wire th
 directly:
 
 ```python
+from tinker_cookbook import cli_utils
 from tinker_cookbook.capture import CaptureExporter, JsonlFileSink, capture, instrument_tinker, uninstrument_tinker
 from tinker_cookbook.stores.storage import LocalStorage
 
-exporter = CaptureExporter(JsonlFileSink(LocalStorage("/tmp/my-run")))
+exporter = CaptureExporter(JsonlFileSink(LocalStorage(cli_utils.runs_path("my-run"))))
 instrument_tinker(exporter)
 
 with capture(run_id="my-run"):
@@ -94,7 +95,7 @@ Add finer-grained coordinates anywhere below:
 from tinker_cookbook.capture import capture
 
 with capture(iteration=i, group_idx=g, traj_idx=t):
-    await sampling_client.sample_async(...)
+    await sampling_client.sample(...)
 ```
 
 ## Design principles
