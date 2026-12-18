@@ -242,7 +242,9 @@ def is_task_complete(text: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def get_sandbox_factory(config, *, packages: list[str] | None = None) -> object:
+def get_sandbox_factory(
+    config, *, packages: list[str] | None = None, block_network: bool = False
+) -> object:
     """Get a sandbox factory from config, falling back to Modal.
 
     If ``config.sandbox_factory`` is set, returns it directly — the user
@@ -256,6 +258,9 @@ def get_sandbox_factory(config, *, packages: list[str] | None = None) -> object:
         packages: Optional apt packages to install in the sandbox image.
             Only applies when using the default Modal backend. For example,
             ``["git", "python3-pip"]`` for SWE-bench.
+        block_network: Create the default Modal sandbox with network access
+            blocked. Only applies to the default Modal backend; a custom
+            ``config.sandbox_factory`` is returned unchanged.
 
     Returns:
         An async callable that creates a new sandbox on each call.
@@ -273,7 +278,7 @@ def get_sandbox_factory(config, *, packages: list[str] | None = None) -> object:
             image = image.apt_install(*packages)
 
         async def _modal_factory():
-            return await ModalSandbox.create(image=image, timeout=1800)
+            return await ModalSandbox.create(image=image, timeout=1800, block_network=block_network)
 
         return _modal_factory
     except ImportError:
