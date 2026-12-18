@@ -199,7 +199,7 @@ def _(mo):
 
 
 @app.cell
-async def _(
+async def train(
     TensorData,
     adam_params,
     extract_gsm8k_answer,
@@ -264,6 +264,8 @@ async def _(
             logprobs_G_T: list[list[float]] = []
 
             for sequence in sample_result.sequences:
+                if not sequence.tokens:
+                    raise ValueError("Expected at least one token per completion")
                 tokens_G_T.append(sequence.tokens)
                 logprobs_G_T.append(sequence.logprobs)
                 parsed_message, _ = renderer.parse_response(sequence.tokens)
@@ -284,7 +286,11 @@ async def _(
             # Build a Datum for each completion
             ob_len = prompt.length - 1
             for tokens, logprobs, advantage in zip(tokens_G_T, logprobs_G_T, advantages_G):
-                model_input = prompt.append(tinker.EncodedTextChunk(tokens=tokens[:-1]))
+                # A lone EOS is still a target. The prompt already predicts it,
+                # so there's no input chunk to append.
+                model_input = prompt
+                if len(tokens) > 1:
+                    model_input = prompt.append(tinker.EncodedTextChunk(tokens=tokens[:-1]))
                 target_tokens = [0] * ob_len + tokens
                 padded_logprobs = [0.0] * ob_len + logprobs
                 padded_advantages = [0.0] * ob_len + [advantage] * (model_input.length - ob_len)
