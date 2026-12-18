@@ -104,8 +104,8 @@ def _check_math_equal(extracted: str, expected: str) -> bool:
         from sympy import N, simplify
         from sympy.parsing.latex import parse_latex
 
-        parsed_ext = parse_latex(ext_norm)
-        parsed_exp = parse_latex(exp_norm)
+        parsed_ext = parse_latex(ext_norm, strict=True)
+        parsed_exp = parse_latex(exp_norm, strict=True)
         if parsed_ext is None or parsed_exp is None:
             return False
 

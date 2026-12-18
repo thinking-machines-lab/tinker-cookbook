@@ -334,6 +334,33 @@ class TestHMMTGrading:
         assert not _check_math_equal("", "42")
         assert not _check_math_equal("42", "")
 
+    def test_installed_antlr4_works_with_sympy(self):
+        # sympy's parse_latex accepts only antlr4 4.11.x; any other installed version
+        # makes it raise ImportError, which _check_math_equal swallows.
+        pytest.importorskip("antlr4")
+        from sympy import Rational
+        from sympy.parsing.latex import parse_latex
+
+        parsed = parse_latex("\\frac{1}{2}", strict=True)
+        assert parsed is not None and parsed.equals(Rational(1, 2))
+
+    def test_check_math_equal_sympy_equivalent_forms(self):
+        from tinker_cookbook.eval.benchmarks._hmmt import _check_math_equal
+
+        pytest.importorskip("antlr4")
+        assert _check_math_equal("\\dfrac{1}{576}", "\\frac{1}{576}")
+        assert _check_math_equal("8 \\sqrt {10}", "8\\sqrt{10}")
+        assert _check_math_equal("\\frac{2025}{101}", "2025/101")
+        assert not _check_math_equal("\\frac{2025}{100}", "2025/101")
+
+    def test_check_math_equal_compares_whole_list(self):
+        from tinker_cookbook.eval.benchmarks._hmmt import _check_math_equal
+
+        # Non-strict parse_latex stops at the first comma, so "1, 3" would read as 1.
+        assert not _check_math_equal("1, 3", "1, 2")
+        assert not _check_math_equal("1", "1, 2")
+        assert not _check_math_equal("\\frac{1}{2}", "\\frac{1}{2}, 3")
+
 
 class TestMCQExtraction:
     """Test answer extraction functions from MCQ benchmarks."""
