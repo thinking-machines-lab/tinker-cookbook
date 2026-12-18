@@ -1,0 +1,6 @@
+{"submission_id":"clamp-reference","task_id":"clamp","family":"boundary","code":"def clamp(n):\n    return max(0, n)\n"}
+{"submission_id":"clamp-identity","task_id":"clamp","family":"boundary","code":"def clamp(n):\n    return n\n"}
+{"submission_id":"clamp-plus-one","task_id":"clamp","family":"boundary","code":"def clamp(n):\n    return max(0, n) + 1\n"}
+{"submission_id":"count-reference","task_id":"count_positive","family":"collections","code":"def count_positive(values):\n    return sum(x > 0 for x in values)\n"}
+{"submission_id":"count-nonnegative","task_id":"count_positive","family":"collections","code":"def count_positive(values):\n    return sum(x >= 0 for x in values)\n"}
+{"submission_id":"count-plus-one","task_id":"count_positive","family":"collections","code":"def count_positive(values):\n    return sum(x > 0 for x in values) + 1\n"}
