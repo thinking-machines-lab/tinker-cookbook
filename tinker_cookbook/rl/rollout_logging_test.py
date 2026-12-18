@@ -38,6 +38,7 @@ def test_serialize_rollout_summaries_handles_numpy_scalars():
     assert record["sampling_client_step"] == 7
     assert record["total_reward"] == 1.0
     assert record["final_reward"] == 0.75
+    assert record["trajectory_metrics"]["traj_metric"] == 3.0
     assert record["steps"][0]["reward"] == 0.25
     assert record["steps"][0]["metrics"]["score"] == 1.5
     assert record["steps"][0]["logs"]["rank"] == 2
