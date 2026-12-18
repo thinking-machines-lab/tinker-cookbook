@@ -2,12 +2,15 @@
 
 import runpy
 from pathlib import Path
+from typing import Literal
 from unittest.mock import AsyncMock, Mock
 
 import datasets
 import numpy as np
 import pytest
 import tinker
+
+Example = Literal["stable_reinforce", "gspo", "tutorial"]
 
 
 def _sequence(name: str, tokens: list[int], logprobs: list[float]) -> tinker.SampledSequence:
@@ -20,7 +23,7 @@ def _sequence(name: str, tokens: list[int], logprobs: list[float]) -> tinker.Sam
 
 
 async def _run_group(
-    example: str, first: tinker.SampledSequence, monkeypatch: pytest.MonkeyPatch
+    example: Example, first: tinker.SampledSequence, monkeypatch: pytest.MonkeyPatch
 ) -> list[tinker.Datum]:
     response = tinker.SampleResponse(
         sequences=[first, _sequence("correct", [4, 5, 6], [-0.25, -0.5, -1.0])]
@@ -37,7 +40,7 @@ async def _run_group(
     sampler = Mock()
     service = Mock()
     monkeypatch.setattr(tinker, "ServiceClient", Mock(return_value=service))
-    if example == "recipe":
+    if example != "tutorial":
         pytest.importorskip("pylatexenc")
         from tinker_cookbook.recipes import rl_loop
 
@@ -52,7 +55,7 @@ async def _run_group(
         monkeypatch.setattr(
             datasets, "load_dataset", lambda *_: datasets.DatasetDict({"train": rows})
         )
-        rl_loop.main(rl_loop.Config(batch_size=1, group_size=2))
+        rl_loop.main(rl_loop.Config(batch_size=1, group_size=2, loss_fn=example))
     else:
         pytest.importorskip("marimo")
         notebook = Path(__file__).resolve().parents[2] / "tutorials/104_first_rl.py"
@@ -75,8 +78,8 @@ async def _run_group(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("example", ["recipe", "tutorial"])
-async def test_single_token_in_mixed_group(example: str, monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize("example", ["stable_reinforce", "gspo", "tutorial"])
+async def test_single_token_in_mixed_group(example: Example, monkeypatch: pytest.MonkeyPatch):
     short, long = await _run_group(example, _sequence("eos", [6], [-2.0]), monkeypatch)
 
     # Inspect physical chunks: flattening alone would hide an empty final chunk.
@@ -88,7 +91,10 @@ async def test_single_token_in_mixed_group(example: str, monkeypatch: pytest.Mon
     assert long.loss_fn_inputs["target_tokens"].data == [0, 0, 4, 5, 6]
     assert long.loss_fn_inputs["logprobs"].data == [0, 0, -0.25, -0.5, -1.0]
     assert long.loss_fn_inputs["advantages"].data == [0, 0, 0.5, 0.5, 0.5]
-    if example == "recipe":
+    if example == "gspo":
+        assert short.loss_fn_inputs["sequence_ratio_mask"].data == [0, 0, 1]
+        assert long.loss_fn_inputs["sequence_ratio_mask"].data == [0, 0, 1, 1, 1]
+    elif example == "stable_reinforce":
         assert short.loss_fn_input_spans == [
             tinker.PromptProvenanceSpan(sequence_id="eos", offset=1, length=2),
             tinker.SampledProvenanceSpan(sequence_id="eos", length=1),
@@ -96,8 +102,8 @@ async def test_single_token_in_mixed_group(example: str, monkeypatch: pytest.Mon
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("example", ["recipe", "tutorial"])
-async def test_empty_completion_rejected(example: str, monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize("example", ["stable_reinforce", "tutorial"])
+async def test_empty_completion_rejected(example: Example, monkeypatch: pytest.MonkeyPatch):
     with pytest.raises(BaseException) as exc:
         await _run_group(example, _sequence("empty", [], []), monkeypatch)
     # Marimo wraps cell errors in a direct subclass of BaseException.
