@@ -34,7 +34,12 @@ from tinker_cookbook.renderers.base import (
     UnparsedToolCall,
 )
 from tinker_cookbook.rl.message_env import EnvFromMessageEnv, MessageEnv, MessageStepResult
-from tinker_cookbook.rl.rollout_limits import ParseErrorPolicy, RolloutLimits
+from tinker_cookbook.rl.rollout_limits import (
+    ParseErrorPolicy,
+    RolloutLimits,
+    TerminationRewardPolicy,
+)
+from tinker_cookbook.rl.rollout_presets import RolloutConfig
 from tinker_cookbook.rl.rollout_runner import (
     TRUNCATION_METRIC_KEY,
     RolloutHooks,
@@ -658,6 +663,39 @@ class _NonSuspendingEnv(Env):
 
 
 class TestTimeouts:
+    def test_grader_timeout_propagates_with_rollout_deadline(self):
+        class BlockingReward(RecordingReward):
+            async def __call__(self, history: list[Message]) -> tuple[float, dict[str, float]]:
+                await asyncio.Event().wait()
+                return await super().__call__(history)
+
+        renderer = ScriptedRenderer(
+            parse_results=[(_final_message(), ParseTermination.STOP_SEQUENCE)]
+        )
+        config = RolloutConfig(
+            limits=RolloutLimits(rollout_timeout_seconds=30.0),
+            termination=TerminationRewardPolicy(grader_timeout_seconds=0.01),
+        )
+        env = _build_env(renderer, reward_fn=BlockingReward(), rollout_config=config)
+        policy = RecordingCompleter([_tokens([1])])
+
+        with pytest.raises(TimeoutError):
+            _run(run_rollout(policy, env, config=config))
+
+    def test_policy_timeout_preserves_original_error(self):
+        class TimingOutPolicy(RecordingCompleter):
+            async def __call__(
+                self, model_input: tinker.ModelInput, stop: Any, *, max_tokens: int | None = None
+            ) -> TokensWithLogprobs:
+                raise TimeoutError("sampling transport timed out")
+
+        env = _build_env(ScriptedRenderer(parse_results=[]))
+        policy = TimingOutPolicy([])
+        limits = RolloutLimits(rollout_timeout_seconds=30.0, sampling_turn_timeout_seconds=10.0)
+
+        with pytest.raises(TimeoutError, match="sampling transport timed out"):
+            _run(run_rollout(policy, env, limits=limits))
+
     def test_whole_rollout_timeout_returns_partial_trajectory(self):
         """The outer timeout is graceful: completed turns are kept and the
         trajectory reports ROLLOUT_TIMEOUT instead of raising."""
