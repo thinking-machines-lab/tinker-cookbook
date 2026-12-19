@@ -198,8 +198,8 @@ def get_renderer(
         from tinker_cookbook import renderers
         from tinker_cookbook.tokenizer_utils import get_tokenizer
 
-        tokenizer = get_tokenizer("Qwen/Qwen3-8B")
-        renderer = renderers.get_renderer("qwen3", tokenizer)
+        tokenizer = get_tokenizer("Qwen/Qwen3.5-9B")
+        renderer = renderers.get_renderer("qwen3_5", tokenizer)
         prompt = renderer.build_generation_prompt([
             {"role": "user", "content": "Hello!"}
         ])

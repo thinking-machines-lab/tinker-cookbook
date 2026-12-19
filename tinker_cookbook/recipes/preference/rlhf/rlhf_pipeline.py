@@ -3,26 +3,38 @@ import logging
 from pathlib import Path
 
 import chz
+import torch
 
-from tinker_cookbook import checkpoint_utils, cli_utils, model_info
+from tinker_cookbook import checkpoint_utils, cli_utils, model_info, renderers
 from tinker_cookbook.preference.comparison_policy_evaluator import ComparisonEvaluator
 from tinker_cookbook.preference.preference_datasets import ChatDatasetBuilderFromComparisons
-from tinker_cookbook.preference.types import PreferenceModelBuilderFromChatRenderer
+from tinker_cookbook.preference.types import (
+    Comparison,
+    ComparisonRendererFromChatRenderer,
+    LabeledComparison,
+    PreferenceModelBuilderFromChatRenderer,
+)
 from tinker_cookbook.recipes.chat_sl.chat_datasets import NoRobotsBuilder
 from tinker_cookbook.recipes.preference.datasets import HHHComparisonBuilder
 from tinker_cookbook.renderers import TrainOnWhat
 from tinker_cookbook.rl import preference_envs, train
 from tinker_cookbook.supervised import train as supervised_train
 from tinker_cookbook.supervised.types import ChatDatasetBuilderCommonConfig
+from tinker_cookbook.tokenizer_utils import get_tokenizer
 from tinker_cookbook.utils.session_naming import default_cookbook_session_name
 
 logger = logging.getLogger(__name__)
 
 
+DEFAULT_MODEL_NAME = "thinkingmachines/Inkling-2-Mini-Base"
+
+
 @chz.chz
 class CLIConfig:
-    base_model: str = "Qwen/Qwen3.5-9B-Base"
-    short_name: str = "qwen3_5_9b_base"
+    base_model: str = DEFAULT_MODEL_NAME
+    short_name: str = "inkling_2_mini_base"
+    # Policy renderer for the SFT and RL stages. The reward model uses rm_renderer_name.
+    renderer_name: str | None = None
     run_sft: bool = True
     run_rm: bool = True
     run_rl: bool = True
@@ -68,13 +80,12 @@ def sft_stage(
     eval_every: int,
     max_steps: int | None = None,
     session_name: str | None = None,
+    *,
+    renderer_name: str,
 ):
     """
     Train base policy on NoRobots dataset
     """
-    # Create renderer for the model
-    renderer_name = model_info.get_recommended_renderer_name(base_model)
-
     # Create common config for the dataset builder
     common_config = ChatDatasetBuilderCommonConfig(
         model_name_for_tokenizer=base_model,
@@ -112,6 +123,10 @@ def sft_stage(
     asyncio.run(supervised_train.main(config))
 
 
+def rm_renderer_name(base_model: str) -> str:
+    return model_info.get_recommended_renderer_name(base_model)
+
+
 def train_rm(
     log_path: str,
     base_model: str,
@@ -130,8 +145,7 @@ def train_rm(
     # Use HHH comparison builder for Anthropic data
     comparison_builder = HHHComparisonBuilder()
 
-    # Get renderer name for the model
-    renderer_name = model_info.get_recommended_renderer_name(base_model)
+    renderer_name = rm_renderer_name(base_model)
 
     # Create common config for the dataset builder
     common_config = ChatDatasetBuilderCommonConfig(
@@ -188,6 +202,8 @@ async def train_rl(
     num_groups_to_log: int = 4,
     max_steps: int | None = None,
     session_name: str | None = None,
+    *,
+    renderer_name: str,
 ):
     """Train policy using RL with prompts from Anthropic HHH data."""
     # Get checkpoints from previous stages
@@ -204,10 +220,9 @@ async def train_rl(
 
     # Use HHH comparison builder for prompts
     comparison_builder = HHHComparisonBuilder()
-    renderer_name = model_info.get_recommended_renderer_name(base_model)
 
     preference_model_builder = PreferenceModelBuilderFromChatRenderer(
-        renderer_name=renderer_name,
+        renderer_name=rm_renderer_name(base_model),
         model_name=base_model,
         rm_weights_path=rm_weights_path,
     )
@@ -261,11 +276,49 @@ async def train_rl(
     await train.main(config)
 
 
+def check_reward_model_renderer(base_model: str) -> None:
+    """Raise ValueError if the reward model would not train on the label token first."""
+    # The reward model reads the first token of its answer as the "A" or "B" label.
+    renderer_name = rm_renderer_name(base_model)
+    comparison_renderer = ComparisonRendererFromChatRenderer(
+        renderers.get_renderer(renderer_name, get_tokenizer(base_model))
+    )
+    probe = LabeledComparison(
+        comparison=Comparison(
+            prompt_conversation=[{"role": "user", "content": "Say hi."}],
+            completion_A=[{"role": "assistant", "content": "Hi!"}],
+            completion_B=[{"role": "assistant", "content": "No."}],
+        ),
+        label="A",
+    )
+    model_input, weights = comparison_renderer.to_model_input_weights(probe)
+    trained = torch.nonzero(weights == 1.0)
+    first_token = (
+        str(comparison_renderer.tokenizer.decode([model_input.to_ints()[int(trained[0])]]))
+        if len(trained) > 0
+        else None
+    )
+    if first_token is None or first_token.strip() != "A":
+        raise ValueError(
+            f"The reward model for {base_model} uses renderer {renderer_name!r}. That renderer "
+            f"trains on {first_token!r} first, not on the label 'A'. Use a base model whose "
+            "renderer puts the label first, such as role colon."
+        )
+
+
 def cli_main(cli_config: CLIConfig):
     log_path_root = Path(cli_utils.runs_path(f"rlhf-{cli_config.short_name}"))
     sft_log_path = str(log_path_root / "sft")
     rm_log_path = str(log_path_root / "rm")
     rl_log_path = str(log_path_root / "rl")
+    if cli_config.run_rm or cli_config.run_rl:
+        check_reward_model_renderer(cli_config.base_model)
+    # The policy learns the Inkling chat format on Mini-Base; its registry renderer is role colon.
+    renderer_name = cli_config.renderer_name or (
+        "tml_v0"
+        if cli_config.base_model.split(":", 1)[0] == DEFAULT_MODEL_NAME
+        else model_info.get_recommended_renderer_name(cli_config.base_model)
+    )
     if cli_config.run_sft:
         sft_stage(
             sft_log_path,
@@ -280,6 +333,7 @@ def cli_main(cli_config: CLIConfig):
             cli_config.eval_every,
             max_steps=cli_config.max_steps,
             session_name=cli_config.session_name,
+            renderer_name=renderer_name,
         )
     if cli_config.run_rm:
         train_rm(
@@ -315,6 +369,7 @@ def cli_main(cli_config: CLIConfig):
                 cli_config.num_groups_to_log,
                 max_steps=cli_config.max_steps,
                 session_name=cli_config.session_name,
+                renderer_name=renderer_name,
             )
         )
 

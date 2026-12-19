@@ -8,7 +8,7 @@ from tinker_cookbook.recipes.math_rl.math_env import Gsm8kDatasetBuilder
 from tinker_cookbook.rl import train
 from tinker_cookbook.utils.session_naming import default_cookbook_session_name
 
-DEFAULT_MODEL_NAME = "Qwen/Qwen3.5-9B-Base"
+DEFAULT_MODEL_NAME = "thinkingmachines/Inkling-2-Mini-Base"
 
 
 def build_config_blueprint(model_name: str = DEFAULT_MODEL_NAME) -> chz.Blueprint[train.Config]:

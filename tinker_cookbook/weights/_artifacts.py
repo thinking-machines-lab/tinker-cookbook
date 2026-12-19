@@ -141,7 +141,7 @@ def resolve_model_dir(base_model: str) -> Path:
     Otherwise downloads from HuggingFace Hub via ``snapshot_download``.
 
     Args:
-        base_model: HuggingFace model name (e.g. ``"Qwen/Qwen3-8B"``) or
+        base_model: HuggingFace model name (e.g. ``"Qwen/Qwen3.5-9B"``) or
             local path to a model directory.
 
     Returns:

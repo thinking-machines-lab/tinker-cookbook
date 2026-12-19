@@ -39,7 +39,7 @@ logging.getLogger("httpx").setLevel(logging.WARN)
 class Config:
     base_url: str | None = None
     log_path: str = cli_utils.runs_path("rl-loop")
-    model_name: str = "Qwen/Qwen3.5-9B-Base"
+    model_name: str = "thinkingmachines/Inkling-2-Mini-Base"
     batch_size: int = 128
     group_size: int = 16
     learning_rate: float = 4e-5

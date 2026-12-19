@@ -250,7 +250,7 @@ def get_tokenizer(model_name: str) -> Tokenizer:
 
     Args:
         model_name (str): HuggingFace model identifier (e.g.
-            ``"Qwen/Qwen3-8B"``) or a custom registered name.
+            ``"Qwen/Qwen3.5-9B"``) or a custom registered name.
 
     Returns:
         Tokenizer: A tml-renderers tokenizer for Inkling models, otherwise a
@@ -260,7 +260,7 @@ def get_tokenizer(model_name: str) -> Tokenizer:
 
         from tinker_cookbook.tokenizer_utils import get_tokenizer
 
-        tokenizer = get_tokenizer("Qwen/Qwen3-8B")
+        tokenizer = get_tokenizer("Qwen/Qwen3.5-9B")
         tokens = tokenizer.encode("Hello world")
     """
     # Check custom registry first (not cached, factory handles caching if needed)

@@ -11,11 +11,16 @@ from tinker_cookbook.supervised.data import FromConversationFileBuilder
 from tinker_cookbook.supervised.types import ChatDatasetBuilderCommonConfig
 from tinker_cookbook.utils.session_naming import default_cookbook_session_name
 
-DEFAULT_MODEL_NAME = "Qwen/Qwen3.5-9B-Base"
+DEFAULT_MODEL_NAME = "thinkingmachines/Inkling-2-Mini-Base"
 
 
 def build_config_blueprint(model_name: str = DEFAULT_MODEL_NAME) -> chz.Blueprint[train.Config]:
-    renderer_name = model_info.get_recommended_renderer_name(model_name)
+    # The recipe teaches Mini-Base the Inkling chat format; its registry renderer is role colon.
+    renderer_name = (
+        "tml_v0"
+        if model_name.split(":", 1)[0] == DEFAULT_MODEL_NAME
+        else model_info.get_recommended_renderer_name(model_name)
+    )
     common_config = ChatDatasetBuilderCommonConfig(
         model_name_for_tokenizer=model_name,
         renderer_name=renderer_name,

@@ -94,7 +94,7 @@ def _(mo):
     mo.md(r"""
     ## Sampling from a model
 
-    Let's create a **SamplingClient** to generate text. We will use `Qwen/Qwen3.5-9B-Base`, a base (non-chat-tuned) model, so we can feed it raw tokens and get a plain text completion -- no chat template required.
+    Let's create a **SamplingClient** to generate text. We will use `thinkingmachines/Inkling-2-Mini-Base`, a base (non-chat-tuned) model, so we can feed it raw tokens and get a plain text completion -- no chat template required.
 
     The sampling workflow is:
     1. Create a `SamplingClient` with a base model name
@@ -107,13 +107,16 @@ def _(mo):
 
 @app.cell
 async def _(service_client):
-    MODEL_NAME = "Qwen/Qwen3.5-9B-Base"
+    from tinker_cookbook import tokenizer_utils
+
+    MODEL_NAME = "thinkingmachines/Inkling-2-Mini-Base"
 
     # Create a sampling client -- this connects to a remote GPU worker
     sampling_client = await service_client.create_sampling_client(base_model=MODEL_NAME)
 
-    # Get the tokenizer for encoding/decoding text
-    tokenizer = sampling_client.get_tokenizer()
+    # Get the tokenizer for encoding/decoding text. Inkling models use a tml-renderers
+    # tokenizer, which the cookbook loads; the SDK's get_tokenizer() does not.
+    tokenizer = tokenizer_utils.get_tokenizer(MODEL_NAME)
     return sampling_client, tokenizer
 
 

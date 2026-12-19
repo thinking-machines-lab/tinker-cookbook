@@ -11,13 +11,14 @@ You can easily chat with any sampler checkpoint saved using **Tinker** by runnin
 ```bash
 python -m tinker_cookbook.chat_app.tinker_chat_cli \
     model_path=tinker://<unique_id>/sampler_weights/final \
-    base_model=Qwen/Qwen3.5-9B-Base
+    base_model=thinkingmachines/Inkling-2-Mini-Base
 ```
 
 ### Arguments
 
 * **model_path**: Path to the trained Tinker sampler checkpoint. Example: `tinker://<unique_id>/sampler_weights/final`. Note that the Tinker chat CLI will not work with training weights which look like `tinker://<unique_id>/weights/final`. Make sure the checkpoint contains `sampler_weights`.
-* **base_model**: Hugging Face base model to use for inference. Example: `Qwen/Qwen3.5-9B-Base`
+* **base_model**: Hugging Face base model to use for inference. Example: `thinkingmachines/Inkling-2-Mini-Base`
+* **renderer_name** (optional): Renderer the checkpoint was trained with. Defaults to the recommended renderer for `base_model`. Example: `tml_v0` for a Mini-Base checkpoint from `sl_basic`, `sl_loop`, `chat_sl` or the RLHF policy.
 
 ---
 
@@ -39,7 +40,7 @@ Example:
 ```bash
 python -m tinker_cookbook.chat_app.tinker_chat_cli \
     model_path=tinker://<unique_id>/sampler_weights/final \
-    base_model=Qwen/Qwen3.5-9B-Base \
+    base_model=thinkingmachines/Inkling-2-Mini-Base \
     max_tokens=256 \
     temperature=0.8 \
     top_p=0.95

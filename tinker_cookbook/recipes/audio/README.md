@@ -1,6 +1,6 @@
 # Audio
 
-Recipes for fine-tuning audio-input models (Inkling and Inkling-Small) with
+Recipes for fine-tuning the audio-input model Inkling-Small with
 Tinker using supervised fine-tuning and reinforcement learning.
 
 For minimal Inkling audio and vision sampling examples using `tml-renderers`,

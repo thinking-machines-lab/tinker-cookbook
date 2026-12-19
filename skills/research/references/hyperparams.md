@@ -118,7 +118,7 @@ rules, not validated general RL scaling laws; RL groups and rollout counts are
 
 ```python
 from tinker_cookbook.hyperparam_utils import get_lora_param_count
-params = get_lora_param_count("Qwen/Qwen3.5-9B-Base", lora_rank=32)
+params = get_lora_param_count("Qwen/Qwen3.5-9B", lora_rank=32)
 ```
 
 ## Batch size
@@ -176,10 +176,10 @@ configurations; check your dataset builder's units.
 
 | Scenario | Model | Batch | LoRA rank |
 |---|---|---|---|
-| SFT on chat data | Qwen3.5-9B-Base | 128 examples | 32 |
+| SFT on chat data | Inkling-2-Mini-Base | 128 examples | 32 |
 | Math GRPO | Qwen3.5-9B (thinking) | 128 groups x 16 rollouts/group | 32 |
-| DPO | Qwen3.5-9B-Base | 256 pairs | 32 |
-| On-policy distillation | Qwen3.5-9B-Base | 1024 prompts x 4 samples/prompt | 128 |
+| DPO | Inkling-2-Mini-Base | 256 pairs | 32 |
+| On-policy distillation | Inkling-2-Mini-Base | 1024 prompts x 4 samples/prompt | 64 |
 | Multi-turn RL | Kimi-K2.6 | 8 groups x 4 rollouts/group | 32 |
 
 No separate multi-turn objective factor has been measured. Smaller RL groups or

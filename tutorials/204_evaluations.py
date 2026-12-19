@@ -322,7 +322,7 @@ def _(mo):
 
     config = train.Config(
         log_path=cli_utils.runs_path("tutorials", "rl-with-evals"),
-        model_name="Qwen/Qwen3.5-9B-Base",
+        model_name="thinkingmachines/Inkling-2-Mini-Base",
         dataset_builder=my_rl_dataset_builder,
 
         evaluator_builders=[make_accuracy_evaluator],

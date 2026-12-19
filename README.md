@@ -40,15 +40,15 @@ every Inkling model through the standalone `tml-renderers` library, included in
 the default installation together with the required `torch>=2.10`.
 
 Pass one of `thinkingmachines/Inkling-2-Small`,
-`thinkingmachines/Inkling-2-Mini`, `thinkingmachines/Inkling`, or
-`thinkingmachines/Inkling-Small` as `model_name=` anywhere the cookbook accepts
+`thinkingmachines/Inkling-2-Mini`, or `thinkingmachines/Inkling-Small` as
+`model_name=` anywhere the cookbook accepts
 a model name. The appropriate renderer and tokenizer are selected automatically
 for each of these models, including the `:peft:` long-context variants. The
 tokenizer depends on the model, so always get it from the model name.
 
 All Inkling models support [controllable reasoning effort](https://tinker-docs.thinkingmachines.ai/cookbook/inkling/thinking-effort/)
 and multimodal [image](https://tinker-docs.thinkingmachines.ai/cookbook/inkling/images/)
-inputs. Inkling and Inkling-Small also accept
+inputs. Inkling-Small also accepts
 [audio](https://tinker-docs.thinkingmachines.ai/cookbook/inkling/audio/) inputs.
 See the [Inkling documentation](https://tinker-docs.thinkingmachines.ai/cookbook/inkling/)
 for setup and usage details, and
@@ -63,7 +63,7 @@ Here we introduce a few Tinker primitives — the basic components to fine-tune 
 import tinker
 service_client = tinker.ServiceClient()
 training_client = service_client.create_lora_training_client(
-  base_model="meta-llama/Llama-3.2-1B", rank=32,
+  base_model="Qwen/Qwen3.5-9B", rank=32,
 ).result()
 training_client.forward_backward(...)
 training_client.optim_step(...)

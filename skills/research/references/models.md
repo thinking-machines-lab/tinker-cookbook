@@ -9,7 +9,6 @@ Full listing of available models with types, architecture, and sizes.
 | `thinkingmachines/Inkling-2-Small` | Hybrid + Vision | MoE | Large |
 | `thinkingmachines/Inkling-2-Mini` | Hybrid + Vision | MoE | Medium |
 | `thinkingmachines/Inkling-2-Mini-Base` | Base | MoE | Medium |
-| `thinkingmachines/Inkling` | Hybrid + Audio + Vision | MoE | Large |
 | `thinkingmachines/Inkling-Small` | Hybrid + Audio + Vision | MoE | Medium |
 
 These models render through `tml-renderers` (a standard Cookbook dependency) and require an explicit
@@ -25,11 +24,8 @@ The exception is the base model `Inkling-2-Mini-Base`: it uses the `inkling2_rol
 | `Qwen/Qwen3.6-35B-A3B` | Hybrid + Vision | MoE | Medium |
 | `Qwen/Qwen3.6-27B` | Hybrid + Vision | Dense | Medium |
 | `Qwen/Qwen3.5-397B-A17B` | Hybrid + Vision | MoE | Large |
-| `Qwen/Qwen3.5-35B-A3B-Base` | Base | MoE | Medium |
 | `Qwen/Qwen3.5-9B` | Hybrid + Vision | Dense | Small |
-| `Qwen/Qwen3.5-9B-Base` | Base | Dense | Small |
 | `Qwen/Qwen3.5-4B` | Hybrid + Vision | Dense | Compact |
-| `Qwen/Qwen3-8B` | Hybrid | Dense | Small |
 
 Use the `_disable_thinking` renderer variant when you want direct instruction-following behavior from a hybrid Qwen model.
 
@@ -39,7 +35,6 @@ Use the `_disable_thinking` renderer variant when you want direct instruction-fo
 |-------|------|------|------|
 | `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16` | Hybrid + Vision | MoE | Large |
 | `nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16` | Hybrid | MoE | Medium |
-| `nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-BF16` | Hybrid | MoE | Large |
 | `nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16` | Hybrid | MoE | Large |
 | `nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16` | Hybrid | MoE | Medium |
 
@@ -48,7 +43,6 @@ Use the `_disable_thinking` renderer variant when you want direct instruction-fo
 | Model | Type | Arch | Size |
 |-------|------|------|------|
 | `openai/gpt-oss-120b` | Reasoning | MoE | Medium |
-| `openai/gpt-oss-20b` | Reasoning | MoE | Small |
 | `deepseek-ai/DeepSeek-V3.1` | Hybrid | MoE | Large |
 | `deepseek-ai/DeepSeek-V4.1-Flash` | Hybrid | MoE | Large |
 | `deepseek-ai/DeepSeek-V4.1-Flash-1017` | Hybrid | MoE | Large |

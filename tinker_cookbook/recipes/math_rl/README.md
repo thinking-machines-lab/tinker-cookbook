@@ -10,10 +10,10 @@ uv pip install 'tinker-cookbook[math-rl] @ git+https://github.com/thinking-machi
 
 ## RL on arithmetic.
 
-Trivial, but runs fast enough that you can see it learn. Reward should go from 0.66 to 1 in the first few steps.
+Trivial, but runs fast enough that you can see it learn. Reward should go from about 0.7 to 1 in the first few steps.
 
 ```bash
-python -m tinker_cookbook.recipes.math_rl.train model_name="Qwen/Qwen3.5-9B-Base" group_size=4 groups_per_batch=100 learning_rate=1e-4
+python -m tinker_cookbook.recipes.math_rl.train model_name="thinkingmachines/Inkling-2-Mini-Base" group_size=4 groups_per_batch=100 learning_rate=1e-4
 ```
 
 ## RL on MATH dataset.

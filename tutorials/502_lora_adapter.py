@@ -192,6 +192,8 @@ def _(mo):
         --model Qwen/Qwen3.5-4B \
         --lora-paths my_adapter=./peft_adapter
     ```
+
+    SGLang can also load the downloaded adapter directly, without `build_lora_adapter`. See [Serve Trained Checkpoints](https://tinker-docs.thinkingmachines.ai/tinker/howto/serve_checkpoints/#self-host-the-adapter-with-sglang) for some examples.
     """)
     return
 

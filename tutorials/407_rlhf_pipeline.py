@@ -29,7 +29,7 @@ def _(mo):
 
     Each stage builds on the previous one. The SFT policy initializes the RL agent, and the preference model provides the reward signal.
 
-    **Expected runtime: ~1.5 hours end-to-end** -- about 20 minutes for Stages 1-2 (SFT + preference model) and ~1 hour for Stage 3 (RL, capped at 40 steps). This is the longest tutorial in the series, so leave it running and check back. Raising `max_steps` in the Stage 3 config trains longer (the win rate plateaus around 98% after ~200 steps; a full epoch over HHH is ~630 steps, ~15 hours).
+    **Expected runtime: ~2.5 hours end-to-end** -- about 1 hour 50 minutes for Stages 1-2 (SFT + preference model) and ~40 minutes for Stage 3 (RL, capped at 40 steps). This is the longest tutorial in the series, so leave it running and check back. Raising `max_steps` in the Stage 3 config trains longer (the RLHF recipe reaches a ~89% win rate by step 100; a full epoch over HHH is ~630 steps, ~12 hours).
     """)
     return
 
@@ -39,7 +39,7 @@ def _(mo):
     mo.md(r"""
     ## Setup
 
-    We use `Qwen3.5-9B-Base` as the base model. All three stages use LoRA for parameter-efficient training.
+    We use `Inkling-2-Mini-Base` as the base model. The policy (Stages 1 and 3) uses the `tml_v0` renderer. The preference model (Stage 2) uses the registry renderer, `inkling2_role_colon`: with it, the first trained token is the "A" or "B" label. All three stages use LoRA for parameter-efficient training.
     """)
     return
 
@@ -55,15 +55,18 @@ def _():
     from tinker_cookbook import checkpoint_utils, cli_utils, model_info
     from tinker_cookbook.renderers import TrainOnWhat
 
-    BASE_MODEL = "Qwen/Qwen3.5-9B-Base"
+    BASE_MODEL = "thinkingmachines/Inkling-2-Mini-Base"
     LORA_RANK = 64
     MAX_LENGTH = 16384
     BATCH_SIZE = 256
     LOG_ROOT = cli_utils.runs_path("tutorials", "rlhf")
 
-    renderer_name = model_info.get_recommended_renderer_name(BASE_MODEL)
+    # The registry renders Mini-Base in role colon format. This tutorial teaches it tml_v0 instead.
+    renderer_name = "tml_v0"
+    rm_renderer_name = model_info.get_recommended_renderer_name(BASE_MODEL)
     print(f"Base model:  {BASE_MODEL}")
     print(f"Renderer:    {renderer_name}")
+    print(f"RM renderer: {rm_renderer_name}")
     print(f"LoRA rank:   {LORA_RANK}")
     return (
         BASE_MODEL,
@@ -74,6 +77,7 @@ def _():
         TrainOnWhat,
         checkpoint_utils,
         renderer_name,
+        rm_renderer_name,
         tinker,
     )
 
@@ -90,7 +94,7 @@ def _(mo):
     - **Loss**: standard next-token prediction on assistant messages only (`TrainOnWhat.ALL_ASSISTANT_MESSAGES`)
     - **Learning rate**: 2e-4 (standard SFT rate)
 
-    Expected: `test/nll` decreases from ~1.99 to ~1.92 in 20 steps.
+    Expected: `test/nll` decreases from ~3.3 to ~1.6 in 20 steps.
     """)
     return
 
@@ -181,7 +185,7 @@ def _(mo):
     - **Dataset**: HHH -- Anthropic's helpful/harmless/honest pairwise preference data
     - **Learning rate**: 3e-4 (slightly higher than SFT, since the task is simpler)
 
-    Expected: `test/nll` drops from ~7 to ~0.7 in 40 steps, converging to ~0.55 by step 600.
+    Expected: `test/nll` drops from ~2.9 to ~0.6 in 40 steps, converging to ~0.53 by step 600.
     """)
     return
 
@@ -193,7 +197,7 @@ async def _(
     LOG_ROOT,
     LORA_RANK,
     MAX_LENGTH,
-    renderer_name,
+    rm_renderer_name,
     supervised_train,
 ):
     from tinker_cookbook.preference.preference_datasets import (
@@ -210,7 +214,7 @@ async def _(
     # Wrap comparisons with the renderer for supervised training
     rm_common_config = CommonConfig(
         model_name_for_tokenizer=BASE_MODEL,
-        renderer_name=renderer_name,
+        renderer_name=rm_renderer_name,
         max_length=MAX_LENGTH,
         batch_size=BATCH_SIZE,
     )
@@ -225,7 +229,7 @@ async def _(
         log_path=rm_log_path,
         model_name=BASE_MODEL,
         recipe_name="tutorial_rlhf_rm",
-        renderer_name=renderer_name,
+        renderer_name=rm_renderer_name,
         dataset_builder=rm_dataset_builder,
         evaluator_builders=[],
         num_epochs=1,
@@ -264,9 +268,9 @@ def _(mo):
     - **Group size**: 4 completions per prompt
     - **Tournament**: `ALL_PAIRS_BOTH_WAYS` -- every pair is evaluated in both orderings
 
-    Expected: `test/win_rate` climbs from ~45% to ~75-80% in 40 steps.
+    Expected: `test/win_rate` climbs from ~47% to ~73% in 40 steps.
 
-    Most of the learning happens early: in a full run the win rate reaches ~93% by step 60 and plateaus around 98% after ~200 steps, so we cap training at `max_steps=40` (~1 hour) to capture the steep part of the curve. A full epoch over the HHH prompts is ~630 steps (~15 hours); raise `max_steps` (or set it to `None`) to train longer.
+    Most of the learning happens early: in a longer run the win rate reaches ~77% by step 60 and ~89% by step 100, so we cap training at `max_steps=40` (~40 minutes) to capture the steep part of the curve. A full epoch over the HHH prompts is ~630 steps (~12 hours); raise `max_steps` (or set it to `None`) to train longer.
     """)
     return
 
@@ -281,6 +285,7 @@ async def _(
     checkpoint_utils,
     renderer_name,
     rm_log_path,
+    rm_renderer_name,
     sft_log_path,
 ):
     from tinker_cookbook.preference.comparison_policy_evaluator import (
@@ -301,7 +306,7 @@ async def _(
 
     # Build the preference model from the RM checkpoint
     pm_builder = PreferenceModelBuilderFromChatRenderer(
-        renderer_name=renderer_name,
+        renderer_name=rm_renderer_name,
         model_name=BASE_MODEL,
         rm_weights_path=rm_ckpt.sampler_path,
     )
@@ -353,10 +358,10 @@ async def _(
         save_every=100,
         eval_every=10,
         num_groups_to_log=4,
-        # Most of the win-rate gain lands in the first 40 steps (~1 hour); a
-        # full epoch is ~630 steps (~15 hours) and plateaus around 98%. A final
-        # checkpoint is saved at the end of training either way. Raise this
-        # (or set to None) to train longer.
+        # Most of the win-rate gain lands in the first 40 steps (~40 minutes);
+        # the win rate reaches ~89% by step 100. A full epoch is ~630 steps
+        # (~12 hours). A final checkpoint is saved at the end of training either
+        # way. Raise this (or set to None) to train longer.
         max_steps=40,
     )
 
@@ -379,7 +384,7 @@ def _(mo):
 async def _(BASE_MODEL, checkpoint_utils, renderer_name, rl_log_path, tinker):
     from tinker import types
 
-    from tinker_cookbook import renderers
+    from tinker_cookbook import renderers, tokenizer_utils
 
     # Create sampling clients for both models
     service = tinker.ServiceClient()
@@ -395,7 +400,7 @@ async def _(BASE_MODEL, checkpoint_utils, renderer_name, rl_log_path, tinker):
         base_model=BASE_MODEL,
     )
 
-    tokenizer_eval = base_sampler.get_tokenizer()
+    tokenizer_eval = tokenizer_utils.get_tokenizer(BASE_MODEL)
     renderer_eval = renderers.get_renderer(renderer_name, tokenizer_eval)
 
     # Sample from both models on the same prompt
@@ -417,10 +422,10 @@ async def _(BASE_MODEL, checkpoint_utils, renderer_name, rl_log_path, tinker):
     )
 
     print("=== Base Model ===")
-    print(test_prompt + tokenizer_eval.decode(base_result.sequences[0].tokens))
+    print(f"{test_prompt}{tokenizer_eval.decode(base_result.sequences[0].tokens)}")
     print()
     print("=== RLHF Model ===")
-    print(test_prompt + tokenizer_eval.decode(rlhf_result.sequences[0].tokens))
+    print(f"{test_prompt}{tokenizer_eval.decode(rlhf_result.sequences[0].tokens)}")
     return
 
 
@@ -433,9 +438,9 @@ def _(mo):
 
     | Stage | Goal | Dataset | Key Metric |
     |-------|------|---------|------------|
-    | SFT | Initialize policy on instructions | no_robots | NLL: 1.99 -> 1.92 |
-    | Preference Model | Learn human preferences | HHH (Anthropic) | NLL: 7 -> 0.55 |
-    | RL | Optimize policy against PM | HHH prompts | Win rate: ~45% -> ~78% |
+    | SFT | Initialize policy on instructions | no_robots | NLL: 3.3 -> 1.6 |
+    | Preference Model | Learn human preferences | HHH (Anthropic) | NLL: 2.9 -> 0.53 |
+    | RL | Optimize policy against PM | HHH prompts | Win rate: ~47% -> ~73% |
 
     Key takeaways:
     - **SFT** gives the model basic instruction-following ability

@@ -184,7 +184,7 @@ tinker_cookbook/recipes/<recipe_name>/
 ```python
 @chz.chz
 class CLIConfig:
-    model_name: str = "Qwen/Qwen3.5-9B-Base"
+    model_name: str = "thinkingmachines/Inkling-2-Mini-Base"
     learning_rate: float = 1e-4
 
 async def cli_main(cli_config: CLIConfig):

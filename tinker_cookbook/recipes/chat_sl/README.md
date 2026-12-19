@@ -4,7 +4,7 @@
 
 ```bash
 python -m tinker_cookbook.recipes.chat_sl.train \
-    model_name=Qwen/Qwen3.5-9B-Base \
+    model_name=thinkingmachines/Inkling-2-Mini-Base \
     dataset=no_robots \
     learning_rate=5e-4 \
     batch_size=64 \
@@ -14,13 +14,13 @@ python -m tinker_cookbook.recipes.chat_sl.train \
     wandb_project=cookbook_sl
 ```
 
-After 140 steps of training, `test/nll` decreases to 1.663.
+After 140 steps of training, `test/nll` decreases from 3.16 to 1.51.
 
 ## SFT on Tulu3 dataset
 
 ```bash
 python -m tinker_cookbook.recipes.chat_sl.train \
-    model_name=Qwen/Qwen3.5-9B-Base \
+    model_name=thinkingmachines/Inkling-2-Mini-Base \
     dataset=tulu3 \
     learning_rate=5e-4 \
     batch_size=512 \
@@ -30,7 +30,7 @@ python -m tinker_cookbook.recipes.chat_sl.train \
     wandb_project=cookbook_sl
 ```
 
-After 1800 steps of training, `test/nll` decreases to ~0.645.
+After 1500 steps of training, `test/nll` decreases from 2.54 to ~0.58.
 Performance can be further improved by training longer with a higher `lora_rank` and lower `batch_size`.
 
 ## Adding your own dataset

@@ -19,6 +19,8 @@ from tinker_cookbook.utils import ml_log
 from tinker_cookbook.utils.git_rev import recipe_user_metadata
 from tinker_cookbook.utils.session_naming import default_cookbook_session_name
 
+DEFAULT_MODEL_NAME = "thinkingmachines/Inkling-2-Mini-Base"
+
 logger = logging.getLogger(__name__)
 logging.getLogger("httpx").setLevel(logging.WARN)
 
@@ -27,7 +29,7 @@ logging.getLogger("httpx").setLevel(logging.WARN)
 class Config:
     base_url: str | None = None
     log_path: str = cli_utils.runs_path("sl-loop")
-    model_name: str = "Qwen/Qwen3.5-9B-Base"
+    model_name: str = DEFAULT_MODEL_NAME
     batch_size: int = 128
     learning_rate: float = 1e-4
     max_length: int = 32768
@@ -55,7 +57,12 @@ def main(config: Config):
 
     # Get tokenizer and renderer
     tokenizer = get_tokenizer(config.model_name)
-    renderer_name = model_info.get_recommended_renderer_name(config.model_name)
+    # The recipe teaches Mini-Base the Inkling chat format; its registry renderer is role colon.
+    renderer_name = (
+        "tml_v0"
+        if config.model_name.split(":", 1)[0] == DEFAULT_MODEL_NAME
+        else model_info.get_recommended_renderer_name(config.model_name)
+    )
     renderer = renderers.get_renderer(renderer_name, tokenizer)
     logger.info(f"Using renderer: {renderer_name}")
 

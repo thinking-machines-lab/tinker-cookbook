@@ -21,7 +21,7 @@ GROUPS_PER_BATCH = 16
 
 
 def build_rl_basic_config(sampling_steps_ahead: int, name: str) -> rl_train.Config:
-    model_name = "Qwen/Qwen3.5-9B-Base"
+    model_name = "thinkingmachines/Inkling-2-Mini-Base"
     renderer_name = model_info.get_recommended_renderer_name(model_name)
     builder = Gsm8kDatasetBuilder(
         batch_size=128,

@@ -13,7 +13,6 @@ Every Inkling model is a Mixture-of-Experts transformer with variable thinking e
 |---|---|---|
 | `thinkingmachines/Inkling-2-Small` | 594B / 17B | text, images |
 | `thinkingmachines/Inkling-2-Mini` | 26B / 5B | text, images |
-| `thinkingmachines/Inkling` | 975B / 41B | text, images, audio |
 | `thinkingmachines/Inkling-Small` | 276B / 12B | text, images, audio |
 
 See [Models & Pricing](https://tinker-docs.thinkingmachines.ai/tinker/models/) for context lengths and prices.
@@ -125,7 +124,7 @@ If malformed terminations are frequent, check `max_tokens` first — truncation 
 
 ## Audio and images
 
-All Inkling models accept [image](https://tinker-docs.thinkingmachines.ai/cookbook/inkling/images/) input. Inkling and Inkling-Small also accept [audio](https://tinker-docs.thinkingmachines.ai/cookbook/inkling/audio/) input. Encode media locally through `tml-renderers`; the renderer accepts raw bytes, a local path, or a base64 `data:` URI, and deliberately refuses remote URLs. Audio must be WAV, MP3, or FLAC, and non-WAV formats must supply `num_frames` and `sample_rate` together. Clean, adequately loud audio noticeably improves results.
+All Inkling models accept [image](https://tinker-docs.thinkingmachines.ai/cookbook/inkling/images/) input. Inkling-Small also accepts [audio](https://tinker-docs.thinkingmachines.ai/cookbook/inkling/audio/) input. Encode media locally through `tml-renderers`; the renderer accepts raw bytes, a local path, or a base64 `data:` URI, and deliberately refuses remote URLs. Audio must be WAV, MP3, or FLAC, and non-WAV formats must supply `num_frames` and `sample_rate` together. Clean, adequately loud audio noticeably improves results.
 
 ```bash
 python -m tinker_cookbook.scripts.inkling.sample_audio
@@ -150,6 +149,8 @@ Audio fine-tuning recipes (speech recognition, emotion plus transcription, medic
 ## Post-training from the base model
 
 `thinkingmachines/Inkling-2-Mini-Base` is pretrained only, with no post-training. Cookbook renders it with `inkling2_role_colon`.
+
+Recipes that teach Mini-Base a chat format (`sl_basic`, `sl_loop`, `chat_sl`, the RLHF policy, `off_policy_reasoning`) use `tml_v0`; the registry default stays role colon.
 
 - **What the renderer does:** `System:`, `User:` and `Assistant:` turns separated by blank lines, no BOS, text only. Each assistant turn ends with `\n\nUser:`. The renderer never writes EOS; `<|endoftext|>` (199999) is only a fallback stop.
 - **What it doesn't do:** tool calls, tool results, images, thinking or thinking effort. It refuses tools and images.

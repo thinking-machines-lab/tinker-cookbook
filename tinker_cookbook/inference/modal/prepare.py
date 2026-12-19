@@ -2,7 +2,7 @@
 
     modal run -m tinker_cookbook.inference.modal.prepare \\
         --tinker-path tinker://<run-id>/external_weights/<name> \\
-        --base-model Qwen/Qwen3-8B --name my-finetune
+        --base-model Qwen/Qwen3.5-4B --name my-finetune
 
 Also callable from another app via prepare.remote(...).
 """

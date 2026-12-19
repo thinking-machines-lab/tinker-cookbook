@@ -6,9 +6,9 @@ python -m tinker_cookbook.recipes.preference.rlhf.rlhf_pipeline
 
 There are three stages:
 
-1. Policy SFT stage: this stage is short, and `test/nll` should decrease from 1.87 to 1.63 in 20 steps.
-2. Reward model SFT stage: this stage is longer, and `test/nll` should drastically decrease from 3.0 to around 0.58 in the first 40 steps, slowly decrease to 0.54 at around step 300, and converge to around 0.53 in 600 steps. This stage needs to finish before the next stage.
-3. Policy RL stage: `test/win_rate` should increase from ~46% to ~94% in 100 steps.
+1. Policy SFT stage: this stage is short, and `test/nll` should decrease from 3.31 to 1.57 in 20 steps.
+2. Reward model SFT stage: this stage is longer, and `test/nll` should drastically decrease from 2.92 to around 0.59 in the first 40 steps, slowly decrease to 0.55 at around step 300, and converge to around 0.53 in 600 steps. This stage needs to finish before the next stage.
+3. Policy RL stage: `test/win_rate` should increase from ~42% to ~89% in 100 steps.
 
 ### Stage 1 and 2: Supervised Fine-Tuning
 

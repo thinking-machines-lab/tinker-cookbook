@@ -150,8 +150,8 @@ class SciKnowEvalSDFTBuilder(RLDatasetBuilder):
 
     groups_per_batch: int
     group_size: int = 1
-    model_name_for_tokenizer: str = "Qwen/Qwen3-8B"
-    renderer_name: str = "qwen3"
+    model_name_for_tokenizer: str = "Qwen/Qwen3.6-35B-A3B"
+    renderer_name: str = "qwen3_5"
     domain: str = "Chemistry"
     train_fraction: float = 0.9
 
@@ -243,8 +243,8 @@ class ToolAlpacaSDFTBuilder(RLDatasetBuilder):
 
     groups_per_batch: int
     group_size: int = 1
-    model_name_for_tokenizer: str = "Qwen/Qwen3-8B"
-    renderer_name: str = "qwen3"
+    model_name_for_tokenizer: str = "Qwen/Qwen3.6-35B-A3B"
+    renderer_name: str = "qwen3_5"
     data_path: str | None = None
 
     async def __call__(self) -> tuple[SDFTDataset, SDFTDataset | None]:  # type: ignore[override]
@@ -467,10 +467,10 @@ class ScienceArrowSFTBuilder(ChatDatasetBuilder):
             }
         )
 
+        renderer = self.renderer
+
         def flatmap_fn(row: dict) -> list[tinker.Datum]:
-            return conversation_to_datums(
-                row["messages"], self.renderer, self.common_config.max_length
-            )
+            return conversation_to_datums(row["messages"], renderer, self.common_config.max_length)
 
         train_dataset = SupervisedDatasetFromHFDataset(
             train_hf, batch_size=self.common_config.batch_size, flatmap_fn=flatmap_fn
@@ -503,10 +503,10 @@ class TooluseArrowSFTBuilder(ChatDatasetBuilder):
             }
         )
 
+        renderer = self.renderer
+
         def flatmap_fn(row: dict) -> list[tinker.Datum]:
-            return conversation_to_datums(
-                row["messages"], self.renderer, self.common_config.max_length
-            )
+            return conversation_to_datums(row["messages"], renderer, self.common_config.max_length)
 
         train_dataset = SupervisedDatasetFromHFDataset(
             train_hf, batch_size=self.common_config.batch_size, flatmap_fn=flatmap_fn

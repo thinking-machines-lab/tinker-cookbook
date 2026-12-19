@@ -16,12 +16,14 @@ from tinker_cookbook.supervised.data import FromConversationFileBuilder
 from tinker_cookbook.supervised.types import ChatDatasetBuilder, ChatDatasetBuilderCommonConfig
 from tinker_cookbook.utils.lr_scheduling import LRSchedule
 
+DEFAULT_MODEL_NAME = "thinkingmachines/Inkling-2-Mini-Base"
+
 
 @chz.chz
 class CLIConfig:
     # Required parameters
     log_path: str | None = None
-    model_name: str = "Qwen/Qwen3.5-9B-Base"
+    model_name: str = DEFAULT_MODEL_NAME
     load_checkpoint_path: str | None = None
     dataset: str = "no_robots"
 
@@ -136,9 +138,14 @@ def cli_main(cli_config: CLIConfig):
         wandb_name = run_name
 
     cli_utils.check_log_dir(log_path, behavior_if_exists=cli_config.behavior_if_log_dir_exists)
+    # The recipe teaches Mini-Base the Inkling chat format; its registry renderer is role colon.
+    teaches_tml_v0 = (
+        cli_config.model_name.split(":", 1)[0] == DEFAULT_MODEL_NAME
+        and cli_config.load_checkpoint_path is None
+    )
     renderer_name = checkpoint_utils.resolve_renderer_name_from_checkpoint_or_default(
         model_name=cli_config.model_name,
-        explicit_renderer_name=cli_config.renderer_name,
+        explicit_renderer_name=cli_config.renderer_name or ("tml_v0" if teaches_tml_v0 else None),
         load_checkpoint_path=cli_config.load_checkpoint_path,
         base_url=cli_config.base_url,
     )

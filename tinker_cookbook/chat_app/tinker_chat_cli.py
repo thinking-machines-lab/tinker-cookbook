@@ -26,8 +26,9 @@ logging.basicConfig(
 
 @chz.chz
 class Config:
-    base_model: str = "Qwen/Qwen3.5-9B-Base"
+    base_model: str = "thinkingmachines/Inkling-2-Mini-Base"
     model_path: str | None = None
+    renderer_name: str | None = None
     max_tokens: int = 512
     temperature: float = 0.7
     top_p: float = 0.9
@@ -118,9 +119,8 @@ async def main(config: Config):
 
         # Get tokenizer and renderer
         tokenizer = get_tokenizer(config.base_model)
-        renderer = renderers.get_renderer(
-            get_recommended_renderer_name(config.base_model), tokenizer
-        )
+        renderer_name = config.renderer_name or get_recommended_renderer_name(config.base_model)
+        renderer = renderers.get_renderer(renderer_name, tokenizer)
 
         # Create chat session
         chat_session = ChatSession(

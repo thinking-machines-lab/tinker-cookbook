@@ -6,10 +6,10 @@ which contains reasoning traces with chain-of-thought style responses.
 
 Example usage:
     python -m tinker_cookbook.recipes.distillation.off_policy_reasoning \
-        model_name=Qwen/Qwen3.5-9B-Base \
+        model_name=thinkingmachines/Inkling-2-Mini-Base \
         learning_rate=1e-4 \
         batch_size=128 \
-        lora_rank=128 \
+        lora_rank=64 \
         wandb_project=cookbook_distillation
 """
 
@@ -61,6 +61,8 @@ class OpenThoughts3Builder(ChatDatasetBuilder):
             else TrainOnWhat.ALL_ASSISTANT_MESSAGES
         )
 
+        renderer = self.renderer
+
         def flatmap_fn(row: dict) -> list[tinker.Datum]:
             # Convert OpenThoughts3 format (from/value) to standard format (role/content)
             conversations = row.get("conversations", [])
@@ -72,7 +74,7 @@ class OpenThoughts3Builder(ChatDatasetBuilder):
                 for msg in conversations
             ]
             return conversation_to_datums(
-                messages, self.renderer, self.common_config.max_length, train_on_what
+                messages, renderer, self.common_config.max_length, train_on_what
             )
 
         train_dataset = StreamingSupervisedDatasetFromHFDataset(
@@ -92,9 +94,9 @@ class CLIConfig:
     """Command-line configuration for SFT on OpenThoughts3."""
 
     # Model configuration
-    model_name: str = "Qwen/Qwen3.5-9B-Base"
-    lora_rank: int = 128
-    renderer_name: str | None = "qwen3_5"
+    model_name: str = "thinkingmachines/Inkling-2-Mini-Base"
+    lora_rank: int = 64
+    renderer_name: str | None = "tml_v0"
     load_checkpoint_path: str | None = None
 
     # Training hyperparameters

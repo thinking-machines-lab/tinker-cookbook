@@ -37,10 +37,12 @@ class Tulu3Builder(ChatDatasetBuilder):
             else TrainOnWhat.LAST_ASSISTANT_MESSAGE
         )
 
+        renderer = self.renderer
+
         # take the last 1000 as test, the rest as train
         def flatmap_fn(row: dict) -> list[tinker.Datum]:
             return conversation_to_datums(
-                row["messages"], self.renderer, self.common_config.max_length, train_on_what
+                row["messages"], renderer, self.common_config.max_length, train_on_what
             )
 
         return SupervisedDatasetFromHFDataset(
@@ -66,9 +68,11 @@ class NoRobotsBuilder(ChatDatasetBuilder):
             else TrainOnWhat.ALL_ASSISTANT_MESSAGES
         )
 
+        renderer = self.renderer
+
         def flatmap_fn(row: dict) -> list[tinker.Datum]:
             return conversation_to_datums(
-                row["messages"], self.renderer, self.common_config.max_length, train_on_what
+                row["messages"], renderer, self.common_config.max_length, train_on_what
             )
 
         return SupervisedDatasetFromHFDataset(

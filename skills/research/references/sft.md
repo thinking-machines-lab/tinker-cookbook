@@ -141,7 +141,7 @@ from tinker_cookbook import model_info
 from tinker_cookbook.supervised.types import ChatDatasetBuilderCommonConfig
 from tinker_cookbook.renderers import TrainOnWhat
 
-model_name = "Qwen/Qwen3.5-9B-Base"
+model_name = "thinkingmachines/Inkling-2-Mini-Base"
 common_config = ChatDatasetBuilderCommonConfig(
     model_name_for_tokenizer=model_name,
     renderer_name=model_info.get_recommended_renderer_name(model_name),

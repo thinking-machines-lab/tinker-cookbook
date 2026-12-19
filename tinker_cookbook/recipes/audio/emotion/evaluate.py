@@ -180,7 +180,7 @@ class ExpressoEvaluatorBuilder:
 class Config:
     """Standalone before/after evaluation on the held-out test split."""
 
-    model_name: str = "thinkingmachines/Inkling"
+    model_name: str = "thinkingmachines/Inkling-Small"
     model_path: str | None = None  # tinker:// sampler checkpoint; None = base model
     base_url: str | None = None
     log_path: str = cli_utils.runs_path("audio-rl-eval")

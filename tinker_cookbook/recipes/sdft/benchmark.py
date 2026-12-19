@@ -8,7 +8,7 @@ Paper target numbers (Qwen2.5-7B-Instruct):
     SciKnowEval Chemistry L3: Base=32.1, SFT=66.2, SDFT=70.2
     ToolAlpaca Tool Use:       Base=42.9, SFT=63.2, SDFT=70.6
 
-We use Qwen3-8B (different model), so exact numbers will differ,
+We use Qwen3.6-35B-A3B (different model), so exact numbers will differ,
 but the pattern (SDFT > SFT) should hold.
 
 Usage:
@@ -58,8 +58,8 @@ class BenchmarkConfig:
     """Configuration for running SDFT benchmarks."""
 
     # Model
-    model_name: str = "Qwen/Qwen3-8B"
-    lora_rank: int = 128
+    model_name: str = "Qwen/Qwen3.6-35B-A3B"
+    lora_rank: int = 64
     renderer_name: str | None = None
 
     # Benchmark dataset: "science" or "tooluse" (matching paper's naming)

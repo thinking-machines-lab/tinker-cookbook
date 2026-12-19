@@ -309,7 +309,7 @@ adapter_dir = weights.download(
 
 # Merge LoRA into base model (handles all model-specific layouts)
 weights.build_hf_model(
-    base_model="Qwen/Qwen3-8B",
+    base_model="Qwen/Qwen3.5-9B",
     adapter_path=adapter_dir,
     output_path="./merged_model",
     dtype="bfloat16",
@@ -360,7 +360,7 @@ If merge issues persist, skip the merge entirely and serve the unmerged adapter:
 
 ```python
 weights.build_lora_adapter(
-    base_model="Qwen/Qwen3-8B",
+    base_model="Qwen/Qwen3.5-9B",
     adapter_path=adapter_dir,
     output_path="./peft_adapter",
 )
@@ -398,7 +398,7 @@ except Exception as e:
 
 # Step 2: Can we create a training session? (small model for speed)
 try:
-    tc = svc.create_lora_training_client(base_model="Qwen/Qwen3.5-9B-Base", rank=32).result()
+    tc = svc.create_lora_training_client(base_model="thinkingmachines/Inkling-2-Mini-Base", rank=32).result()
     print(f"Training client created: {tc.get_info()}")
 except Exception as e:
     print(f"Training client failed: {type(e).__name__}: {e}")
@@ -438,7 +438,7 @@ The renderer converts chat-style messages into model-specific token sequences. I
 ```python
 from tinker_cookbook import model_info
 
-renderer_name = model_info.get_recommended_renderer_name("Qwen/Qwen3-8B")
+renderer_name = model_info.get_recommended_renderer_name("Qwen/Qwen3.5-9B")
 print(f"Recommended renderer: {renderer_name}")
 ```
 
@@ -472,7 +472,7 @@ from tinker_cookbook.renderers import get_renderer
 from tinker_cookbook.tokenizer_utils import get_tokenizer
 from tinker_cookbook.model_info import get_recommended_renderer_name
 
-model_name = "Qwen/Qwen3-8B"
+model_name = "Qwen/Qwen3.5-9B"
 tokenizer = get_tokenizer(model_name)
 renderer_name = get_recommended_renderer_name(model_name)
 renderer = get_renderer(renderer_name, tokenizer)

@@ -105,7 +105,7 @@ def build_hf_model(
         from tinker_cookbook import weights
 
         weights.build_hf_model(
-            base_model="Qwen/Qwen3-8B",
+            base_model="Qwen/Qwen3.5-9B",
             adapter_path="./adapter",
             output_path="./merged_model",
         )

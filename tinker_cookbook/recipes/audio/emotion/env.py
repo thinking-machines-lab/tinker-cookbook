@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING, Literal, TypedDict
 import chz
 import tinker
 
+from tinker_cookbook.audio_processing_utils import audio_file_data_uri
 from tinker_cookbook.completers import StopCondition
 from tinker_cookbook.recipes.audio.data import audio_renderer
 from tinker_cookbook.recipes.audio.grading import clip_wer, parse_response_text
@@ -109,7 +110,7 @@ def prompt_messages(clip: Clip) -> list[chat.Message]:
         chat.Message(content=chat.Text(INSTRUCT_PROMPT), author=user),
         chat.Message(
             content=chat.AudioPointer(
-                location=clip["path"],
+                location=audio_file_data_uri(clip["path"], "wav"),
                 format=chat.AudioFormat.Wav,
                 num_frames=clip["num_frames"],
                 sample_rate=clip["sample_rate"],

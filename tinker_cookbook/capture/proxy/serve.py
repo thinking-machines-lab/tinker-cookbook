@@ -3,7 +3,7 @@
 Run as::
 
     python -m tinker_cookbook.capture.proxy.serve --port 7462 \\
-        --base-model Qwen/Qwen3-8B [--model-path tinker://...] \\
+        --base-model Qwen/Qwen3.5-9B [--model-path tinker://...] \\
         [--store-data-dir DIR]
 
 Startup wires the capture pipeline end to end: ``ensure_daemon`` spawns (or reuses) the

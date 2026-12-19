@@ -8,55 +8,46 @@ Specifically, we provide the scripts needed to reproduce our experiments from th
 
 ## Distillation for reasoning
 
-Our results can be reproduced by running:
+The pipeline has two steps:
 
 1. Supervised fine-tuning on [OpenThoughts3](https://huggingface.co/datasets/open-thoughts/OpenThoughts3-1.2M)
 2. On-policy distillation on [DeepMath](https://huggingface.co/datasets/zwhe99/DeepMath-103K)
 
 ### Supervised fine-tuning
 
-We observe an AIME'24 score of ~65% using a rank-128 LoRA after 3000 steps. We use a learning rate of 1e-3 with LoRA and 1e-4 with full fine-tuning.
+We observe an AIME'24 score of ~65% using a rank-128 LoRA after 3000 steps (measured on Qwen3.5-9B-Base, retired 2026-12-14). We use a learning rate of 1e-3 with LoRA and 1e-4 with full fine-tuning.
 
 ```bash
 python -m tinker_cookbook.recipes.distillation.off_policy_reasoning \
-    model_name=Qwen/Qwen3.5-9B-Base \
+    model_name=thinkingmachines/Inkling-2-Mini-Base \
     learning_rate=1e-3 \
     batch_size=128 \
-    lora_rank=128 \
+    lora_rank=64 \
     wandb_project=cookbook_distillation
 ```
 
 ### On-policy distillation
 
-We observe an AIME'24 score of ~76.7% using a rank-128 LoRA after 200 steps with 16k-token rollouts. For on-policy distillation experiments, we use a learning rate of 1e-4 with LoRA and 5e-5 with full fine-tuning.
+We observe an AIME'24 score of ~76.7% using a rank-128 LoRA after 200 steps with 16k-token rollouts (measured on Qwen3.5-9B-Base with a Qwen3.5-9B teacher; Qwen3.5-9B-Base retired 2026-12-14). For on-policy distillation experiments, we use a learning rate of 1e-4 with LoRA and 5e-5 with full fine-tuning.
 
 ```bash
 python -m tinker_cookbook.recipes.distillation.on_policy_distillation \
-    model_name=Qwen/Qwen3.5-9B-Base \
-    teacher_model=Qwen/Qwen3.5-9B \
-    load_checkpoint_path=tinker://b89f6676-49c4-53ed-9788-2e0c81a9eabf:train:0/weights/final \
+    model_name=thinkingmachines/Inkling-2-Mini-Base \
+    teacher_model=thinkingmachines/Inkling-2-Small \
+    load_checkpoint_path=tinker://YOUR_SFT_CHECKPOINT/weights/final \
     dataset=deepmath \
     learning_rate=1e-4 \
     groups_per_batch=512 \
-    lora_rank=128 \
+    lora_rank=64 \
     max_tokens=16384 \
     wandb_project=cookbook_distillation
 ```
 
+Set `load_checkpoint_path` to the final weights of the supervised fine-tuning run.
+
 This script can also be used to replicate the experiments in our Discussion section, after you have run RL to obtain an appropriate checkpoint for the teacher model.
 
 The AIME'24 scores above were evaluated with `temperature=1.0`, `top_p=1.0`, `top_k=-1`, and `max_tokens=64000`.
-
-### Checkpoints
-
-The results of running the above scripts with various LoRA ranks can be found here:
-
-| Stage | Rank 8 | Rank 32 | Rank 128 |
-|-------|--------|---------|----------|
-| Supervised fine-tuning (SFT) | `tinker://414d30d0-3b63-5596-919d-647960d156c2:train:0/weights/final` | `tinker://1a32513a-6177-5642-bebd-ecc8e255d4a7:train:0/weights/final` | `tinker://b89f6676-49c4-53ed-9788-2e0c81a9eabf:train:0/weights/final` |
-| On-policy distillation | `tinker://52f1ee62-da13-547e-a3c0-708d7a680bb0:train:0/sampler_weights/final` | `tinker://00a05e59-9fc3-5f99-ba72-f28ca69c9894:train:0/sampler_weights/final` | `tinker://de58946a-6bfd-5ab2-821f-03b61d237b5b:train:0/sampler_weights/final` |
-
-See the on-policy distillation launch command above for an example of how to load the checkpoint path.
 
 ## Distillation for personalization
 
@@ -71,13 +62,13 @@ In our experiment, we saw [IF-eval](https://huggingface.co/datasets/google/IFEva
 
 ```bash
 python -m tinker_cookbook.recipes.distillation.on_policy_distillation \
-    model_name=Qwen/Qwen3.5-9B-Base \
-    teacher_model=Qwen/Qwen3.5-9B \
+    model_name=thinkingmachines/Inkling-2-Mini-Base \
+    teacher_model=thinkingmachines/Inkling-2-Small \
     load_checkpoint_path=tinker://YOUR_SFT_INITIALIZATION \
     dataset=tulu3 \
     learning_rate=1e-4 \
     groups_per_batch=64 \
-    lora_rank=128 \
+    lora_rank=64 \
     wandb_project=cookbook_distillation
 ```
 

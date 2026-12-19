@@ -8,22 +8,22 @@ are used - only KL penalty provides supervision.
 Example usage:
     # For reasoning tasks (DeepMath)
     python -m tinker_cookbook.recipes.distillation.on_policy_distillation \
-        model_name=Qwen/Qwen3.5-9B-Base \
-        teacher_model=Qwen/Qwen3.5-9B \
+        model_name=thinkingmachines/Inkling-2-Mini-Base \
+        teacher_model=thinkingmachines/Inkling-2-Small \
         dataset=deepmath \
         learning_rate=1e-4 \
         groups_per_batch=1024 \
-        lora_rank=128 \
+        lora_rank=64 \
         wandb_project=cookbook_distillation
 
     # For chat tasks (Tulu3)
     python -m tinker_cookbook.recipes.distillation.on_policy_distillation \
-        model_name=Qwen/Qwen3.5-9B-Base \
-        teacher_model=Qwen/Qwen3.5-9B \
+        model_name=thinkingmachines/Inkling-2-Mini-Base \
+        teacher_model=thinkingmachines/Inkling-2-Small \
         dataset=tulu3 \
         learning_rate=1e-4 \
         groups_per_batch=1024 \
-        lora_rank=128 \
+        lora_rank=64 \
         wandb_project=cookbook_distillation
 """
 
@@ -52,13 +52,13 @@ class CLIConfig:
     """Command-line configuration for on-policy distillation."""
 
     # Model configuration
-    model_name: str = "Qwen/Qwen3.5-9B-Base"  # Student model
-    lora_rank: int = 128
+    model_name: str = "thinkingmachines/Inkling-2-Mini-Base"  # Student model
+    lora_rank: int = 64
     renderer_name: str | None = None
     load_checkpoint_path: str | None = None  # Student checkpoint
 
     # Teacher configuration
-    teacher_model: str = "Qwen/Qwen3.5-9B"
+    teacher_model: str = "thinkingmachines/Inkling-2-Small"
     teacher_checkpoint: str | None = None
 
     # Dataset configuration

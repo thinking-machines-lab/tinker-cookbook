@@ -7,8 +7,8 @@ Conversations are built from native ``tml_renderers.chat.Message`` objects
 shape yet. Each model turn ends with a ``ModelEndSampling`` message carrying
 loss weight, so SFT trains the stop token the sampler relies on.
 
-``AudioPointer`` needs a local file path, so recipes decode HF audio rows once
-into a WAV cache via ``cache_wav``.
+Recipes decode HF audio rows once into a WAV cache via ``cache_wav``, and each
+``AudioPointer`` reads its WAV file into a base64 ``data:`` URI.
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ import numpy as np
 import tinker
 
 from tinker_cookbook import model_info
+from tinker_cookbook.audio_processing_utils import audio_file_data_uri
 from tinker_cookbook.renderers import get_renderer
 from tinker_cookbook.renderers.tml_v0 import TmlV0Renderer
 from tinker_cookbook.supervised.common import datum_from_model_input_weights
@@ -72,7 +73,7 @@ def prompt_messages(clip: Clip) -> list[chat.Message]:
         chat.Message(content=chat.Text(ASR_INSTRUCT_PROMPT), author=user),
         chat.Message(
             content=chat.AudioPointer(
-                location=clip["path"],
+                location=audio_file_data_uri(clip["path"], "wav"),
                 format=chat.AudioFormat.Wav,
                 num_frames=clip["num_frames"],
                 sample_rate=clip["sample_rate"],

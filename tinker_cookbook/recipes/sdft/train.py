@@ -8,14 +8,14 @@ provides per-token KL signals to train a student model.
 Example usage:
     # SciKnowEval (paper's science benchmark)
     python -m tinker_cookbook.recipes.sdft.train \
-        model_name=Qwen/Qwen3-8B \
+        model_name=Qwen/Qwen3.6-35B-A3B \
         dataset=sciknoweval \
         groups_per_batch=32 \
         learning_rate=2e-5
 
     # ToolAlpaca (paper's tool-use benchmark)
     python -m tinker_cookbook.recipes.sdft.train \
-        model_name=Qwen/Qwen3-8B \
+        model_name=Qwen/Qwen3.6-35B-A3B \
         dataset=toolalpaca \
         groups_per_batch=32 \
         learning_rate=2e-5
@@ -44,8 +44,8 @@ class CLIConfig:
     """Command-line configuration for SDFT training."""
 
     # Model
-    model_name: str = "Qwen/Qwen3-8B"
-    lora_rank: int = 128
+    model_name: str = "Qwen/Qwen3.6-35B-A3B"
+    lora_rank: int = 64
     renderer_name: str | None = None
     load_checkpoint_path: str | None = None
 

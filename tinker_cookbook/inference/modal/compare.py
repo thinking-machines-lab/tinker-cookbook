@@ -3,7 +3,7 @@
 Reports how often the two disagree on the greedy output, so you can gauge the
 behavior difference between the Tinker sampling client and the Modal deployment.
 
-    FINETUNE=my-ft MODEL=Qwen/Qwen3-8B modal run -m tinker_cookbook.inference.modal.compare \\
+    FINETUNE=my-ft MODEL=Qwen/Qwen3.5-4B modal run -m tinker_cookbook.inference.modal.compare \\
         --tinker-path tinker://<run-id>/sampler_weights/<name> --url https://<...>.modal.direct
 
 Pass --prompts path/to/prompts.json (a JSON list of strings) to use your own.

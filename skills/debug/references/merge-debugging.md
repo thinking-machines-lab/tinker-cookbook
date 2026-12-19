@@ -162,7 +162,7 @@ If merge issues persist and time is critical, serve the unmerged adapter via PEF
 from tinker_cookbook import weights
 
 weights.build_lora_adapter(
-    base_model="Qwen/Qwen3-8B",
+    base_model="Qwen/Qwen3.5-9B",
     adapter_path="./adapter",
     output_path="./peft_adapter",
 )
@@ -170,7 +170,7 @@ weights.build_lora_adapter(
 
 Then serve with vLLM:
 ```bash
-vllm serve Qwen/Qwen3-8B --lora-modules my_adapter=./peft_adapter
+vllm serve Qwen/Qwen3.5-9B --lora-modules my_adapter=./peft_adapter
 ```
 
 This avoids merge entirely — the engine applies the LoRA at inference time. It's slightly slower but eliminates merge-related bugs.

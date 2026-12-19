@@ -5,8 +5,8 @@ To run this task, use:
 python -m tinker_cookbook.eval.run_inspect_evals \
     model_path=tinker://your-model-path \
     tasks=tinker_cookbook.eval.custom_inspect_task:example_lm_as_judge \
-    renderer_name=role_colon \
-    model_name=Qwen/Qwen3.5-9B-Base
+    renderer_name=tml_v0 \
+    model_name=thinkingmachines/Inkling-2-Mini-Base
 """
 
 import tinker

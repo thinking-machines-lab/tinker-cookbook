@@ -37,7 +37,7 @@ from tinker_cookbook.renderers import get_renderer
 from tinker_cookbook.tokenizer_utils import get_tokenizer
 from tinker_cookbook.model_info import get_recommended_renderer_name
 
-MODEL_NAME = "Qwen/Qwen3-8B"  # Change this
+MODEL_NAME = "Qwen/Qwen3.5-9B"  # Change this
 
 # Setup
 tokenizer = get_tokenizer(MODEL_NAME)

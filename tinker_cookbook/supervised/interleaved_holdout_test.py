@@ -40,7 +40,7 @@ def _build(
         shuffle_seed=seed,
         stopping_strategy=stopping_strategy,
         common_config=ChatDatasetBuilderCommonConfig(
-            model_name_for_tokenizer="local-synthetic",
+            model_name_for_tokenizer="thinkingmachines/Inkling-2-Mini-Base",
             renderer_name="role_colon",
             batch_size=1,
             max_length=128,

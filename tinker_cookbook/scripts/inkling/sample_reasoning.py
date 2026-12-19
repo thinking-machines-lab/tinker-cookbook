@@ -92,7 +92,7 @@ class Config:
         default_factory=lambda: list(_EFFORT_NAME_TO_FLOAT.values()),
         doc="TMLv0 reasoning-effort values to compare.",
     )
-    model_name: str = chz.field(default="thinkingmachines/Inkling")
+    model_name: str = chz.field(default="thinkingmachines/Inkling-Small")
     base_url: str | None = None
     max_tokens: int | None = chz.field(
         default=None,

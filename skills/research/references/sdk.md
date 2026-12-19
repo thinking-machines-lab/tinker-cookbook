@@ -15,7 +15,7 @@ svc = ServiceClient(user_metadata={"experiment": "v1"}, project_id="my-project")
 
 # Create a new LoRA training client
 tc = svc.create_lora_training_client(
-    base_model="Qwen/Qwen3-8B", rank=32,
+    base_model="Qwen/Qwen3.5-9B", rank=32,
     seed=None, train_mlp=True, train_attn=True, train_unembed=True,
 ).result()
 

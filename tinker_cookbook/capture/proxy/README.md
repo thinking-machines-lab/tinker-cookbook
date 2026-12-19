@@ -106,8 +106,8 @@ which requires streaming.
 
 ```bash
 python -m tinker_cookbook.capture.proxy.serve --port 7462 \
-    --base-model Qwen/Qwen3-8B [--model-path tinker://...] \
-    [--store-data-dir DIR] [--renderer-name qwen3] \
+    --base-model Qwen/Qwen3.5-9B [--model-path tinker://...] \
+    [--store-data-dir DIR] [--renderer-name qwen3_5] \
     [--flush-interval-sec 1.0] [--max-queue-size 4096] [--max-batch-size 256]
 ```
 

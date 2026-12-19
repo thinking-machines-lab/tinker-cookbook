@@ -21,7 +21,7 @@ Usage::
 
     # Launch a single model
     uv run python -m tinker_cookbook.recipes.chat_sl.sweep.launch_all \
-        --only Qwen/Qwen3-8B
+        --only Qwen/Qwen3.5-9B
 """
 
 from __future__ import annotations
@@ -94,19 +94,14 @@ ALREADY_DONE: dict[str, ModelSweepConfig] = {
 # All new models to sweep, grouped by tier.
 NEW_MODELS: list[ModelSweepConfig] = [
     # --- Large ---
-    _cfg("nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-BF16", "large", "MoE Hybrid"),
     _cfg("Qwen/Qwen3.5-397B-A17B", "large", "MoE Hybrid+Vision"),
     _cfg("deepseek-ai/DeepSeek-V3.1", "large", "MoE Hybrid"),
     _cfg("moonshotai/Kimi-K2.6", "large", "MoE Reasoning+Vision"),
     # --- Medium ---
     _cfg("Qwen/Qwen3.6-35B-A3B", "medium", "MoE Hybrid+Vision"),
     _cfg("Qwen/Qwen3.6-27B", "medium", "Dense Hybrid+Vision"),
-    _cfg("Qwen/Qwen3.5-35B-A3B-Base", "medium", "MoE Base"),
     _cfg("openai/gpt-oss-120b", "medium", "MoE Reasoning"),
     # --- Small ---
-    _cfg("Qwen/Qwen3-8B", "small", "Dense Hybrid"),
-    _cfg("Qwen/Qwen3.5-9B-Base", "small", "Dense Base"),
-    _cfg("openai/gpt-oss-20b", "small", "MoE Reasoning"),
     _cfg("Qwen/Qwen3.5-9B", "small", "Dense Hybrid+Vision"),
     _cfg("Qwen/Qwen3.5-4B", "small", "Dense Hybrid+Vision"),
 ]

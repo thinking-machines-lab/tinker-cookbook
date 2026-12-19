@@ -115,7 +115,7 @@ adapter_dir = weights.download(
 
 ```python
 weights.build_hf_model(
-    base_model="Qwen/Qwen3-8B",
+    base_model="Qwen/Qwen3.5-9B",
     adapter_path="./adapter",
     output_path="./model",
     dtype="bfloat16",
@@ -129,7 +129,7 @@ Convert to PEFT format for vLLM/SGLang serving:
 
 ```python
 weights.build_lora_adapter(
-    base_model="Qwen/Qwen3-8B",
+    base_model="Qwen/Qwen3.5-9B",
     adapter_path="./adapter",
     output_path="./peft_adapter",
     trust_remote_code=None,

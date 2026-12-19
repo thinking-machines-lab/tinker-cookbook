@@ -60,8 +60,8 @@ def conversation_to_datum(
         from tinker_cookbook.renderers import get_renderer, TrainOnWhat
         from tinker_cookbook.tokenizer_utils import get_tokenizer
 
-        tokenizer = get_tokenizer("Qwen/Qwen3-8B")
-        renderer = get_renderer("qwen3", tokenizer)
+        tokenizer = get_tokenizer("Qwen/Qwen3.5-9B")
+        renderer = get_renderer("qwen3_5", tokenizer)
         messages = [
             {"role": "user", "content": "Hello"},
             {"role": "assistant", "content": "Hi there!"},
@@ -276,8 +276,8 @@ class FromConversationFileBuilder(ChatDatasetBuilder):
             file_path="data/conversations.jsonl",
             test_size=50,
             common_config=ChatDatasetBuilderCommonConfig(
-                model_name_for_tokenizer="Qwen/Qwen3-8B",
-                renderer_name="qwen3",
+                model_name_for_tokenizer="Qwen/Qwen3.5-9B",
+                renderer_name="qwen3_5",
                 max_length=2048,
                 batch_size=8,
             ),
@@ -333,10 +333,12 @@ class FromConversationFileBuilder(ChatDatasetBuilder):
             else TrainOnWhat.ALL_ASSISTANT_MESSAGES
         )
 
+        renderer = self.renderer
+
         # Define mapping function
         def flatmap_fn(row: dict) -> list[tinker.Datum]:
             return conversation_to_datums(
-                row["messages"], self.renderer, self.common_config.max_length, train_on_what
+                row["messages"], renderer, self.common_config.max_length, train_on_what
             )
 
         # Create supervised dataset
@@ -527,9 +529,11 @@ class InterleavedChatDatasetBuilder(ChatDatasetBuilder):
             else TrainOnWhat.ALL_ASSISTANT_MESSAGES
         )
 
+        renderer = self.renderer
+
         def flatmap_fn(row: dict) -> list[tinker.Datum]:
             return conversation_to_datums(
-                row["messages"], self.renderer, self.common_config.max_length, train_on_what
+                row["messages"], renderer, self.common_config.max_length, train_on_what
             )
 
         train_dataset = SupervisedDatasetFromHFDataset(

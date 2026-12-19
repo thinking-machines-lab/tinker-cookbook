@@ -290,7 +290,7 @@ def get_model_attributes(model_name: str) -> ModelAttributes:
     """Get model metadata by name.
 
     Args:
-        model_name: HuggingFace model identifier (e.g. ``"meta-llama/Llama-3.1-8B"``).
+        model_name: HuggingFace model identifier (e.g. ``"Qwen/Qwen3.5-9B"``).
             An optional ``:checkpoint`` suffix is stripped before lookup.
 
     Returns:
@@ -304,7 +304,7 @@ def get_model_attributes(model_name: str) -> ModelAttributes:
 
         from tinker_cookbook.model_info import get_model_attributes
 
-        attrs = get_model_attributes("Qwen/Qwen3-8B")
+        attrs = get_model_attributes("Qwen/Qwen3.5-9B")
         print(attrs.size_str, attrs.recommended_renderers)
     """
     model_name = model_name.split(":", 1)[0]
@@ -353,7 +353,7 @@ def get_recommended_renderer_names(model_name: str) -> list[str]:
 
     Args:
         model_name (str): HuggingFace model identifier
-            (e.g. ``"Qwen/Qwen3-8B"``).
+            (e.g. ``"Qwen/Qwen3.5-9B"``).
 
     Returns:
         list[str]: Renderer names ordered by recommendation (most
@@ -367,7 +367,7 @@ def get_recommended_renderer_name(model_name: str) -> str:
 
     Args:
         model_name (str): HuggingFace model identifier
-            (e.g. ``"Qwen/Qwen3-8B"``).
+            (e.g. ``"Qwen/Qwen3.5-9B"``).
 
     Returns:
         str: The top recommended renderer name for this model.

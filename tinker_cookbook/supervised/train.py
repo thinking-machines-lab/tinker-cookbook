@@ -65,7 +65,7 @@ class Config:
     Attributes:
         log_path (str): Directory for checkpoints, metrics, and trace files.
             Tilde (``~``) is expanded automatically.
-        model_name (str): HuggingFace model identifier (e.g. ``"Qwen/Qwen3-8B"``).
+        model_name (str): HuggingFace model identifier (e.g. ``"Qwen/Qwen3.5-9B"``).
         recipe_name (str): Slug identifying the recipe driving this run
             (e.g. ``"recipe_sl_basic"``).  Attached as ``user_metadata`` on the
             ``ServiceClient`` so all downstream training/sampling calls inherit it.
@@ -124,7 +124,7 @@ class Config:
 
         config = train.Config(
             log_path=cli_utils.runs_path("sft-run"),
-            model_name="Qwen/Qwen3-8B",
+            model_name="Qwen/Qwen3.5-9B",
             dataset_builder=my_dataset_builder,
             learning_rate=1e-4,
         )

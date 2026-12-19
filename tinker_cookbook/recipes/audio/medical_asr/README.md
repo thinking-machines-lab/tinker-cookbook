@@ -1,6 +1,6 @@
 # Medical ASR (EkaCare)
 
-This recipe fine-tunes Inkling on specialist medical vocabulary — the
+This recipe fine-tunes Inkling-Small on specialist medical vocabulary — the
 domain-adaptation companion to the [`../asr/`](../asr/) LibriSpeech recipe.
 Where LibriSpeech shows the pipeline, this shows a distribution the base model
 actually struggles with: zero-shot, roughly one in five annotated medical
@@ -16,15 +16,15 @@ memorized vocabulary.
 
 Results (12 epochs over the ~2,895-clip train split):
 
-| metric | Inkling | post-SFT |
+| metric | Inkling-Small | post-SFT |
 |---|---:|---:|
-| `test/wer` | 0.157 | **0.072** |
-| `test/entity_hit_rate` | 0.806 | **0.915** |
-| `test/entity_cer` | 0.102 | **0.037** |
+| `test/wer` | 0.193 | **0.092** |
+| `test/entity_hit_rate` | 0.776 | **0.883** |
+| `test/entity_cer` | 0.112 | **0.052** |
 
-Concretely, `test/entity_hit_rate` means the base model gets 80.6% of the
+Concretely, `test/entity_hit_rate` means the base model gets 77.6% of the
 complex medical terms (drug names, findings, dosages) right, and SFT improves
-that to 91.5% — from missing one term in five to fewer than one in eleven.
+that to 88.3% — from missing about one term in five to about one in nine.
 
 ## Requirements
 

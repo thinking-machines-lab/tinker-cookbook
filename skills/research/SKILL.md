@@ -40,9 +40,9 @@ Model type fundamentally affects how you train and what to expect.
 
 | Type | What it is | Training implications | Examples |
 |------|-----------|----------------------|----------|
-| **Base** | Pre-trained only, no instruction tuning | Full post-training pipeline (SFT then RL). Has a renderer but no instruction-following behavior out of the box. | `Qwen3.5-9B-Base`, `Qwen3.5-35B-A3B-Base` |
+| **Base** | Pre-trained only, no instruction tuning | Full post-training pipeline (SFT then RL). Has a renderer but no instruction-following behavior out of the box. | `Inkling-2-Mini-Base` |
 | **Reasoning** | Trained for chain-of-thought with `<think>` blocks | Produces long reasoning traces. Need higher `max_tokens`. Training data should include thinking. | `DeepSeek-R1-Distill-Qwen-7B` |
-| **Hybrid** | Supports both thinking and non-thinking modes | **Tricky:** Must use correct renderer variant. `_disable_thinking` for direct answers, default for reasoning. Wrong choice silently corrupts training. | `Qwen3-8B`, `Kimi-K2.6` |
+| **Hybrid** | Supports both thinking and non-thinking modes | **Tricky:** Must use correct renderer variant. `_disable_thinking` for direct answers, default for reasoning. Wrong choice silently corrupts training. | `Qwen3.5-9B`, `Kimi-K2.6` |
 | **Vision** | Multimodal (text + images) | Needs VL-capable renderer + image_processor. Image token count must match. | `Qwen3.6-35B-A3B`, `Qwen3.5-397B-A17B` |
 
 **Always resolve the renderer automatically:**
@@ -279,7 +279,7 @@ cd tinker-cookbook && pip install -e .                 # Cookbook
 ```python
 import tinker
 svc = tinker.ServiceClient()
-tc = svc.create_lora_training_client(base_model="Qwen/Qwen3.5-9B-Base", rank=32).result()
+tc = svc.create_lora_training_client(base_model="thinkingmachines/Inkling-2-Mini-Base", rank=32).result()
 print(tc.get_info())
 ```
 
@@ -305,14 +305,14 @@ The cookbook uses `chz` blueprints for config — they give you CLI overridabili
 ```python
 import asyncio
 import chz
-from tinker_cookbook import cli_utils, model_info
+from tinker_cookbook import cli_utils
 from tinker_cookbook.recipes.chat_sl import chat_datasets
 from tinker_cookbook.renderers import TrainOnWhat
 from tinker_cookbook.supervised import train
 from tinker_cookbook.supervised.types import ChatDatasetBuilderCommonConfig
 
-model_name = "Qwen/Qwen3.5-9B-Base"
-renderer_name = model_info.get_recommended_renderer_name(model_name)
+model_name = "thinkingmachines/Inkling-2-Mini-Base"
+renderer_name = "tml_v0"  # teach the base model the Inkling chat format
 common_config = ChatDatasetBuilderCommonConfig(
     model_name_for_tokenizer=model_name,
     renderer_name=renderer_name,
@@ -352,7 +352,7 @@ from tinker_cookbook import cli_utils, model_info
 from tinker_cookbook.recipes.math_rl.math_env import Gsm8kDatasetBuilder
 from tinker_cookbook.rl import train
 
-model_name = "Qwen/Qwen3.5-9B-Base"
+model_name = "thinkingmachines/Inkling-2-Mini-Base"
 renderer_name = model_info.get_recommended_renderer_name(model_name)
 builder = Gsm8kDatasetBuilder(
     batch_size=128, group_size=16,
@@ -393,7 +393,7 @@ from tinker_cookbook.preference.dpo_datasets import DPODatasetBuilderFromCompari
 from tinker_cookbook.recipes.preference.datasets import HHHComparisonBuilder
 from tinker_cookbook.supervised.types import ChatDatasetBuilderCommonConfig
 
-model_name = "Qwen/Qwen3.5-9B-Base"
+model_name = "thinkingmachines/Inkling-2-Mini-Base"
 renderer_name = model_info.get_recommended_renderer_name(model_name)
 common_config = ChatDatasetBuilderCommonConfig(
     model_name_for_tokenizer=model_name,
@@ -431,8 +431,8 @@ from tinker_cookbook.distillation.datasets import (
     DistillationDatasetConfig, PromptOnlyDatasetBuilder, TeacherConfig,
 )
 
-student_model = "Qwen/Qwen3.5-9B-Base"
-teacher_model = "Qwen/Qwen3-8B"
+student_model = "thinkingmachines/Inkling-2-Mini-Base"
+teacher_model = "thinkingmachines/Inkling-2-Small"
 renderer_name = model_info.get_recommended_renderer_name(student_model)
 
 teacher_config = TeacherConfig(base_model=teacher_model)
@@ -447,7 +447,7 @@ config = train_on_policy.Config(
     )],
     model_name=student_model,
     renderer_name=renderer_name,
-    learning_rate=1e-4, lora_rank=128,
+    learning_rate=1e-4, lora_rank=64,
     kl_penalty_coef=1.0, kl_discount_factor=0.0,
     log_path=cli_utils.runs_path("distillation"),
 )
@@ -569,7 +569,7 @@ tc = svc.create_training_client_from_state_with_optimizer(path=record.state_path
 from tinker_cookbook import weights
 
 adapter_dir = weights.download(tinker_path="tinker://run-id/external_weights/final", output_dir="./adapter")
-weights.build_hf_model(base_model="Qwen/Qwen3-8B", adapter_path=adapter_dir,
+weights.build_hf_model(base_model="Qwen/Qwen3.5-9B", adapter_path=adapter_dir,
                        output_path="./model", dtype="bfloat16")
 weights.publish_to_hf_hub(model_path="./model", repo_id="user/my-model", private=True)
 ```

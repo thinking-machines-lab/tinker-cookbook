@@ -64,7 +64,7 @@ def load_clips(
 ) -> tuple[Clip, ...]:
     """Stream LibriSpeech clips into a local WAV cache (dataset builders and WER
     evaluator share one load via the cache)."""
-    # AudioPointer needs a local file path, so cache each streamed clip as a WAV.
+    # Cache each streamed clip as a WAV; prompts read it into a data: URI.
     wav_dir = Path(audio_cache_dir).expanduser() / split.replace(".", "_")
     wav_dir.mkdir(parents=True, exist_ok=True)
     ds = datasets.load_dataset("openslr/librispeech_asr", "other", split=split, streaming=True)

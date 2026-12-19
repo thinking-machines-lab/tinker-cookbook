@@ -26,6 +26,7 @@ import chz
 import tinker
 
 from tinker_cookbook import model_info
+from tinker_cookbook.audio_processing_utils import audio_file_data_uri
 from tinker_cookbook.renderers import Message, get_renderer, get_text_content
 from tinker_cookbook.tokenizer_utils import get_tokenizer
 
@@ -143,7 +144,7 @@ def _build_chat_messages(audio: AudioInput) -> list[Message]:
                 chat.Message(content=chat.Text(_PROMPT), author=user),
                 chat.Message(
                     content=chat.AudioPointer(
-                        location=str(audio.path),
+                        location=audio_file_data_uri(audio.path, audio.format),
                         format=(
                             chat.AudioFormat.Flac
                             if audio.format == "flac"
@@ -173,7 +174,7 @@ class Config:
         doc="Optional local WAV path; defaults to a public Hugging Face LibriSpeech sample.",
     )
     model_name: str = chz.field(
-        default="thinkingmachines/Inkling",
+        default="thinkingmachines/Inkling-Small",
         doc="Audio-capable Tinker base model.",
     )
     base_url: str | None = chz.field(default=None, doc="Optional Tinker service URL.")

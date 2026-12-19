@@ -58,10 +58,6 @@ SAMPLE_TOOLS: list[ToolSpec] = [
 # Model configurations for testing
 MODEL_CONFIGS = [
     {
-        "model_name": "Qwen/Qwen3-8B",
-        "renderer_name": "qwen3",
-    },
-    {
         "model_name": "Qwen/Qwen3.6-35B-A3B",
         "renderer_name": "qwen3_5_disable_thinking",
     },
@@ -78,7 +74,7 @@ MODEL_CONFIGS = [
         "renderer_name": "kimi_k26_disable_thinking",
     },
     {
-        "model_name": "openai/gpt-oss-20b",
+        "model_name": "openai/gpt-oss-120b",
         "renderer_name": "gpt_oss_medium_reasoning",
     },
 ]

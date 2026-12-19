@@ -35,7 +35,7 @@ from tinker_cookbook.utils.lr_scheduling import LRSchedule
 
 @chz.chz
 class CLIConfig:
-    model_name: str = "Qwen/Qwen3.5-9B-Base"
+    model_name: str = "thinkingmachines/Inkling-2-Mini-Base"
     dataset: str = "hhh"  # hhh, helpsteer3, or ultrafeedback
     load_checkpoint_path: str | None = None
     renderer_name: str | None = None
@@ -158,7 +158,8 @@ from tinker_cookbook.supervised.types import ChatDatasetBuilderCommonConfig
 
 @chz.chz
 class CLIConfig:
-    base_model: str = "Qwen/Qwen3.5-9B-Base"
+    base_model: str = "thinkingmachines/Inkling-2-Mini-Base"
+    renderer_name: str | None = None  # policy renderer; tml_v0 for Mini-Base
     lora_rank: int = 64
     batch_size: int = 256
     max_length: int = 16384
@@ -170,8 +171,16 @@ class CLIConfig:
     max_steps: int | None = None
 
 
+def policy_renderer_name(cli: CLIConfig) -> str:
+    if cli.renderer_name is not None:
+        return cli.renderer_name
+    if cli.base_model.split(":", 1)[0] == "thinkingmachines/Inkling-2-Mini-Base":
+        return "tml_v0"
+    return model_info.get_recommended_renderer_name(cli.base_model)
+
+
 def sft_stage(cli: CLIConfig, log_path: str):
-    renderer_name = model_info.get_recommended_renderer_name(cli.base_model)
+    renderer_name = policy_renderer_name(cli)
     common = ChatDatasetBuilderCommonConfig(
         model_name_for_tokenizer=cli.base_model, renderer_name=renderer_name,
         max_length=cli.max_length, batch_size=cli.batch_size,
@@ -187,6 +196,8 @@ def sft_stage(cli: CLIConfig, log_path: str):
 
 
 def train_rm(cli: CLIConfig, log_path: str):
+    # The RM trains on the first weight-1 token as the "A"/"B" label.
+    # tml_v0 puts <|message_model|> there; the registry renderer puts the label.
     renderer_name = model_info.get_recommended_renderer_name(cli.base_model)
     common = ChatDatasetBuilderCommonConfig(
         model_name_for_tokenizer=cli.base_model, renderer_name=renderer_name,
@@ -208,9 +219,10 @@ async def train_rl(cli: CLIConfig, log_path: str, sft_log: str, rm_log: str):
     rm_ckpt = checkpoint_utils.get_last_checkpoint(rm_log)
     assert sft_ckpt and rm_ckpt, "SFT and RM checkpoints required"
 
-    renderer_name = model_info.get_recommended_renderer_name(cli.base_model)
+    renderer_name = policy_renderer_name(cli)
     preference_model = PreferenceModelBuilderFromChatRenderer(
-        renderer_name=renderer_name, model_name=cli.base_model,
+        renderer_name=model_info.get_recommended_renderer_name(cli.base_model),
+        model_name=cli.base_model,
         rm_weights_path=rm_ckpt.sampler_path,
     )
     config = train.Config(

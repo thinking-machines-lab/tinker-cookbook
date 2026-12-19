@@ -92,10 +92,13 @@ def _resolve_image_input(configured_path: str | None) -> ImageInput:
     )
 
 
+def _data_uri(image: ImageInput) -> str:
+    mime = "image/png" if image.format == "PNG" else "image/jpeg"
+    return f"data:{mime};base64," + base64.b64encode(image.path.read_bytes()).decode("ascii")
+
+
 def _build_openai_messages(image: ImageInput, prompt: str) -> list[Message]:
     chat = import_module("tml_renderers.chat")
-    mime = "image/png" if image.format == "PNG" else "image/jpeg"
-    image_base64 = base64.b64encode(image.path.read_bytes()).decode("ascii")
     # tml-renderers 0.2.1 and earlier have no from_openai_chat_dicts. There, pass
     # openai_messages_to_tinker(<these dicts>) to the renderer instead.
     return cast(
@@ -109,7 +112,7 @@ def _build_openai_messages(image: ImageInput, prompt: str) -> list[Message]:
                         {
                             "type": "image_url",
                             "image_url": {
-                                "url": f"data:{mime};base64,{image_base64}",
+                                "url": _data_uri(image),
                             },
                         },
                     ],
@@ -129,7 +132,7 @@ def _build_chat_messages(image: ImageInput, prompt: str) -> list[Message]:
                 chat.Message(content=chat.Text(prompt), author=user),
                 chat.Message(
                     content=chat.ImagePointer(
-                        location=str(image.path),
+                        location=_data_uri(image),
                         format=(
                             chat.ImageFormat.Png if image.format == "PNG" else chat.ImageFormat.Jpeg
                         ),
@@ -158,7 +161,7 @@ class Config:
     )
     prompt: str = chz.field(default=_DEFAULT_PROMPT, doc="Question to ask about the image.")
     model_name: str = chz.field(
-        default="thinkingmachines/Inkling",
+        default="thinkingmachines/Inkling-Small",
         doc="Vision-language Tinker base model.",
     )
     base_url: str | None = chz.field(default=None, doc="Optional Tinker service URL.")

@@ -20,7 +20,7 @@ class ModelCardConfig:
     Example::
 
         config = ModelCardConfig(
-            base_model="Qwen/Qwen3-8B",
+            base_model="Qwen/Qwen3.5-9B",
             datasets=["my-org/my-dataset"],
             tags=["sft"],
             license="apache-2.0",
@@ -28,7 +28,7 @@ class ModelCardConfig:
     """
 
     base_model: str
-    """HuggingFace model ID used as the base (e.g. ``"Qwen/Qwen3-8B"``)."""
+    """HuggingFace model ID used as the base (e.g. ``"Qwen/Qwen3.5-9B"``)."""
 
     datasets: list[str] = field(default_factory=list)
     """HuggingFace dataset IDs used for training."""

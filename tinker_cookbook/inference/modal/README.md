@@ -22,7 +22,7 @@ pre-created Modal secrets are needed.
 ```bash
 modal run -m tinker_cookbook.inference.modal.prepare \
   --tinker-path tinker://<run-id>/external_weights/<name> \
-  --base-model Qwen/Qwen3-8B --name my-finetune
+  --base-model Qwen/Qwen3.5-4B --name my-finetune
 ```
 
 Merges the adapter into the base model and writes the result to the
@@ -31,7 +31,7 @@ Merges the adapter into the base model and writes the result to the
 ## Serve
 
 ```bash
-FINETUNE=my-finetune MODEL=Qwen/Qwen3-8B modal deploy -m tinker_cookbook.inference.modal.serve
+FINETUNE=my-finetune MODEL=Qwen/Qwen3.5-4B modal deploy -m tinker_cookbook.inference.modal.serve
 ```
 
 `modal deploy` gives a persistent URL; `modal run` spins up a replica and runs a
@@ -54,7 +54,7 @@ curl $URL/v1/chat/completions -H "Content-Type: application/json" -d '{
 Modal endpoint and reports how often they disagree:
 
 ```bash
-FINETUNE=my-finetune MODEL=Qwen/Qwen3-8B \
+FINETUNE=my-finetune MODEL=Qwen/Qwen3.5-4B \
   modal run -m tinker_cookbook.inference.modal.compare \
   --tinker-path tinker://<run-id>/sampler_weights/<name> --url $URL
 ```

@@ -56,9 +56,10 @@ def _():
     import torch
     from tinker import TensorData
 
+    from tinker_cookbook import tokenizer_utils
     from tinker_cookbook.renderers import get_renderer, get_text_content
 
-    return TensorData, get_renderer, get_text_content, re, tinker, torch
+    return TensorData, get_renderer, get_text_content, re, tinker, tokenizer_utils, torch
 
 
 @app.cell(hide_code=True)
@@ -66,7 +67,7 @@ def _(mo):
     mo.md(r"""
     ## Setup
 
-    Create a LoRA training client and a renderer. We use Qwen3.5-9B-Base (a base/pretrained model) since RL works well from a base model that has broad knowledge but hasn't been instruction-tuned.
+    Create a LoRA training client and a renderer. We use Inkling-2-Mini-Base (a base/pretrained model) since RL works well from a base model that has broad knowledge but hasn't been instruction-tuned.
     """)
     return
 
@@ -79,7 +80,7 @@ def _(mo):
 
 
 @app.cell
-async def _(api_key, get_renderer, mo, tinker):
+async def _(api_key, get_renderer, mo, tinker, tokenizer_utils):
     import os
 
     mo.stop(
@@ -90,14 +91,15 @@ async def _(api_key, get_renderer, mo, tinker):
     if api_key.value:
         os.environ["TINKER_API_KEY"] = api_key.value
 
-    base_model = "Qwen/Qwen3.5-9B-Base"
+    base_model = "thinkingmachines/Inkling-2-Mini-Base"
 
     service_client = tinker.ServiceClient()
     training_client = await service_client.create_lora_training_client(
         base_model=base_model, rank=32
     )
-    tokenizer = training_client.get_tokenizer()
-    renderer = get_renderer("role_colon", tokenizer)
+    # Inkling models need the TML tokenizer, which the cookbook loads; the SDK's get_tokenizer() does not.
+    tokenizer = tokenizer_utils.get_tokenizer(base_model)
+    renderer = get_renderer("inkling2_role_colon", tokenizer)
 
     sampling_params = tinker.SamplingParams(
         max_tokens=256,

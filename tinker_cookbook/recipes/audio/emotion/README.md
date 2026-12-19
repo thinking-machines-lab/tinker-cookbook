@@ -1,6 +1,6 @@
 # Emotion + speech recognition (Expresso)
 
-This recipe fine-tunes Inkling to classify speaking style and transcribe
+This recipe fine-tunes Inkling-Small to classify speaking style and transcribe
 speech, with the classic 2-stage SFT+RL setup. (New to audio input? Start
 with the sampling example in [`../README.md`](../README.md).)
 
@@ -20,11 +20,11 @@ We perform the classic 2-stage SFT+RL training with shared prompt, output format
 
 Results:
 
-| metric | Inkling | post-SFT | post-RL |
+| metric | Inkling-Small | post-SFT | post-RL |
 |---|---:|---:|---:|
-| `test/emotion_accuracy` | 0.361 | 0.757 | **0.852** |
-| `test/emotion_macro_f1` | 0.383 | 0.758 | **0.861** |
-| `test/wer` | 0.095 | 0.050 | **0.044** |
+| `test/emotion_accuracy` | 0.461 | 0.764 | **0.864** |
+| `test/emotion_macro_f1` | 0.489 | 0.767 | **0.873** |
+| `test/wer` | 0.086 | **0.048** | 0.049 |
 
 
 > Note: the goal is to showcase how to SFT + RL audio model with tinker, we did not optimize the configuration nor tune hyper-parameters for optimal performance on this benchmark.

@@ -34,8 +34,8 @@ from tinker_cookbook.distillation.datasets import (
 
 @chz.chz
 class CLIConfig:
-    model_name: str = "Qwen/Qwen3.5-9B-Base"
-    teacher_model: str = "Qwen/Qwen3-8B"
+    model_name: str = "thinkingmachines/Inkling-2-Mini-Base"
+    teacher_model: str = "thinkingmachines/Inkling-2-Small"
     dataset: str = "deepmath"
     group_size: int = 4
     groups_per_batch: int = 1024
@@ -43,7 +43,7 @@ class CLIConfig:
     max_tokens: int = 4096
     kl_penalty_coef: float = 1.0
     kl_discount_factor: float = 0.0
-    lora_rank: int = 128
+    lora_rank: int = 64
     renderer_name: str | None = None
     load_checkpoint_path: str | None = None
     log_path: str | None = None
