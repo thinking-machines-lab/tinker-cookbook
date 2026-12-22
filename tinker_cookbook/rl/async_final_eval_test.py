@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -46,9 +46,6 @@ def _run(
     if deterministic_clock:
         monkeypatch.setattr(train.time, "monotonic", lambda: clock[0])
 
-    async def fake_save_checkpoint(**kwargs: Any) -> dict[str, str]:
-        return {"sampler_path": "sampler", "state_path": "state"}
-
     async def fake_rollout(*args: Any, **kwargs: Any) -> MagicMock:
         return MagicMock(name="trajectory_group")
 
@@ -74,7 +71,6 @@ def _run(
                 before_delayed_eval_returns()
         return {"eval/score": float(step)}
 
-    monkeypatch.setattr(train.checkpoint_utils, "save_checkpoint_async", fake_save_checkpoint)
     monkeypatch.setattr(train, "do_group_rollout_and_filter_constant_reward", fake_rollout)
     monkeypatch.setattr(train, "do_train_step_and_get_sampling_client", fake_train_step)
     monkeypatch.setattr(train, "run_evaluations_parallel", fake_run_evals)
@@ -97,13 +93,17 @@ def _run(
         ),
     )
 
+    training_client = MagicMock()
+    training_client.save_weights_and_get_sampling_client = AsyncMock(
+        return_value=MagicMock(name="initial_sampling_client")
+    )
     asyncio.run(
         train.do_async_training(
             start_batch=start_batch,
             end_batch=end_batch,
             num_batches=end_batch,
             config=config,
-            training_client=MagicMock(),
+            training_client=training_client,
             kl_reference_client=None,
             evaluators=[MagicMock()],
             dataset=_Dataset(),

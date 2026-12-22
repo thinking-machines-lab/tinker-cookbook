@@ -145,6 +145,9 @@ async def cli_main(cli_config: CLIConfig, env: Any | None):
         dataset_builder=dataset_builder,
         model_name=cli_config.model_name,
         recipe_name="recipe_verifiers_rl",
+        # verifiers_env builds TokensWithLogprobs without sequence_id, which
+        # stable_reinforce needs for provenance.
+        loss_fn="importance_sampling",
         renderer_name=cli_config.renderer_name,
         max_tokens=cli_config.max_tokens,
         temperature=cli_config.temperature,

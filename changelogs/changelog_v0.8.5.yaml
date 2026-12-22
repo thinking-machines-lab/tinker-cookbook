@@ -1,0 +1,23 @@
+New:
+  - >-
+    Support using decision models via `tml-inference`.
+  - >-
+    Async RL training writes rollout transcripts (`train.html` and `train_logtree.json`) for each
+    step.
+Changes:
+  - >-
+    Async RL training no longer saves a full checkpoint at startup.
+Fixed:
+  - >-
+    Rolling checkpoints, and periodic checkpoints with `async_periodic_saves=True`, contain the
+    weights of their own step. Before, they could contain a later step's weights.
+Deprecations:
+  - >-
+    `AsyncConfig.loss_fn` is deprecated and will be removed in `0.9.0`. Set `Config.loss_fn`,
+    which now applies to both sync and async RL.
+Breaking changes:
+  - >-
+    Sync RL training uses `stable_reinforce` by default, as async RL does. Set
+    `Config.loss_fn="importance_sampling"` to keep the previous loss, for example with a custom
+    `TokenCompleter` that doesn't set `sequence_id`.
+Dependencies: []

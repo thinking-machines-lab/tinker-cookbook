@@ -559,6 +559,82 @@ def init_trace(
         _current_trace.reset(tok_t)
 
 
+@dataclass
+class LogtreeFragment:
+    """Logtree content captured outside any trace, to be attached to one later.
+
+    Produced by :func:`capture_fragment` and consumed by :func:`attach_fragment`.
+    Holds only plain data (nodes, strings, and dicts), so it can be pickled.
+
+    Attributes:
+        nodes (list[Node | str]): Top-level nodes logged inside the capture.
+        css (list[str]): Deduplicated formatter CSS registered inside the capture.
+    """
+
+    nodes: list["Node | str"] = field(default_factory=list)
+    css: list[str] = field(default_factory=list)
+
+
+@contextmanager
+def capture_fragment() -> Iterator[LogtreeFragment]:
+    """Capture logtree output into a detached fragment.
+
+    Logging inside the block goes to a private trace that belongs to the
+    current task, independent of any active trace. When the block exits
+    (normally or with an exception), the yielded fragment holds what was
+    logged. Header levels continue from the enclosing trace, if any, so the
+    fragment renders the same way when attached at the same depth.
+
+    This lets concurrent tasks that start before a trace exists log their
+    output, and lets the caller decide later which fragments to keep.
+
+    Example:
+        with logtree.capture_fragment() as fragment:
+            logtree.log_text("rollout details")
+        ...
+        with logtree.init_trace("Report", path="out.html"):
+            logtree.attach_fragment(fragment)
+    """
+    fragment = LogtreeFragment()
+    capture_trace = Trace("fragment", None, write_on_error=False)
+    header_depth = _header_depth.get() if _current_trace.get() is not None else ()
+
+    tok_t = _current_trace.set(capture_trace)
+    tok_s = _container_stack.set((capture_trace.root,))
+    tok_h = _header_depth.set(header_depth or (1,))
+    tok_d = _logging_disabled.set(False)
+    try:
+        yield fragment
+    finally:
+        _logging_disabled.reset(tok_d)
+        _header_depth.reset(tok_h)
+        _container_stack.reset(tok_s)
+        _current_trace.reset(tok_t)
+        fragment.nodes = list(capture_trace.root.children)
+        fragment.css = sorted(capture_trace._formatter_css)
+
+
+def attach_fragment(fragment: LogtreeFragment) -> None:
+    """Append a captured fragment to the current container of the active trace.
+
+    The fragment's formatter CSS is merged into the active trace
+    (deduplicated). Does nothing when logging is disabled.
+
+    Args:
+        fragment: Fragment produced by :func:`capture_fragment`.
+    """
+    if not _is_logging_enabled():
+        return
+    trace = _current_trace.get()
+    assert trace is not None  # _is_logging_enabled() ensures this
+    for css in fragment.css:
+        trace._register_formatter_css(css)
+    stack = _container_stack.get()
+    if not stack:
+        raise RuntimeError("No active container to append to")
+    stack[-1].children.extend(fragment.nodes)
+
+
 @contextmanager
 def scope_header(title: str, **attrs: Any) -> Iterator[None]:
     """

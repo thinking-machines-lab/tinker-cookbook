@@ -1,5 +1,6 @@
 """Tests for checkpoint_utils path handling."""
 
+import asyncio
 import json
 import tempfile
 import time
@@ -449,6 +450,57 @@ async def test_save_failure_is_swallowed():
 
 
 @pytest.mark.asyncio
+async def test_rolling_save_is_submitted_before_returning():
+    """save_state is submitted before maybe_save_rolling_async returns; recording waits."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        requests: list[str] = []
+        save_futures: list[Future[MagicMock]] = []
+
+        def _save_state(
+            name: str, ttl_seconds: int | None = None
+        ) -> AwaitableConcurrentFuture[MagicMock]:
+            requests.append(f"save_state:{name}")
+            future: Future[MagicMock] = Future()
+            save_futures.append(future)
+            return AwaitableConcurrentFuture(future)
+
+        mock_training_client = MagicMock()
+        mock_training_client.save_state = MagicMock(side_effect=_save_state)
+        mgr = CheckpointManager(
+            training_client=mock_training_client,
+            service_client=MagicMock(),
+            log_path=tmpdir,
+            rolling_save_every=1,
+        )
+        checkpoints_file = Path(tmpdir) / "checkpoints.jsonl"
+
+        loop_state = {"batch": 1}
+        await mgr.maybe_save_rolling_async(step=1, loop_state=loop_state)
+        # The caller's next training request, submitted without yielding.
+        requests.append("forward_backward")
+        assert requests == ["save_state:000001", "forward_backward"]
+
+        # Nothing is recorded until the save finishes, and later changes to the
+        # caller's loop_state are not recorded.
+        loop_state["batch"] = 2
+        await asyncio.sleep(0)
+        assert mgr._pending_rolling_task is not None
+        assert not mgr._pending_rolling_task.done()
+        assert not checkpoints_file.exists()
+
+        save_futures[0].set_result(MagicMock(path="tinker://run/state/000001"))
+        await mgr._pending_rolling_task
+        assert [json.loads(line) for line in checkpoints_file.read_text().splitlines()] == [
+            {
+                "name": "000001",
+                "batch": 1,
+                "state_path": "tinker://run/state/000001",
+                "rolling": True,
+            }
+        ]
+
+
+@pytest.mark.asyncio
 async def test_delete_failure_is_swallowed():
     """A failed delete should be logged but not raise."""
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -536,6 +588,53 @@ async def test_async_periodic_saves_fire_and_forget():
         assert len(ckpts) == 1
         assert ckpts[0].state_path == "tinker://run/state/000005"
         assert ckpts[0].sampler_path == "tinker://run/sampler/000005"
+
+
+@pytest.mark.asyncio
+async def test_async_periodic_save_is_submitted_before_returning():
+    """Both saves are submitted before maybe_save_async returns; recording waits."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        requests: list[str] = []
+        save_futures: list[Future[MagicMock]] = []
+
+        def _save(kind: str):
+            def _submit(
+                name: str, ttl_seconds: int | None = None
+            ) -> AwaitableConcurrentFuture[MagicMock]:
+                requests.append(f"{kind}:{name}")
+                future: Future[MagicMock] = Future()
+                save_futures.append(future)
+                return AwaitableConcurrentFuture(future)
+
+            return MagicMock(side_effect=_submit)
+
+        mock_training_client = MagicMock()
+        mock_training_client.save_state = _save("save_state")
+        mock_training_client.save_weights_for_sampler = _save("save_weights_for_sampler")
+        mgr = CheckpointManager(
+            training_client=mock_training_client,
+            service_client=MagicMock(),
+            log_path=tmpdir,
+            save_every=1,
+            async_periodic_saves=True,
+        )
+
+        await mgr.maybe_save_async(step=1, loop_state={"batch": 1})
+        # The caller's next training request, submitted without yielding.
+        requests.append("forward_backward")
+        assert requests == [
+            "save_state:000001",
+            "save_weights_for_sampler:000001",
+            "forward_backward",
+        ]
+        assert not (Path(tmpdir) / "checkpoints.jsonl").exists()
+
+        for kind, future in zip(("state", "sampler"), save_futures):
+            future.set_result(MagicMock(path=f"tinker://run/{kind}/000001"))
+        await mgr.finalize_async()
+        [record] = load_checkpoints_file(tmpdir)
+        assert record.state_path == "tinker://run/state/000001"
+        assert record.sampler_path == "tinker://run/sampler/000001"
 
 
 @pytest.mark.asyncio

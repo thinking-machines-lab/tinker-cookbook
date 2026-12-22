@@ -130,8 +130,6 @@ async def test_cli_main_async_config_enables_stable_reinforce_and_inflight_weigh
     assert pickle.loads(pickle.dumps(group_builder)) == group_builder
 
     assert sync_cfg.async_config is None
-    assert sync_cfg.training_loss_fn() == "importance_sampling"
-    assert sync_cfg.records_stability_info() is False
     assert sync_cfg.sampling_client_kind() == "snapshot"
 
 

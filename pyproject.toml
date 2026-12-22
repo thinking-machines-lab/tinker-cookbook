@@ -105,6 +105,10 @@ litellm = [
     # Exact pin: litellm 1.82.7/1.82.8 shipped malware on PyPI, so bump on purpose to releases at least 7 days old.
     "litellm==1.105.1",
 ]
+tml-inference = [
+    # Exact pin: the decisions recipe builds sparse tensors with a private tml-inference module, which any release may change.
+    "tml-inference==0.0.2",
+]
 eval-math500 = [
     "tinker_cookbook[math-rl]",
 ]
@@ -153,6 +157,7 @@ all = [
     "tinker_cookbook[verifiers]",
     "tinker_cookbook[inspect]",
     "tinker_cookbook[litellm]",
+    "tinker_cookbook[tml-inference]",
 ]
 
 [build-system]

@@ -55,6 +55,30 @@ uv run -m tinker_cookbook.recipes.decisions.demo
 
 Then ask a question about Tinker and the model will assign a probability to each team that could answer it.
 
+### Inference SDK
+
+For a model on [Tinker Serving](https://tinker-docs.thinkingmachines.ai/tinker/serving/overview/), `generate_decision` returns the same probabilities per label through an [Inference SDK](https://tinker-docs.thinkingmachines.ai/tinker/serving/inference-sdk/overview/) `InferenceClient`. `tml-inference` is an optional dependency:
+
+```bash
+uv pip install 'tinker-cookbook[tml-inference]'
+```
+
+```python
+from tml_inference import InferenceClient
+from tml_inference.framework import ModelIdentifier
+
+from tinker_cookbook.recipes.decisions.inference import generate_decision
+
+SERVING_MODEL = "thinkingmachines/Inkling-2-Small:peft:262144:serving"
+
+inference_client = InferenceClient()
+model = ModelIdentifier.from_weights_path(
+    "tinker://<run_id>/sampler_weights/final", base_model=SERVING_MODEL
+)
+# decision_renderer is built from SERVING_MODEL's renderer and tokenizer, as above
+print(await generate_decision(inference_client, model, decision_renderer.render(decision)))
+```
+
 ## How it works
 
 Each choice is given an id of the form `choice#A`, `choice#B`, `choice#C`, etc. The system prompt message includes instructions to answer with only the choice id in response to the user prompt.
@@ -193,6 +217,7 @@ To get a sense of how the decision model compares at a similar number of trainin
 
 - [Forecasting recipe](../forecasting/): the original RL forecasting recipe on Prophet Arena that `forecasting.py` reproduces.
 - [`SamplingClient.sample`](https://tinker-docs.thinkingmachines.ai/tinker/api-reference/samplingclient/#sample): Tinker API reference for the sampling call used by `sample_decision`. See `target_prompt_logprobs` for getting logprobs of a specific token at a given position.
+- [Inference SDK](https://tinker-docs.thinkingmachines.ai/tinker/serving/inference-sdk/overview/): the `tml-inference` SDK used by `generate_decision`.
 
 ## License
 

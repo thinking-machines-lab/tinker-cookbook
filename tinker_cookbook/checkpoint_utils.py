@@ -3,6 +3,7 @@ import dataclasses
 import json
 import logging
 import time
+from collections.abc import Awaitable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -453,12 +454,36 @@ async def save_checkpoint_async(
     Returns:
         Dict mapping ``"state_path"`` and/or ``"sampler_path"`` to tinker:// paths.
     """
-    futures = {}
+    futures = _submit_saves(training_client, name, kind, ttl_seconds)
+    paths = await _record_saves(futures, name, log_path, loop_state, store)
+    trace.update_scope_context(paths)
+    return paths
+
+
+def _submit_saves(
+    training_client: tinker.TrainingClient,
+    name: str,
+    kind: Literal["state", "sampler", "both"],
+    ttl_seconds: int | None,
+) -> dict[str, Awaitable[Any]]:
+    """Submit the save requests for a checkpoint of the weights the client holds now."""
+    futures: dict[str, Awaitable[Any]] = {}
     if kind in ["state", "both"]:
         futures["state"] = training_client.save_state(name, ttl_seconds=ttl_seconds)
     if kind in ["sampler", "both"]:
         futures["sampler"] = training_client.save_weights_for_sampler(name, ttl_seconds=ttl_seconds)
+    return futures
 
+
+@trace.scope
+async def _record_saves(
+    futures: dict[str, Awaitable[Any]],
+    name: str,
+    log_path: str,
+    loop_state: dict[str, Any],
+    store: "TrainingRunStore | None",
+) -> dict[str, str]:
+    """Await submitted saves and append their record to ``checkpoints.jsonl``."""
     results = {k: await v for k, v in futures.items()}
     paths = {k + "_path": v.path for k, v in results.items()}
     trace.update_scope_context(paths)
@@ -661,16 +686,26 @@ class CheckpointManager:
     async def maybe_save_rolling_async(self, step: int, loop_state: dict[str, Any]) -> None:
         """Resolve any pending rolling save, then fire a new one if *step* warrants it.
 
-        The save runs as a background ``asyncio.Task`` so it overlaps with the
-        next training step.
+        The save is submitted before this method returns; awaiting it, recording
+        it, and deleting the previous rolling checkpoint run in a background
+        ``asyncio.Task`` that overlaps with the next training step.
         """
         await self._resolve_pending_rolling_async()
 
         if not self._should_save_rolling(step):
             return
 
+        # Submitted here, not in the task, so the caller's next forward_backward
+        # or optim_step can't reach the training client ahead of it.
+        try:
+            futures = _submit_saves(
+                self._training_client, f"{step:06d}", "state", self._rolling_ttl_seconds
+            )
+        except Exception:
+            logger.warning("Rolling checkpoint save failed", exc_info=True)
+            return
         self._pending_rolling_task = asyncio.create_task(
-            self._do_rolling_save_async(step, loop_state),
+            self._do_rolling_save_async(step, dict(loop_state), futures),
             name=f"rolling_checkpoint_{step:06d}",
         )
 
@@ -712,10 +747,18 @@ class CheckpointManager:
         if self.should_save_periodic(step, elapsed_tokens=elapsed_tokens):
             if self._async_periodic_saves:
                 await self._resolve_pending_periodic_async()
-                self._pending_periodic_task = asyncio.create_task(
-                    self.save_periodic_async(step, loop_state),
-                    name=f"periodic_checkpoint_{step:06d}",
-                )
+                # Submitted here, not in the task, for the same reason as rolling saves.
+                try:
+                    futures = _submit_saves(
+                        self._training_client, f"{step:06d}", "both", self._ttl_seconds
+                    )
+                except Exception:
+                    logger.warning("Background periodic checkpoint save failed", exc_info=True)
+                else:
+                    self._pending_periodic_task = asyncio.create_task(
+                        self._finish_periodic_save_async(step, dict(loop_state), futures),
+                        name=f"periodic_checkpoint_{step:06d}",
+                    )
             else:
                 result = await self.save_periodic_async(step, loop_state)
             self._last_saved_tokens = elapsed_tokens
@@ -826,16 +869,25 @@ class CheckpointManager:
             logger.warning("Background periodic checkpoint save failed", exc_info=True)
         self._pending_periodic_task = None
 
-    async def _do_rolling_save_async(self, step: int, loop_state: dict[str, Any]) -> None:
+    async def _finish_periodic_save_async(
+        self, step: int, loop_state: dict[str, Any], futures: dict[str, Awaitable[Any]]
+    ) -> dict[str, str]:
+        async with trace.scope_span("save_checkpoint"):
+            return await _record_saves(
+                futures, f"{step:06d}", self._log_path, loop_state, self._store
+            )
+
+    async def _do_rolling_save_async(
+        self,
+        step: int,
+        loop_state: dict[str, Any],
+        futures: dict[str, Awaitable[Any]] | None = None,
+    ) -> None:
         name = f"{step:06d}"
-        paths = await save_checkpoint_async(
-            training_client=self._training_client,
-            name=name,
-            log_path=self._log_path,
-            loop_state={**loop_state, "rolling": True},
-            kind="state",
-            ttl_seconds=self._rolling_ttl_seconds,
-            store=self._store,
+        if futures is None:
+            futures = _submit_saves(self._training_client, name, "state", self._rolling_ttl_seconds)
+        paths = await _record_saves(
+            futures, name, self._log_path, {**loop_state, "rolling": True}, self._store
         )
         new_state_path = paths.get("state_path")
 

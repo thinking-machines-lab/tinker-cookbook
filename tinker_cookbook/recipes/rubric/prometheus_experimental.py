@@ -144,7 +144,6 @@ async def cli_main(cli_config: CLIConfig):
             sampling_steps_ahead=cli_config.sampling_steps_ahead,
             max_steps_off_policy=cli_config.max_steps_off_policy,
             groups_per_batch=cli_config.groups_per_batch,
-            loss_fn=cli_config.loss_fn,
         )
         if cli_config.sampling_steps_ahead is not None
         or cli_config.max_steps_off_policy is not None

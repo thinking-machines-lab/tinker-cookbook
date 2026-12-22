@@ -693,6 +693,107 @@ def test_dataframe_table_produces_structured_nodes():
         check_no_raw_html_tables(content["root"])
 
 
+class _CssFormatter:
+    def __init__(self, text: str):
+        self.text = text
+
+    def to_html(self) -> str:
+        return f"<span class='fmt'>{self.text}</span>"
+
+    def get_css(self) -> str:
+        return ".fmt { color: red; }"
+
+    def to_data(self) -> dict[str, Any]:
+        return {"text": self.text}
+
+
+def test_capture_and_attach_fragment(tmp_path: Path):
+    with logtree.capture_fragment() as fragment:
+        with logtree.scope_header("Captured"):
+            logtree.log_text("captured text")
+            logtree.log_formatter(_CssFormatter("one"))
+            logtree.log_formatter(_CssFormatter("two"))
+    assert fragment.css == [".fmt { color: red; }"]
+
+    output_path = tmp_path / "out.html"
+    with logtree.init_trace("Report", path=output_path) as trace:
+        logtree.attach_fragment(fragment)
+        logtree.attach_fragment(fragment)
+
+    content = output_path.read_text()
+    assert content.count("captured text") == 2
+    assert content.count(".fmt { color: red; }") == 1
+    # Header levels match logging directly under the trace.
+    assert '<h2 class="lt-h2">Captured</h2>' in content
+    data = json.dumps(trace.to_dict())
+    assert data.count('"text": "one"') == 2
+
+
+def test_capture_fragment_outside_trace_is_isolated():
+    with logtree.init_trace("Outer") as trace:
+        with logtree.capture_fragment() as fragment:
+            logtree.log_text("inside capture")
+        logtree.log_text("after capture")
+    html = trace.body_html()
+    assert "inside capture" not in html
+    assert "after capture" in html
+    assert [n for n in fragment.nodes if isinstance(n, logtree.Node)]
+
+
+def test_capture_fragment_records_even_when_logging_disabled():
+    with logtree.scope_disable():
+        with logtree.capture_fragment() as fragment:
+            logtree.log_text("still captured")
+    assert "still captured" in logtree.Node("div", children=list(fragment.nodes)).to_html()
+
+
+def test_capture_fragment_resets_context_on_exception():
+    fragment = logtree.LogtreeFragment()
+    try:
+        with logtree.capture_fragment() as fragment:
+            logtree.log_text("before error")
+            raise ValueError("boom")
+    except ValueError:
+        pass
+    assert logtree._current_trace.get() is None
+    assert logtree._container_stack.get() == ()
+    assert logtree._header_depth.get() == ()
+    assert "before error" in logtree.Node("div", children=list(fragment.nodes)).to_html()
+
+
+def test_fragment_pickle_round_trip():
+    import pickle
+
+    with logtree.capture_fragment() as fragment:
+        logtree.log_formatter(_CssFormatter("p"))
+    restored = pickle.loads(pickle.dumps(fragment))
+    assert restored == fragment
+
+
+def test_attach_fragment_without_trace_is_noop():
+    with logtree.capture_fragment() as fragment:
+        logtree.log_text("x")
+    logtree.attach_fragment(fragment)
+
+
+def test_concurrent_captures_do_not_interleave():
+    async def worker(name: str) -> logtree.LogtreeFragment:
+        with logtree.capture_fragment() as fragment:
+            for i in range(5):
+                logtree.log_text(f"{name}-{i}")
+                await asyncio.sleep(0)
+        return fragment
+
+    async def main() -> list[logtree.LogtreeFragment]:
+        return await asyncio.gather(*(worker(f"w{j}") for j in range(4)))
+
+    fragments = asyncio.run(main())
+    for j, fragment in enumerate(fragments):
+        html = logtree.Node("div", children=list(fragment.nodes)).to_html()
+        assert [f"w{j}-{i}" in html for i in range(5)] == [True] * 5
+        assert all(f"w{k}-" not in html for k in range(4) if k != j)
+
+
 if __name__ == "__main__":
     # Run tests
     test_basic_trace()

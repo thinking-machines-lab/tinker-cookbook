@@ -132,6 +132,8 @@ class _Harness:
     # optim_steps behind each saved weight version (versions count saves of new weights)
     version_optim_steps: dict[int, int] = field(default_factory=lambda: {0: 0})
     published_optim_steps: int = 0
+    # "forward_backward", "optim_step" and "save_state:<name>" requests, in submission order
+    training_requests: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -252,6 +254,7 @@ class _FakeTrainingClient:
         return self.version
 
     def save_state(self, name: str, ttl_seconds: int | None = None) -> _FakeFuture:
+        self.harness.training_requests.append(f"save_state:{name}")
         return _FakeFuture(_FakePath(path=f"mock://state/{name}"))
 
     def save_weights_for_sampler(self, name: str, ttl_seconds: int | None = None) -> _FakeFuture:
@@ -306,6 +309,7 @@ class _FakeTrainingClient:
         loss_fn: LossFnType,
         loss_fn_config: dict[str, Any] | None = None,
     ) -> _FakeFuture:
+        self.harness.training_requests.append("forward_backward")
         self.harness.step_started_at.setdefault(self.version, time.monotonic())
         self.harness.loss_fns.append(loss_fn)
         assert all(d.loss_fn_input_spans for d in data), "every datum should carry provenance"
@@ -334,11 +338,22 @@ class _FakeTrainingClient:
 
     def optim_step(self, adam_params: tinker.AdamParams) -> _FakeFuture:
         h = self.harness
+        h.training_requests.append("optim_step")
         h.optim_steps += 1
         h.optim_steps_during_snapshot_save += h.snapshot_saves_in_flight > 0
         h.applied_problems |= h.pending_gradients
         h.pending_gradients.clear()
         return _FakeFuture(_FakeOptimResult())
+
+
+class _FakeRestClient:
+    async def delete_checkpoint_from_tinker_path(self, path: str) -> None:
+        pass
+
+
+class _FakeServiceClient:
+    def create_rest_client(self) -> _FakeRestClient:
+        return _FakeRestClient()
 
 
 class _FakeTokenizer:
@@ -538,6 +553,7 @@ async def _run_async_training(
     strategy: RolloutStrategy | None = None,
     stream_minibatch_config: StreamMinibatchConfig | None = None,
     save_every: int = 0,
+    rolling_save_every: int = 0,
     eval_every: int = 0,
     evaluators: list[SamplingClientEvaluator] | None = None,
     loss_fn: LossFnType | None = None,
@@ -619,9 +635,10 @@ async def _run_async_training(
     try:
         checkpoint_mgr = checkpoint_utils.CheckpointManager(
             training_client=cast(tinker.TrainingClient, training_client),
-            service_client=cast(tinker.ServiceClient, None),
+            service_client=cast(tinker.ServiceClient, _FakeServiceClient()),
             log_path=str(tmp_path),
             save_every=save_every,
+            rolling_save_every=rolling_save_every,
             store=ml_logger.store,
         )
         await asyncio.wait_for(
@@ -1392,6 +1409,54 @@ class TestAsyncIntegrationPaths:
         _assert_trained_exactly_once(result)
         assert result.harness.sampled_versions >= {0, 1, 2}
 
+    def test_rolling_saves_capture_their_own_step(self, tmp_path):
+        """Each rolling save is submitted before the next step's forward_backward."""
+        n_steps = 6
+        result = asyncio.run(
+            _run_async_training(
+                tmp_path,
+                [0.0] * (2 * n_steps),
+                groups_per_batch=2,
+                sampling_steps_ahead=2,
+                rolling_save_every=1,
+                train_time_s=0.02,
+            )
+        )
+        _assert_trained_exactly_once(result)
+        requests = result.harness.training_requests
+        assert requests == [
+            request
+            for step in range(1, n_steps + 1)
+            for request in ("forward_backward", "optim_step", f"save_state:{step:06d}")
+        ]
+        records = checkpoint_utils.load_checkpoints_file(result.log_dir)
+        assert [(r.name, r.batch, r.extra.get("rolling")) for r in records] == [
+            (f"{step:06d}", step, True) for step in range(1, n_steps + 1)
+        ]
+
+    def test_startup_saves_sampler_weights_only(self, tmp_path):
+        """Startup publishes and evaluates a sampling client without a state checkpoint."""
+        n_steps = 4
+        evaluator = _RecordingEvaluator()
+        result = asyncio.run(
+            _run_async_training(
+                tmp_path,
+                [0.01, 0.02] * n_steps,
+                groups_per_batch=2,
+                sampling_steps_ahead=1,
+                eval_every=1,
+                evaluators=[evaluator],
+                inflight_weight_updates=False,
+            )
+        )
+        h = result.harness
+        assert not any(r.startswith("save_state") for r in h.training_requests)
+        assert checkpoint_utils.load_checkpoints_file(result.log_dir) == []
+        assert h.client_sources[0] == "snapshot"
+        assert h.record_stability_info[0] is True
+        assert 0 in h.sampled_versions
+        assert sorted(evaluator.versions) == list(range(n_steps + 1))
+
     def test_evaluation_loop(self, tmp_path):
         evaluator = _RecordingEvaluator()
         latencies = [0.01, 0.01, 0.05, 0.01] * 5
@@ -1500,7 +1565,7 @@ class TestAsyncInflightWeights:
         _assert_trained_exactly_once(result)
         h = result.harness
         assert h.sampled_inflight == {False}
-        expected_sources = ["checkpoint"] + [
+        expected_sources = ["snapshot"] + [
             "checkpoint" if save_every and step % save_every == 0 else "snapshot"
             for step in range(1, n_steps + 1)
         ]

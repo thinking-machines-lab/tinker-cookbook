@@ -12,7 +12,7 @@ import re
 import time
 from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator, Sequence
 from concurrent.futures import Executor
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
@@ -491,10 +491,8 @@ class AsyncConfig:
     whichever comes first; in the second case the remaining groups are trained
     as a final, smaller step and a warning reports how many steps ran.
 
-    Async runs train with ``loss_fn``, not ``Config.loss_fn``. Its default,
-    ``stable_reinforce``, stays stable on off-policy data. With another loss,
-    prefer a clipped one such as ``ppo``: ``importance_sampling`` can become
-    unstable on stale data.
+    Async runs use ``Config.loss_fn`` (default ``stable_reinforce``, which
+    stays stable on off-policy data).
 
     A rollout that never finishes keeps its buffer slot: training stalls once
     more than ``groups_per_step * sampling_steps_ahead`` groups hang (with
@@ -539,10 +537,9 @@ class AsyncConfig:
             ``sampling_steps_ahead``, which means the same thing. Despite its
             name, it doesn't cap staleness: stale rollouts are not
             discarded.
-        loss_fn (LossFnType): Loss function for async runs, used in place of
-            ``Config.loss_fn``. An async run whose ``Config.loss_fn`` is set to
-            something other than its default and this value raises a
-            ``ConfigurationError``.
+        loss_fn (LossFnType | None): Deprecated; set ``Config.loss_fn``
+            instead. When set, it overrides ``Config.loss_fn``. Will be removed
+            in 0.9.0.
         inflight_weight_updates (bool): Sample rollouts from inflight
             sampling clients, so rollouts in progress pick up the weights each
             training step publishes as the update propagates. Defaults to
@@ -554,7 +551,8 @@ class AsyncConfig:
     groups_per_batch: int
     sampling_steps_ahead: int | None = None
     max_steps_off_policy: int | None = None
-    loss_fn: LossFnType = "stable_reinforce"
+    # Deprecated: set Config.loss_fn instead. When set, overrides Config.loss_fn.
+    loss_fn: LossFnType | None = None
     inflight_weight_updates: bool = True
 
     @chz.validate
@@ -655,8 +653,8 @@ class Config:
     # -------------------------------------------------------------------------
     # Loss function and configuration.
     # See https://tinker-docs.thinkingmachines.ai/losses
-    # Async runs use AsyncConfig.loss_fn (default "stable_reinforce") instead.
-    loss_fn: LossFnType = "importance_sampling"
+    # Used by both sync and async runs.
+    loss_fn: LossFnType = "stable_reinforce"
     loss_fn_config: dict[str, Any] | None = None
 
     # Number of optimizer steps per training iteration.
@@ -739,9 +737,11 @@ class Config:
     max_steps: int | None = None
 
     def training_loss_fn(self) -> LossFnType:
-        """The loss this run trains with: ``async_config.loss_fn`` for async runs,
-        ``loss_fn`` otherwise."""
-        return self.async_config.loss_fn if self.async_config is not None else self.loss_fn
+        """The loss this run trains with: ``loss_fn``, unless the deprecated
+        ``async_config.loss_fn`` is set, which overrides it."""
+        if self.async_config is not None and self.async_config.loss_fn is not None:
+            return self.async_config.loss_fn
+        return self.loss_fn
 
     def records_stability_info(self) -> bool:
         """Whether sampling must record the information StableReinforce trains on."""
@@ -1404,6 +1404,9 @@ class WrappedTrajectoryGroup:
             client was created for this rollout.
         metrics (dict[str, Any]): Timing and worker-level metrics collected
             during rollout generation.
+        logtree_fragment (logtree.LogtreeFragment | None): The rollout's
+            logtree output, captured so it can be written to the transcript
+            of the step that trains this group. ``None`` when not captured.
     """
 
     trajectory_group: TrajectoryGroup
@@ -1411,6 +1414,33 @@ class WrappedTrajectoryGroup:
     # The step that produced this trajectory group.
     sampling_client_step: int
     metrics: dict[str, Any] = chz.field(default_factory=dict)
+    logtree_fragment: logtree.LogtreeFragment | None = None
+
+
+def _write_trained_groups_logtree(
+    config: Config,
+    i_batch: int,
+    trained_groups: Sequence[WrappedTrajectoryGroup],
+    store: TrainingRunStore | None,
+) -> None:
+    """Write a step's ``train`` transcript from the rollout fragments of the
+    groups it trained on (the first ``num_groups_to_log`` of them, in training
+    order)."""
+    fragments = [g.logtree_fragment for g in trained_groups if g.logtree_fragment is not None][
+        : config.num_groups_to_log
+    ]
+    if not fragments:
+        return
+    with _get_logtree_scope(
+        output_dir=iteration_dir(config.log_path, i_batch),
+        num_groups_to_log=config.num_groups_to_log,
+        f_name="train",
+        scope_name=f"RL Iteration {i_batch}",
+        iteration=i_batch,
+        store=store,
+    ):
+        for fragment in fragments:
+            logtree.attach_fragment(fragment)
 
 
 @dataclass
@@ -1519,17 +1549,6 @@ async def do_async_training(
     trajectory_groups_queue = asyncio.Queue[WrappedTrajectoryGroup | _Shutdown | None]()
 
     discarded_log = DiscardedWorkLog(cost_tracker, ml_logger)
-    # Initial sampling client to use
-    path_dict = await checkpoint_utils.save_checkpoint_async(
-        training_client=training_client,
-        name=f"{start_batch:06d}",
-        log_path=config.log_path,
-        loop_state=_loop_state(start_batch, cost_tracker),
-        kind="both",
-        ttl_seconds=config.ttl_seconds,
-        store=ml_logger.store,
-    )
-
     # Shutdown coordination when the dataset runs out — cascading sequence:
     # 1. Dataloader exhausts data → enqueues one _Shutdown sentinel per worker into
     #    rollout_loops_queue.
@@ -1553,6 +1572,35 @@ async def do_async_training(
     # than the group buffer would cap how far sampling runs ahead.
     num_rollout_workers = num_rollout_slots
     worker_alive_counter = _AsyncCounter(num_rollout_workers)
+
+    # Only a few groups per step end up in its transcript, so only that many are
+    # captured: each window of groups_per_step dispatched rollouts gets
+    # num_groups_to_log capture permits. A captured group that is never trained
+    # (filtered out or failed) hands its permit on to a later rollout, keeping
+    # at most num_groups_to_log such spares, so filtering doesn't starve the
+    # transcripts. Captures stay below 2 * num_groups_to_log per window.
+    num_dispatched = 0
+    window_permits = 0
+    spare_permits = 0
+
+    def take_capture_permit() -> bool:
+        """Count one dispatched rollout; return whether to capture its transcript."""
+        nonlocal num_dispatched, window_permits, spare_permits
+        if num_dispatched % groups_per_step == 0:
+            window_permits = config.num_groups_to_log
+        num_dispatched += 1
+        if window_permits > 0:
+            window_permits -= 1
+            return True
+        if spare_permits > 0:
+            spare_permits -= 1
+            return True
+        return False
+
+    def return_capture_permit() -> None:
+        nonlocal spare_permits
+        spare_permits = min(spare_permits + 1, config.num_groups_to_log)
+
     rollout_workers_finished = asyncio.Event()
 
     inflight = config.sampling_client_kind() == "inflight"
@@ -1606,14 +1654,10 @@ async def do_async_training(
         eval_tasks.add(task)
 
     # These will be updated by the training loop
-    if inflight:
-        sampling_client = await training_client.save_weights_and_get_sampling_client(
-            record_stability_info=config.records_stability_info(), kind="inflight"
-        )
-    else:
-        sampling_client = training_client.create_sampling_client(
-            path_dict["sampler_path"], record_stability_info=config.records_stability_info()
-        ).result()
+    sampling_client = await training_client.save_weights_and_get_sampling_client(
+        record_stability_info=config.records_stability_info(),
+        kind="inflight" if inflight else "snapshot",
+    )
     sampling_client_step = start_batch
     sampling_client_coordinates = snapshot_coordinates(
         start_batch, cost_tracker.cumulative_metrics() if cost_tracker is not None else {}
@@ -1654,38 +1698,52 @@ async def do_async_training(
             sampling_client_step_copy = sampling_client_step
             worker_metrics: dict[str, Any] = {}
             t_start = time.time()
-            async with trace.scope_span("trajectory_group_worker"):
-                trajectory_group = await do_group_rollout_and_filter_constant_reward(
-                    rollout_sampling_client,
-                    rollout_loop,
-                    max_tokens=config.max_tokens,
-                    temperature=config.temperature,
-                    do_remove_constant_reward_groups=False,
-                    catch_group_errors=catch_group_errors,
-                )
-            # Ingest error info (safe: same event loop thread). This comes before
-            # the constant-reward filter, so a filtered group is not counted as
-            # skipped for a rollout error.
-            if error_counter is not None:
-                error_counter.ingest(trajectory_group)
-            trajectory_group = drop_constant_reward_group(
-                trajectory_group, config, cost_tracker, discarded_log, sampling_client_step_copy
+            # The step that will train this group isn't known yet, so capture its
+            # transcript now; the training loop writes it with that step.
+            captured = take_capture_permit()
+            capture: AbstractContextManager[logtree.LogtreeFragment | None] = (
+                logtree.capture_fragment() if captured else nullcontext()
             )
-            worker_metrics["time/trajectory_group_worker_loop/total"] = time.time() - t_start
-            if trajectory_group is None:
-                # Filtered out (e.g. constant reward): it will never be trained.
-                num_slots_held -= 1
-                rollout_slots.release()
-                trajectory_groups_queue.put_nowait(None)
-            else:
-                trajectory_groups_queue.put_nowait(
-                    WrappedTrajectoryGroup(
-                        trajectory_group=trajectory_group,
-                        rollout_loop=rollout_loop,
-                        sampling_client_step=sampling_client_step_copy,
-                        metrics=worker_metrics,
-                    )
+            enqueued = False
+            try:
+                async with trace.scope_span("trajectory_group_worker"):
+                    with capture as logtree_fragment:
+                        trajectory_group = await do_group_rollout_and_filter_constant_reward(
+                            rollout_sampling_client,
+                            rollout_loop,
+                            max_tokens=config.max_tokens,
+                            temperature=config.temperature,
+                            do_remove_constant_reward_groups=False,
+                            catch_group_errors=catch_group_errors,
+                        )
+                # Ingest error info (safe: same event loop thread). This comes before
+                # the constant-reward filter, so a filtered group is not counted as
+                # skipped for a rollout error.
+                if error_counter is not None:
+                    error_counter.ingest(trajectory_group)
+                trajectory_group = drop_constant_reward_group(
+                    trajectory_group, config, cost_tracker, discarded_log, sampling_client_step_copy
                 )
+                worker_metrics["time/trajectory_group_worker_loop/total"] = time.time() - t_start
+                if trajectory_group is None:
+                    # Filtered out (e.g. constant reward): it will never be trained.
+                    num_slots_held -= 1
+                    rollout_slots.release()
+                    trajectory_groups_queue.put_nowait(None)
+                else:
+                    trajectory_groups_queue.put_nowait(
+                        WrappedTrajectoryGroup(
+                            trajectory_group=trajectory_group,
+                            rollout_loop=rollout_loop,
+                            sampling_client_step=sampling_client_step_copy,
+                            metrics=worker_metrics,
+                            logtree_fragment=logtree_fragment,
+                        )
+                    )
+                    enqueued = True
+            finally:
+                if captured and not enqueued:
+                    return_capture_permit()
 
         # When this is the last worker to exit, signal the training loop to shut down
         num_alive = await worker_alive_counter.decrement_and_get()
@@ -1859,6 +1917,7 @@ async def do_async_training(
             # With inflight weight updates, a group's sampling_client_step is the
             # oldest weights its client could sample from (later tokens may come
             # from newer weights), so these are upper bounds.
+            _write_trained_groups_logtree(config, i_batch, trained_groups, ml_logger.store)
             staleness = [i_batch - g.sampling_client_step for g in trained_groups]
             metrics["async/staleness_max"] = max(staleness)
             metrics["async/staleness_min"] = min(staleness)
@@ -2847,16 +2906,6 @@ async def main(
     """
 
     if (
-        config.async_config is not None
-        and config.loss_fn != "importance_sampling"
-        and config.loss_fn != config.async_config.loss_fn
-    ):
-        raise ConfigurationError(
-            f"Config.loss_fn={config.loss_fn!r} conflicts with "
-            f"AsyncConfig.loss_fn={config.async_config.loss_fn!r}; async runs train with "
-            "AsyncConfig.loss_fn, so set the loss there."
-        )
-    if (
         config.training_loss_fn() == "stable_reinforce"
         and config.kl_penalty_coef > 0
         and config.kl_discount_factor > 0
@@ -2865,11 +2914,17 @@ async def main(
         # only accepts nonzero advantages on sampled tokens.
         raise ConfigurationError(
             "kl_discount_factor > 0 is not supported with loss_fn='stable_reinforce' "
-            "(the AsyncConfig default); set kl_discount_factor=0 or choose another "
+            "(the default); set kl_discount_factor=0 or choose another "
             "loss_fn."
         )
     renderer_name = config.effective_renderer_name()
     _warn_deprecated_rollout_overrides(config)
+    if config.async_config is not None and config.async_config.loss_fn is not None:
+        warn_deprecated(
+            "AsyncConfig.loss_fn",
+            removal_version="0.9.0",
+            message="Set Config.loss_fn instead.",
+        )
     if rollout_executor is not None:
         set_rollout_executor(rollout_executor)
     ml_logger = ml_log.setup_logging(
@@ -2895,7 +2950,7 @@ async def main(
     ):
         logger.warning(
             f"loss_fn={config.training_loss_fn()!r} can become unstable on the off-policy "
-            "data that async training produces; prefer 'stable_reinforce' (the async default) "
+            "data that async training produces; prefer 'stable_reinforce' (the default) "
             "or a clipped loss such as 'ppo'."
         )
     if config.enable_trace:

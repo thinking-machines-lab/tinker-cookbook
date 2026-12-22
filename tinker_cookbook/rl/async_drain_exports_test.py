@@ -91,6 +91,12 @@ def test_completed_workers_only_export_for_consumers(
         exports.append(completed_step)
         return _Sampler(completed_step)
 
+    async def save_and_get_sampler(**kwargs):
+        # The run's initial client is not an export of trained weights.
+        if completed_step == 0 and not training_started.is_set():
+            return _Sampler(0)
+        return await export(**kwargs)
+
     def create_sampler(path, **kwargs):
         step = int(path)
         if step:
@@ -120,11 +126,6 @@ def test_completed_workers_only_export_for_consumers(
         return MagicMock()
 
     monkeypatch.setattr(train._AsyncCounter, "decrement_and_get", decrement)
-    monkeypatch.setattr(
-        train.checkpoint_utils,
-        "save_checkpoint_async",
-        AsyncMock(return_value={"sampler_path": "0", "state_path": "0"}),
-    )
     monkeypatch.setattr(train, "do_group_rollout_and_filter_constant_reward", rollout)
     monkeypatch.setattr(train, "prepare_minibatch", AsyncMock(return_value=([], {}, TokenUsage())))
     monkeypatch.setattr(train, "_train_step_and_publish", train_step_and_publish)
@@ -135,7 +136,7 @@ def test_completed_workers_only_export_for_consumers(
     monkeypatch.setattr(train, "run_evaluations_parallel", evaluate)
     training_client = MagicMock()
     training_client.create_sampling_client = create_sampler
-    training_client.save_weights_and_get_sampling_client = export
+    training_client.save_weights_and_get_sampling_client = save_and_get_sampler
     checkpoint_mgr = MagicMock()
     checkpoint_mgr.should_save_periodic.side_effect = lambda step: (
         save_every > 0 and step % save_every == 0
