@@ -991,3 +991,80 @@ def test_qwen3_5_preserve_thinking_keeps_history_reasoning():
         names = model_info.get_recommended_renderer_names(model)
         assert f"{family}_preserve_thinking" in names
         assert names[0] == family
+
+
+@pytest.mark.parametrize(
+    "content,reasoning_content,tool_calls",
+    [
+        pytest.param(
+            "",
+            "I should call add.",
+            [{"type": "function", "function": {"name": "add", "arguments": {"a": 2, "b": 3}}}],
+            id="reasoning-no-text-one-call",
+        ),
+        pytest.param(
+            "Let me add.",
+            "I should call add.",
+            [{"type": "function", "function": {"name": "add", "arguments": {"a": 2, "b": 3}}}],
+            id="reasoning-text-one-call",
+        ),
+        pytest.param(
+            "Let me add.",
+            None,
+            [{"type": "function", "function": {"name": "add", "arguments": {"a": 2, "b": 3}}}],
+            id="no-reasoning-text-one-call",
+        ),
+        pytest.param(
+            "",
+            None,
+            [{"type": "function", "function": {"name": "add", "arguments": {"a": 2, "b": 3}}}],
+            id="no-reasoning-no-text-one-call",
+        ),
+        pytest.param("5", "2+3=5", None, id="reasoning-text-no-call"),
+        pytest.param(
+            "",
+            "Both.",
+            [
+                {"type": "function", "function": {"name": "add", "arguments": {"a": 2, "b": 3}}},
+                {"type": "function", "function": {"name": "mul", "arguments": {"a": 2, "b": 3}}},
+            ],
+            id="reasoning-no-text-two-calls",
+        ),
+        pytest.param(
+            "Doing both.",
+            "Both.",
+            [
+                {"type": "function", "function": {"name": "add", "arguments": {"a": 2, "b": 3}}},
+                {"type": "function", "function": {"name": "mul", "arguments": {"a": 2, "b": 3}}},
+            ],
+            id="reasoning-text-two-calls",
+        ),
+    ],
+)
+def test_qwen3_tool_call_roundtrip_matches_hf_template(content, reasoning_content, tool_calls):
+    """parse_response -> build_supervised_example round-trips HF Qwen3 tool-call turns."""
+    model = "Qwen/Qwen3-8B"
+    tokenizer = get_tokenizer(model)
+    renderer = get_renderer("qwen3", tokenizer)
+    hf = AutoTokenizer.from_pretrained(model)
+    user: Message = {"role": "user", "content": "What is 2+3?"}
+    assistant: dict[str, object] = {"role": "assistant", "content": content}
+    if reasoning_content is not None:
+        assistant["reasoning_content"] = reasoning_content
+    if tool_calls is not None:
+        assistant["tool_calls"] = tool_calls
+
+    hf_text = hf.apply_chat_template([user, assistant], tokenize=False)
+    assert isinstance(hf_text, str)
+    hf_turn = hf_text.split("<|im_start|>assistant\n")[-1].rstrip("\n")
+
+    parsed, term = renderer.parse_response(tokenizer.encode(hf_turn, add_special_tokens=False))
+    assert term.is_clean
+    model_input, _ = renderer.build_supervised_example([user, parsed])
+    decoded = tokenizer.decode(model_input.to_ints())
+    assert isinstance(decoded, str)
+    rendered_turn = decoded.split("<|im_start|>assistant\n")[-1]
+    assert rendered_turn == hf_turn
+
+    # Streaming parse must match batch parse on tool-call turns as well.
+    _assert_streaming_matches_batch(renderer, hf_turn)
