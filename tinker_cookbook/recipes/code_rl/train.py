@@ -34,7 +34,6 @@ class CLIConfig:
     num_substeps: int = 1
 
     # Logging / eval / checkpoints
-    log_dir: str | None = None
     log_path: str | None = None
     wandb_project: str | None = None
     wandb_name: str | None = None
