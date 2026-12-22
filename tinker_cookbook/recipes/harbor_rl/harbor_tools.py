@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated
 
+from tinker_cookbook.exceptions import EvalGradingError
 from tinker_cookbook.renderers.base import Message
 from tinker_cookbook.sandbox import SandboxInterface
 from tinker_cookbook.tool_use import ToolResult, simple_tool_result, tool
@@ -81,11 +82,14 @@ class HarborReward:
 
             # 3. Parse reward
             reward = await self._parse_reward()
-            return reward, {"reward": reward, "test_passed": float(reward > 0)}
 
         except Exception as e:
             logger.error("Harbor grading failed: %s", e)
             return 0.0, {"reward": 0.0, "test_passed": 0.0, "grading_error": 1.0}
+
+        if reward is None:
+            raise EvalGradingError("Harbor verifier produced no reward in /logs/verifier/")
+        return reward, {"reward": reward, "test_passed": float(reward > 0)}
 
     async def _upload_tests(self) -> None:
         """Upload test files from local tests_dir to /tests/ in sandbox.
@@ -102,7 +106,7 @@ class HarborReward:
             target = f"/tests/{file_path.relative_to(self.tests_dir)}"
             await self.sandbox.write_file(target, content, executable=(file_path.suffix == ".sh"))
 
-    async def _parse_reward(self) -> float:
+    async def _parse_reward(self) -> float | None:
         """Parse reward from /logs/verifier/reward.txt or reward.json."""
         # Try reward.txt first
         result = await self.sandbox.read_file("/logs/verifier/reward.txt")
@@ -119,5 +123,4 @@ class HarborReward:
             logger.info("Parsed reward from reward.json: %s", reward)
             return reward
 
-        logger.warning("No reward file found at /logs/verifier/")
-        return 0.0
+        return None
