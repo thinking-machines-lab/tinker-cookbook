@@ -163,10 +163,14 @@ class ImagePart(TypedDict):
     Attributes:
         type: Must be ``"image"``.
         image: The image data as a URL/data-URI string or a ``PIL.Image.Image``.
+        encoding: Optional output image encoding for local image data. The default
+            follows the renderer's existing behavior. PNG avoids lossy RGB re-encoding.
+            OpenAI-compatible adapters require local or inline data for explicit encoding.
     """
 
     type: Literal["image"]
     image: str | Image.Image
+    encoding: NotRequired[Literal["jpeg", "png"]]
 
 
 class AudioPart(TypedDict):
@@ -830,6 +834,8 @@ def content_to_jsonable(content: Content) -> str | list[dict[str, Any]]:
             image_part: dict[str, Any] = {"type": "image"}
             if isinstance(image, str):
                 image_part["image"] = image
+            if "encoding" in part:
+                image_part["encoding"] = part["encoding"]
             result.append(image_part)
         else:
             raise RendererError(f"Unknown content part type: {part['type']}")
@@ -2113,28 +2119,36 @@ class ImageProcessorProtocol(Protocol):
 
 
 def image_to_chunk(
-    image_or_str: Image.Image | str, image_processor: ImageProcessorProtocol
+    image_or_str: Image.Image | str,
+    image_processor: ImageProcessorProtocol,
+    *,
+    encoding: Literal["jpeg", "png"] = "jpeg",
 ) -> tinker.types.ImageChunk:
     """Convert a PIL Image or image URL to a tinker ImageChunk for vision-language models.
 
     Handles loading from URLs/data URIs, converting non-RGB modes (RGBA, LA, P)
-    to RGB, encoding as JPEG, and computing the expected token count via the
-    image processor.
+    to RGB, encoding as JPEG by default, and computing the expected token count
+    via the image processor. PNG preserves those decoded RGB pixels without
+    JPEG compression, including for line art and text-heavy images.
 
     Args:
         image_or_str (Image.Image | str): A PIL Image object, a URL string,
             or a data URI string pointing to an image.
         image_processor (ImageProcessorProtocol): The image processor used to
             compute the expected number of image tokens.
+        encoding: JPEG (default) or PNG. This controls the emitted chunk format,
+            not the source file format or model token-count calculation.
 
     Returns:
-        tinker.types.ImageChunk: An ImageChunk containing the JPEG-encoded
+        tinker.types.ImageChunk: An ImageChunk containing the encoded
             image bytes and the expected token count.
 
     Raises:
         RendererError: If ``image_or_str`` is not a PIL Image, URL, or data
             URI, or if the image processor does not support token counting.
     """
+    if encoding not in ("jpeg", "png"):
+        raise RendererError(f"Unsupported image chunk encoding: {encoding!r}")
 
     # load an image from a data URI or a URL
     if isinstance(image_or_str, str):
@@ -2149,12 +2163,12 @@ def image_to_chunk(
     else:
         raise RendererError("The provided image must be a PIL.Image.Image, URL, or data URI.")
 
-    # Convert to RGB if needed (JPEG doesn't support RGBA/LA/P modes)
-    if pil_image.mode in ("RGBA", "LA", "P"):
+    # Keep the existing JPEG normalization and use RGB for lossless PNG chunks.
+    if pil_image.mode in ("RGBA", "LA", "P") or (encoding == "png" and pil_image.mode != "RGB"):
         pil_image = pil_image.convert("RGB")
 
     img_byte_arr = io.BytesIO()
-    pil_image.save(img_byte_arr, format="JPEG")
+    pil_image.save(img_byte_arr, format=encoding.upper())
     image_data = img_byte_arr.getvalue()
 
     # Get the number of expected tokens for the image. The way to do this is not consistent between
@@ -2183,6 +2197,6 @@ def image_to_chunk(
 
     return tinker.types.ImageChunk(
         data=image_data,
-        format="jpeg",
+        format=encoding,
         expected_tokens=num_image_tokens,
     )
