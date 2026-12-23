@@ -180,3 +180,22 @@ def test_native_export_unembedding_aliases(moe_model_and_adapter, tmp_path, head
     assert exported.keys() == get_peft_model_state_dict(native, save_embedding_layers=False).keys()
     assert len(exported) == 2
     torch.testing.assert_close(native.merge_and_unload().lm_head.weight, expected)
+
+
+def test_native_export_rejects_misaligned_split_qkv(moe_model_and_adapter, tmp_path):
+    _, model_dir, adapter_dir, weights, config = moe_model_and_adapter
+    prefix = "base_model.model.model.layers.0.linear_attn"
+    # The total QKV dimension remains 64, but Q and K would land in
+    # the wrong subprojections if offsets were inferred from these factors.
+    weights[f"{prefix}.in_proj_q.lora_B.weight"] = torch.randn(8, config["r"])
+    weights[f"{prefix}.in_proj_k.lora_B.weight"] = torch.randn(24, config["r"])
+    save_file(weights, adapter_dir / "adapter_model.safetensors")
+    output = tmp_path / "broken-qkv"
+    with pytest.raises(WeightsAdapterError, match="Invalid split QKV output dimension"):
+        build_lora_adapter(
+            base_model=str(model_dir),
+            adapter_path=str(adapter_dir),
+            output_path=str(output),
+            target_format="hf_peft",
+        )
+    assert not output.exists()

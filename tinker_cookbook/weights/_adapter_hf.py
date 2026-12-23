@@ -81,7 +81,11 @@ def convert_qwen35_hf_adapter(
     try:
         from peft import LoraConfig, get_peft_model, get_peft_model_state_dict
         from peft.tuners.lora.layer import LoraLayer, ParamWrapper
-        from transformers import Qwen3_5MoeConfig, Qwen3_5MoeForConditionalGeneration
+        from transformers import (
+            Qwen3_5MoeConfig,
+            Qwen3_5MoeForConditionalGeneration,
+            Qwen3_5MoeTextConfig,
+        )
     except ImportError as exc:
         raise WeightsAdapterError(
             "target_format='hf_peft' requires the 'hf-peft' extra "
@@ -99,8 +103,28 @@ def convert_qwen35_hf_adapter(
     ):
         raise WeightsAdapterError("Native PEFT conversion requires complete LoRA A/B tensor pairs.")
 
+    config = Qwen3_5MoeConfig.from_dict(model_config)
+    text_config = config.text_config
+    if not isinstance(text_config, Qwen3_5MoeTextConfig):
+        raise WeightsAdapterError("Invalid Qwen3.5 MoE text configuration.")
+    key_rows = text_config.linear_num_key_heads * text_config.linear_key_head_dim
+    value_rows = text_config.linear_num_value_heads * text_config.linear_value_head_dim
+    split_rows = {"in_proj_q": key_rows, "in_proj_k": key_rows, "in_proj_v": value_rows}
+    # The merge planner infers split offsets from adapter factors. Validate
+    # their widths against the actual architecture before planning so that
+    # a malformed Q/K partition cannot pass merely because the total fits.
+    for module in modules_b:
+        expected_rows = split_rows.get(module.rsplit(".", 1)[-1])
+        if expected_rows is not None:
+            factor = adapter_weights[module + b_suffix]
+            if factor.ndim != 2 or factor.shape[0] != expected_rows:
+                raise WeightsAdapterError(
+                    f"Invalid split QKV output dimension for {module!r}: "
+                    f"expected {expected_rows} rows, got shape {tuple(factor.shape)}."
+                )
+
     with torch.device("meta"):
-        model = Qwen3_5MoeForConditionalGeneration(Qwen3_5MoeConfig.from_dict(model_config))
+        model = Qwen3_5MoeForConditionalGeneration(config)
     model.name_or_path = base_model
     model_state_shapes = {key: tuple(tensor.shape) for key, tensor in model.state_dict().items()}
     profile = detect_merge_profile(model_config, set(model_state_shapes))
