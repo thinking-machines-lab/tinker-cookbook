@@ -62,24 +62,33 @@ logger = logging.getLogger(__name__)
 _warned_no_example_id: set[str] = set()
 
 
-def _get_example_id(env: Env, idx: int, benchmark_name: str = "") -> str:
-    """Get the stable ``example_id`` from an env, falling back to ``str(idx)``.
-
-    ``example_id`` is set on ``EnvFromMessageEnv`` (forwarded from the inner
-    ``MessageEnv``). For raw ``Env`` implementations that don't set it,
-    falls back to the positional index and logs a one-time warning.
-    """
-    eid = getattr(env, "example_id", None)
-    if eid:
-        return eid
-    if benchmark_name and benchmark_name not in _warned_no_example_id:
-        _warned_no_example_id.add(benchmark_name)
-        logger.warning(
-            f"  {benchmark_name} envs have no example_id. Using positional index "
-            f"which is unstable across shuffles and pass@k rounds. Set example_id "
-            f"on your MessageEnv (use make_example_id from _common.py)."
+def _get_example_ids(envs: list[Env], benchmark_name: str, *, multi_sample: bool) -> list[str]:
+    """Resolve IDs once per round, before sampling or saving trajectories."""
+    ids: list[str] = []
+    for idx, env in enumerate(envs):
+        eid = getattr(env, "example_id", None)
+        if eid:
+            ids.append(eid)
+            continue
+        # A position can refer to a different problem after make_envs shuffles.
+        if multi_sample:
+            raise ValueError(
+                f"{benchmark_name} requires a stable example_id for pass@k. "
+                "Set it from the dataset ID or use make_example_id from _common.py."
+            )
+        if benchmark_name not in _warned_no_example_id:
+            _warned_no_example_id.add(benchmark_name)
+            logger.warning(
+                "%s envs have no example_id. Using positional index, which is unstable "
+                "across shuffles. Set example_id on your MessageEnv.",
+                benchmark_name,
+            )
+        ids.append(str(idx))
+    if multi_sample and len(set(ids)) != len(ids):
+        raise ValueError(
+            f"{benchmark_name} requires unique example_id values within each pass@k round."
         )
-    return str(idx)
+    return ids
 
 
 def _trajectory_to_stored(
@@ -279,37 +288,44 @@ def _pass_at_k_single(n: int, c: int, k: int) -> float:
 def _compute_pass_at_k(
     per_example_results: dict[str, list[float]],
     k_values: list[int],
+    *,
+    metrics: Metrics | None = None,
+    benchmark_name: str = "",
 ) -> PassAtKScores:
-    """Compute pass@k across all examples for given k values.
+    """Compute each pass@k over examples with at least k samples.
 
     Args:
         per_example_results: Maps example_id to list of rewards from each sample.
         k_values: List of k values to compute (e.g. [1, 5, 10]).
+        metrics: If supplied, record the eligible and skipped counts for each k.
+        benchmark_name: Identifies the run when benchmarks log concurrently.
 
     Returns:
-        :data:`PassAtKScores` mapping k to mean pass@k across all examples.
+        :data:`PassAtKScores` mapping k to the mean over eligible examples.
+        Omit k if no example qualifies.
     """
-    if not per_example_results:
-        return {}
-
     result: PassAtKScores = {}
     total_examples = len(per_example_results)
     for k in k_values:
         scores: list[float] = []
-        skipped = 0
         for rewards in per_example_results.values():
             n = len(rewards)
             if k > n:
-                skipped += 1
                 continue  # Can't compute pass@k when k > n
             c = sum(1 for r in rewards if r > 0)
             scores.append(_pass_at_k_single(n, c, k))
+        skipped = total_examples - len(scores)
+        if metrics is not None:
+            metrics[f"pass@{k}/num_eligible"] = len(scores)
+            metrics[f"pass@{k}/num_skipped"] = skipped
         if skipped > 0:
-            logger.debug(
-                "pass@%d: skipped %d/%d examples with fewer than %d samples",
+            logger.warning(
+                "%spass@%d used %d/%d examples (%d skipped with fewer than %d samples)",
+                f"{benchmark_name} " if benchmark_name else "",
                 k,
-                skipped,
+                len(scores),
                 total_examples,
+                skipped,
                 k,
             )
         if scores:
@@ -507,8 +523,7 @@ async def run_benchmark(
     # Create storage backend from save_dir (supports local paths and cloud URIs)
     storage: Storage | None = _get_storage(config.save_dir) if config.save_dir else None
 
-    # Resume: load completed examples from disk (only for single-sample mode;
-    # pass@k mode always runs fresh to get exactly num_samples per example)
+    # Only single-sample runs can reuse completed examples.
     completed: dict[str, _ResumedExample] = {}
     if storage is not None and num_samples == 1:
         completed = _load_completed(storage, benchmark.name)
@@ -537,10 +552,8 @@ async def run_benchmark(
     num_completed = 0
 
     # Build idx -> example_id mapping and pre-fill from resumed results
-    env_example_ids: list[str] = []
-    for idx, env in enumerate(envs):
-        eid = _get_example_id(env, idx, benchmark.name)
-        env_example_ids.append(eid)
+    env_example_ids = _get_example_ids(envs, benchmark.name, multi_sample=num_samples > 1)
+    for idx, eid in enumerate(env_example_ids):
         if eid in completed:
             ex = completed[eid]
             rewards[idx] = ex.reward
@@ -608,7 +621,7 @@ async def run_benchmark(
                         benchmark.name,
                         tokenizer,
                         elapsed,
-                        example_id=_get_example_id(env, idx),
+                        example_id=env_example_ids[idx],
                     )
                     stored.metrics.update(step_metrics)
                     if config.grade_fn is not None:
@@ -635,7 +648,7 @@ async def run_benchmark(
                             reward=0.0,
                             error=f"timeout ({config.timeout_seconds}s)",
                             time_seconds=elapsed,
-                            example_id=_get_example_id(env, idx),
+                            example_id=env_example_ids[idx],
                         ),
                     )
 
@@ -656,7 +669,7 @@ async def run_benchmark(
                             reward=0.0,
                             error=str(e),
                             time_seconds=elapsed,
-                            example_id=_get_example_id(env, idx),
+                            example_id=env_example_ids[idx],
                         ),
                     )
 
@@ -739,6 +752,7 @@ async def run_benchmark(
             sample_envs = envs  # Reuse the already-created first batch
         else:
             sample_envs = list(benchmark.make_envs(renderer, config))
+            env_example_ids = _get_example_ids(sample_envs, benchmark.name, multi_sample=True)
 
         # Reset per-round state
         rewards = [None] * len(sample_envs)
@@ -746,7 +760,6 @@ async def run_benchmark(
         num_errors = 0
         num_completed = 0
         completed = {}  # No resumability in pass@k mode
-        env_example_ids = [_get_example_id(e, i) for i, e in enumerate(sample_envs)]
         total_to_run = len(sample_envs)
 
         await asyncio.gather(*[run_one(i, env) for i, env in enumerate(sample_envs)])
@@ -761,10 +774,6 @@ async def run_benchmark(
             all_rewards.append(r)
             all_metrics.append(m)
 
-    # Compute pass@k
-    k_values = _choose_k_values(num_samples)
-    pass_at_k = _compute_pass_at_k(per_example_rewards, k_values)
-
     # Count truncations across all samples
     total_truncated = sum(
         1 for m in all_metrics if m.get(METRIC_MAX_TOKENS_REACHED) or m.get(METRIC_CONTEXT_OVERFLOW)
@@ -778,14 +787,19 @@ async def run_benchmark(
     result.num_errors = total_errors
     result.num_truncated = total_truncated
     result.time_seconds = time.monotonic() - t0
-    result.pass_at_k = pass_at_k
+    result.pass_at_k = _compute_pass_at_k(
+        per_example_rewards,
+        _choose_k_values(num_samples),
+        metrics=result.metrics,
+        benchmark_name=benchmark.name,
+    )
 
     if all_metrics:
         for k, v in _compute_token_turn_summary(all_metrics).items():
             result.metrics.setdefault(k, v)
 
     # Log pass@k results
-    pass_at_k_str = ", ".join(f"pass@{k}={v:.3f}" for k, v in sorted(pass_at_k.items()))
+    pass_at_k_str = ", ".join(f"pass@{k}={v:.3f}" for k, v in sorted(result.pass_at_k.items()))
     logger.info(
         f"  {benchmark.name}: score={result.score:.3f} "
         f"({result.num_correct}/{result.num_examples}, {total_errors} errors) "

@@ -1,4 +1,4 @@
-"""Resumed summaries retain the counters collected during the original rollout."""
+"""Benchmark summaries retain rollout counters across samples and resumes."""
 
 import asyncio
 from collections.abc import Sequence
@@ -12,7 +12,7 @@ import tinker
 from tinker.lib.public_interfaces.api_future import AwaitableConcurrentFuture
 
 from tinker_cookbook.completers import StopCondition
-from tinker_cookbook.eval.benchmarks._runner import load_trajectories, run_benchmark
+from tinker_cookbook.eval.benchmarks._runner import load_result, load_trajectories, run_benchmark
 from tinker_cookbook.eval.benchmarks._types import (
     METRIC_MAX_TOKENS_REACHED,
     BenchmarkBuilder,
@@ -103,6 +103,72 @@ class _CounterBenchmark(BenchmarkBuilder):
 def _custom_grade(response: str, logs: Logs) -> float:
     assert response == "20 21" and logs["fixture"] == "counter"
     return 0.5
+
+
+def test_pass_at_k_coverage_follows_ids_across_rounds(tmp_path: Path) -> None:
+    rounds = iter([[0, 1], [1, 0], [1]])
+
+    class ShuffledBenchmark(_CounterBenchmark):
+        def make_envs(self, renderer: Renderer, config: BenchmarkConfig) -> Sequence[Env]:
+            return [_CounterEnv(index, self.mode) for index in next(rounds)]
+
+    # Example 0 succeeds twice. Example 1 fails three times, so only it qualifies for k=3.
+    benchmark = ShuffledBenchmark("error")
+    result = asyncio.run(
+        run_benchmark(
+            benchmark,
+            cast(tinker.SamplingClient, _Sampler("error")),
+            cast(Renderer, _Renderer()),
+            BenchmarkConfig(num_samples=3, save_dir=str(tmp_path)),
+        )
+    )
+    assert result.num_errors == 3
+    assert result.pass_at_k == {1: 0.5, 3: 0.0}
+    assert result.metrics["pass@1/num_eligible"] == 2
+    assert result.metrics["pass@1/num_skipped"] == 0
+    assert result.metrics["pass@3/num_eligible"] == 1
+    assert result.metrics["pass@3/num_skipped"] == 1
+    assert load_result(str(tmp_path), benchmark.name) == result
+
+
+@pytest.mark.parametrize("example_id", ["", "counter-0"])
+def test_pass_at_k_rejects_ambiguous_ids_before_sampling(example_id: str) -> None:
+    class AmbiguousBenchmark(_CounterBenchmark):
+        def make_envs(self, renderer: Renderer, config: BenchmarkConfig) -> Sequence[Env]:
+            env = _CounterEnv(1, self.mode)
+            env.example_id = example_id
+            return [_CounterEnv(0, self.mode), env]
+
+    sampler = _Sampler("success")
+    with pytest.raises(ValueError, match="example_id"):
+        asyncio.run(
+            run_benchmark(
+                AmbiguousBenchmark("success"),
+                cast(tinker.SamplingClient, sampler),
+                cast(Renderer, _Renderer()),
+                BenchmarkConfig(num_samples=2),
+            )
+        )
+    assert sampler.calls == 0
+
+
+def test_single_sample_keeps_positional_fallback(tmp_path: Path) -> None:
+    class UnkeyedBenchmark(_CounterBenchmark):
+        def make_envs(self, renderer: Renderer, config: BenchmarkConfig) -> Sequence[Env]:
+            env = _CounterEnv(0, self.mode)
+            env.example_id = ""
+            return [env]
+
+    benchmark = UnkeyedBenchmark("success")
+    asyncio.run(
+        run_benchmark(
+            benchmark,
+            cast(tinker.SamplingClient, _Sampler("success")),
+            cast(Renderer, _Renderer()),
+            BenchmarkConfig(save_dir=str(tmp_path)),
+        )
+    )
+    assert [row.example_id for row in load_trajectories(str(tmp_path), benchmark.name)] == ["0"]
 
 
 @pytest.mark.parametrize("cached_examples", [1, 2])
