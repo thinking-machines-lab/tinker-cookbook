@@ -48,6 +48,16 @@ Optional environment variables for Modal:
 - `MODAL_POOL_SIZE`: Number of concurrent sandboxes (default: 32)
 - `MODAL_CREATION_RATE_LIMIT`: Max sandboxes created per second (default: 4)
 
+#### Final grading failures
+
+Set `raise_on_sandbox_error=True` to let the rollout error policy handle
+unavailable sandboxes and failed grading setup instead of assigning a zero
+correctness reward. Combine this with `rollout_max_retries` to retry a failed
+rollout. A completed test run with failing tests still receives its ordinary
+reward. Without this opt-in, the recipe keeps its existing grading policy.
+The interactive `check_solution` tool continues to return tool errors to the
+agent; this setting applies to the final grader.
+
 ### Example command
 
 Train a `Qwen3.5-4B` model with thinking enabled:

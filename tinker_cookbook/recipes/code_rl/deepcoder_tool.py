@@ -81,6 +81,8 @@ class DeepcoderReward:
     sandbox_backend: SandboxBackend | None = None
     timeout: int = 6
     format_coef: float = 0.1
+    # Let the rollout strategy handle grading failures instead of scoring zero.
+    raise_on_sandbox_error: bool = False
 
     async def __call__(self, history: list[Message]) -> tuple[float, dict[str, float]]:
         """Grade the completed episode by extracting code from final assistant message."""
@@ -110,9 +112,12 @@ class DeepcoderReward:
                     code,
                     timeout=self.timeout,
                     backend=self.sandbox_backend,
+                    raise_on_sandbox_error=self.raise_on_sandbox_error,
                 )
                 correct = float(passed)
             except Exception as e:
+                if self.raise_on_sandbox_error:
+                    raise
                 logtree.log_text(f"Error running tests: {e}")
                 correct = 0.0
         else:

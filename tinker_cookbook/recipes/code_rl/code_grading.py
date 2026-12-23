@@ -76,6 +76,8 @@ async def _check_with_sandboxfusion(
     generation: str,
     timeout: int,
     total_timeout: int,
+    *,
+    raise_on_sandbox_error: bool = False,
 ) -> tuple[bool, dict[str, Any]]:
     """Execute tests using SandboxFusion backend."""
     client = _get_sandboxfusion_client()
@@ -88,6 +90,7 @@ async def _check_with_sandboxfusion(
             "testing_util.py": TEST_UTIL,
         },
         timeout=total_timeout,
+        raise_on_sandbox_error=raise_on_sandbox_error,
     )
 
 
@@ -96,6 +99,8 @@ async def _check_with_modal(
     generation: str,
     timeout: int,
     total_timeout: int,
+    *,
+    raise_on_sandbox_error: bool = False,
 ) -> tuple[bool, dict[str, Any]]:
     """Execute tests using Modal sandbox."""
     pool = _get_modal_pool()
@@ -108,6 +113,7 @@ async def _check_with_modal(
         },
         command=["python", "run.py"],
         timeout=total_timeout,
+        raise_on_sandbox_error=raise_on_sandbox_error,
     )
     return result.exit_code == 0, {
         "exit_code": result.exit_code,
@@ -121,6 +127,8 @@ async def sandbox_check_correctness(
     generation: str,
     timeout: int = 6,
     backend: SandboxBackend | None = None,
+    *,
+    raise_on_sandbox_error: bool = False,
 ) -> tuple[bool, dict[str, Any]]:
     """
     Check correctness of generated code using sandbox execution.
@@ -130,6 +138,9 @@ async def sandbox_check_correctness(
         generation: Generated code to test
         timeout: Per-test timeout in seconds
         backend: Sandbox backend to use (defaults to "sandboxfusion")
+        raise_on_sandbox_error: Propagate sandbox grading failures to the
+            caller instead of treating them as incorrect code. A completed
+            test run with a failing result still returns False.
 
     Returns:
         Tuple of (all_passed: bool, details: dict)
@@ -145,13 +156,27 @@ async def sandbox_check_correctness(
         total_timeout = (timeout + 1) * test_cnt + 5
 
         if use_backend == SandboxBackend.MODAL:
-            return await _check_with_modal(test_cases, generation, timeout, total_timeout)
+            return await _check_with_modal(
+                test_cases,
+                generation,
+                timeout,
+                total_timeout,
+                raise_on_sandbox_error=raise_on_sandbox_error,
+            )
         elif use_backend == SandboxBackend.SANDBOXFUSION:
-            return await _check_with_sandboxfusion(test_cases, generation, timeout, total_timeout)
+            return await _check_with_sandboxfusion(
+                test_cases,
+                generation,
+                timeout,
+                total_timeout,
+                raise_on_sandbox_error=raise_on_sandbox_error,
+            )
         else:
             raise ValueError(f"Invalid sandbox backend: {use_backend}")
 
     except Exception as e:
+        if raise_on_sandbox_error:
+            raise
         return False, {"error": str(e)}
 
 
