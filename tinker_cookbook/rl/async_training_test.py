@@ -132,6 +132,8 @@ class _Harness:
     # optim_steps behind each saved weight version (versions count saves of new weights)
     version_optim_steps: dict[int, int] = field(default_factory=lambda: {0: 0})
     published_optim_steps: int = 0
+    # Optional rollout gates: problem id -> (required published updates, release event).
+    rollout_gates: dict[int, tuple[int, asyncio.Event]] = field(default_factory=dict)
     # "forward_backward", "optim_step" and "save_state:<name>" requests, in submission order
     training_requests: list[str] = field(default_factory=list)
 
@@ -268,6 +270,9 @@ class _FakeTrainingClient:
         h.record_stability_info.append(record_stability_info)
         h.client_sources.append(source)
         h.published_optim_steps = h.optim_steps
+        for required_updates, release in h.rollout_gates.values():
+            if h.published_optim_steps >= required_updates:
+                release.set()
         h.trained_problems |= h.in_training_step
         h.in_training_step.clear()
         if source == "inflight":
@@ -395,6 +400,8 @@ class _SleepEnv(Env):
             if self.latency_s == HANG:
                 await asyncio.Event().wait()
             await asyncio.sleep(self.latency_s)
+            if self.problem_id in h.rollout_gates:
+                await h.rollout_gates[self.problem_id][1].wait()
         finally:
             h.running_envs[self.problem_id] -= 1
             if h.running_envs[self.problem_id] == 0:
@@ -561,6 +568,7 @@ async def _run_async_training(
     save_latency_s: float = 0.0,
     two_turn_problem_ids: set[int] | None = None,
     cleanup_s: dict[int, float] | None = None,
+    rollout_release_after: dict[int, int] | None = None,
     timeout_s: float = 30.0,
 ) -> _RunResult:
     """Run do_async_training over fake clients with the given per-problem latencies.
@@ -568,12 +576,19 @@ async def _run_async_training(
     ``latencies[i]`` is the rollout duration of problem ``i``. Problems are
     grouped into dataset batches of ``groups_per_batch + extra_groups_per_batch``
     builders, starting from batch ``start_batch`` (earlier batches are never
-    consumed, as when resuming from a checkpoint).
+    consumed, as when resuming from a checkpoint). For deterministic staleness
+    tests, ``rollout_release_after`` maps a problem ID to a required number of
+    published optimizer updates before its rollout can finish.
     """
     constant_reward_problem_ids = constant_reward_problem_ids or set()
     failing_problem_ids = failing_problem_ids or set()
     harness = _Harness(
-        filtered_problems=set(constant_reward_problem_ids), cleanup_s=cleanup_s or {}
+        filtered_problems=set(constant_reward_problem_ids),
+        cleanup_s=cleanup_s or {},
+        rollout_gates={
+            problem_id: (updates, asyncio.Event())
+            for problem_id, updates in (rollout_release_after or {}).items()
+        },
     )
     training_client = _FakeTrainingClient(
         harness, train_time_s=train_time_s, save_latency_s=save_latency_s
@@ -744,13 +759,15 @@ class TestAsyncSemantics:
         """Rollouts spanning many training steps are trained, not discarded."""
         groups_per_batch = 4
         latencies = [0.01, 0.01, 0.01, 0.15] * 8
-        latencies[1] = 1.0  # ~100x slower than the rest, spans many steps
+        # Block problem 1 until three updates have been published, independent
+        # of how much wall-clock time the training steps take on the runner.
         result = asyncio.run(
             _run_async_training(
                 tmp_path,
                 latencies,
                 groups_per_batch=groups_per_batch,
                 sampling_steps_ahead=1,
+                rollout_release_after={1: 3},
             )
         )
         staleness = _assert_trained_exactly_once(result)
