@@ -149,7 +149,7 @@ def _content(part: dict[str, Any]) -> Any:
         case "thinking":
             return chat.Thinking(part["thinking"])
         case "image":
-            return _image(image_to_data_uri(part["image"]), {})
+            return _image(image_to_data_uri(part["image"], encoding=part.get("encoding")), {})
         case "audio":
             if _is_remote(part["audio"]):
                 return _remote_audio(cast(AudioPart, part))

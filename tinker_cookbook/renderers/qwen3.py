@@ -818,6 +818,7 @@ class Qwen3VLRenderer(Qwen3Renderer):
                     image_to_chunk(
                         image_or_str=x["image"],
                         image_processor=cast(ImageProcessorProtocol, self.image_processor),
+                        encoding=x.get("encoding", "jpeg"),
                     )
                 )
             else:

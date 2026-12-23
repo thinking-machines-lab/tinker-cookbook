@@ -76,7 +76,9 @@ class KimiK25Renderer(KimiK2Renderer):
                 )
                 chunks.append(
                     image_to_chunk(
-                        part["image"], cast(ImageProcessorProtocol, self.image_processor)
+                        part["image"],
+                        cast(ImageProcessorProtocol, self.image_processor),
+                        encoding=part.get("encoding", "jpeg"),
                     )
                 )
                 chunks.append(
