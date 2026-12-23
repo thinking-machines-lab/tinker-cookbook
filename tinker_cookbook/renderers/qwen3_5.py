@@ -21,7 +21,6 @@ import json
 import re
 
 from tinker_cookbook.renderers.base import (
-    UNTERMINATED_TOOL_BLOCK_ERROR,
     ContentPart,
     ImagePart,
     Message,
@@ -205,12 +204,20 @@ class Qwen3_5Renderer(Qwen3VLRenderer):
             return think_prefix_tokens + response
         return response
 
+    def _parse_tool_call_block(
+        self, tool_call_content: str, raw_text: str
+    ) -> ToolCall | UnparsedToolCall:
+        """Parse JSON or Qwen3.5 XML tool-call blocks in a single ordered pass."""
+        parsed = super()._parse_tool_call_block(tool_call_content, raw_text)
+        if isinstance(parsed, ToolCall) or "<function=" not in raw_text:
+            return parsed
+        return self._parse_qwen3_5_tool_call_xml(raw_text)
+
     def _postprocess_parsed_message(self, message: Message) -> None:
         """Apply Qwen3.5-specific post-processing to a parsed message in-place.
 
         1. Strips whitespace from thinking content (matches HF template |trim).
         2. Removes the two separator newlines between </think> and text.
-        3. Converts Qwen3.5 XML tool calls from the parent's unparsed_tool_calls.
         """
         content = message.get("content")
         if isinstance(content, list):
@@ -229,31 +236,6 @@ class Qwen3_5Renderer(Qwen3VLRenderer):
                 "text"
             ].startswith("\n\n"):
                 first_text_after_thinking["text"] = first_text_after_thinking["text"][2:]
-
-        # Qwen3 parent parser assumes JSON inside <tool_call>; convert XML blocks here.
-        converted_xml_calls: list[ToolCall] = []
-        remaining_unparsed: list[UnparsedToolCall] = []
-        for unparsed in message.get("unparsed_tool_calls", []):
-            if (
-                unparsed.error.startswith(UNTERMINATED_TOOL_BLOCK_ERROR)
-                or "<function=" not in unparsed.raw_text
-            ):
-                # Unterminated blocks stay unparsed as-is (the XML converter
-                # would replace the informative error with a generic one).
-                remaining_unparsed.append(unparsed)
-                continue
-            parsed = self._parse_qwen3_5_tool_call_xml(unparsed.raw_text)
-            if isinstance(parsed, ToolCall):
-                converted_xml_calls.append(parsed)
-            else:
-                remaining_unparsed.append(parsed)
-
-        if converted_xml_calls:
-            message["tool_calls"] = message.get("tool_calls", []) + converted_xml_calls
-        if remaining_unparsed:
-            message["unparsed_tool_calls"] = remaining_unparsed
-        else:
-            message.pop("unparsed_tool_calls", None)
 
     def parse_response(self, response: list[int]) -> tuple[Message, ParseTermination]:
         """Parse response with Qwen3.5-specific post-processing."""

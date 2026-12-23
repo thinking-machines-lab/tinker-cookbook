@@ -21,9 +21,11 @@ from tinker_cookbook.renderers import (
     get_renderer,
 )
 from tinker_cookbook.renderers._legacy import get_tokenizer
-from tinker_cookbook.renderers.base import ensure_list
+from tinker_cookbook.renderers.base import UNTERMINATED_TOOL_BLOCK_ERROR, ensure_list
+from tinker_cookbook.renderers.nemotron3 import Nemotron3Renderer, Nemotron3UltraRenderer
 from tinker_cookbook.renderers.qwen3 import Qwen3Renderer
 from tinker_cookbook.renderers.qwen3_5 import Qwen3_5Renderer
+from tinker_cookbook.renderers.qwen3_8 import Qwen3_8Renderer
 from tinker_cookbook.renderers.testing_utils import extract_token_ids
 
 
@@ -991,3 +993,109 @@ def test_qwen3_5_preserve_thinking_keeps_history_reasoning():
         names = model_info.get_recommended_renderer_names(model)
         assert f"{family}_preserve_thinking" in names
         assert names[0] == family
+
+
+@pytest.mark.parametrize(
+    "renderer_cls",
+    [Qwen3_5Renderer, Qwen3_8Renderer, Nemotron3Renderer, Nemotron3UltraRenderer],
+)
+def test_qwen3_5_family_mixed_format_tool_calls_preserve_order(
+    renderer_cls: type[Qwen3_5Renderer],
+):
+    """Clean XML and JSON <tool_call> blocks preserve order through parse, stream, and reparse."""
+    tokenizer = get_tokenizer("Qwen/Qwen3.6-35B-A3B")
+    renderer = renderer_cls(tokenizer)
+
+    sampled = (
+        "plan\n</think>\n\n"
+        "<tool_call>\n<function=write_file>\n<parameter=path>\napp.py\n</parameter>\n"
+        "</function>\n</tool_call>\n"
+        '<tool_call>\n{"name": "run_tests", "arguments": {"note": "<function=literal>"}}\n'
+        "</tool_call>\n"
+        "<tool_call>\n<function=summarize>\n<parameter=ok>\ntrue\n</parameter>\n"
+        "</function>\n</tool_call>"
+        "<|im_end|>"
+    )
+    tokens = tokenizer.encode(sampled, add_special_tokens=False)
+
+    message, termination = renderer.parse_response(tokens)
+    assert termination.is_clean
+    assert [tc.function.name for tc in message.get("tool_calls", [])] == [
+        "write_file",
+        "run_tests",
+        "summarize",
+    ]
+    assert "unparsed_tool_calls" not in message
+
+    stream_deltas = list(renderer.parse_response_streaming(tokens))
+    final_msg = cast(Message, stream_deltas[-1])
+    assert [tc.function.name for tc in final_msg.get("tool_calls", [])] == [
+        "write_file",
+        "run_tests",
+        "summarize",
+    ]
+    assert "unparsed_tool_calls" not in final_msg
+
+    rendered_input, weights = renderer.build_supervised_example(
+        [Message(role="user", content="Fix app"), message]
+    )
+    rendered_tokens = rendered_input.to_ints()
+    decoded = tokenizer.decode(rendered_tokens)
+    assert decoded.index("write_file") < decoded.index("run_tests") < decoded.index("summarize")
+
+    first_action = weights.tolist().index(1.0)
+    reparsed, reparse_term = renderer.parse_response(rendered_tokens[first_action:])
+    assert reparse_term.is_clean
+    assert [tc.function.name for tc in reparsed.get("tool_calls", [])] == [
+        "write_file",
+        "run_tests",
+        "summarize",
+    ]
+
+
+@pytest.mark.parametrize(
+    "renderer_cls",
+    [Qwen3_5Renderer, Qwen3_8Renderer, Nemotron3Renderer, Nemotron3UltraRenderer],
+)
+def test_qwen3_5_family_mixed_format_tool_calls_preserve_unparsed_diagnostics(
+    renderer_cls: type[Qwen3_5Renderer],
+):
+    """Malformed XML, malformed JSON, and dangling blocks keep errors and order alongside calls."""
+    tokenizer = get_tokenizer("Qwen/Qwen3.6-35B-A3B")
+    renderer = renderer_cls(tokenizer)
+
+    sampled = (
+        "plan\n</think>\n\n"
+        "<tool_call>\n<function=write_file>\n<parameter=path>\napp.py\n</parameter>\n"
+        "</function>\n</tool_call>\n"
+        '<tool_call>\n{"name": "run_tests", "arguments": {"target": "app.py"}}\n</tool_call>\n'
+        "<tool_call>\n<function=broken>missing end</tool_call>\n"
+        "<tool_call>\n{not json\n</tool_call>\n"
+        "<tool_call>\n<function=summarize>\n<parameter=ok>\ntrue\n</parameter>\n"
+        "</function>\n</tool_call>\n"
+        "<tool_call>\n<function=dangling"
+        "<|im_end|>"
+    )
+    tokens = tokenizer.encode(sampled, add_special_tokens=False)
+
+    message, termination = renderer.parse_response(tokens)
+    assert termination.is_clean
+    assert [tc.function.name for tc in message.get("tool_calls", [])] == [
+        "write_file",
+        "run_tests",
+        "summarize",
+    ]
+    unparsed = message.get("unparsed_tool_calls", [])
+    assert len(unparsed) == 3
+    assert unparsed[0].error == "Malformed Qwen3.5 tool call XML"
+    assert unparsed[1].error.startswith("Invalid JSON:")
+    assert unparsed[2].error.startswith(UNTERMINATED_TOOL_BLOCK_ERROR)
+
+    stream_deltas = list(renderer.parse_response_streaming(tokens))
+    final_msg = cast(Message, stream_deltas[-1])
+    assert [tc.function.name for tc in final_msg.get("tool_calls", [])] == [
+        "write_file",
+        "run_tests",
+        "summarize",
+    ]
+    assert len(final_msg.get("unparsed_tool_calls", [])) == 3
