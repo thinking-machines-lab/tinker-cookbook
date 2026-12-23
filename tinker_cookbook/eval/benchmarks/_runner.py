@@ -3,7 +3,7 @@
 Key design decisions:
 - Uses ``do_single_rollout`` from RL infrastructure (same Env protocol)
 - Trajectories stored as JSONL with decoded text for visualization
-- Resumability via idx-based deduplication
+- Resume by dataset ID, with a separate fallback for unkeyed rows
 - Coroutine-safe saving via asyncio.Lock
 - Multi-turn benchmarks get lower concurrency (agent_concurrency)
 
@@ -23,8 +23,10 @@ import json
 import logging
 import math
 import time
-from collections.abc import Callable
-from typing import TYPE_CHECKING
+from collections import Counter
+from collections.abc import Callable, Mapping
+from numbers import Integral
+from typing import TYPE_CHECKING, TypeVar
 
 if TYPE_CHECKING:
     from tinker_cookbook.stores.storage import Storage
@@ -39,6 +41,7 @@ from tinker_cookbook.eval.benchmarks._types import (
     BenchmarkConfig,
     BenchmarkResult,
     BenchmarkResultDict,
+    ExampleId,
     Logs,
     Metrics,
     PassAtKScores,
@@ -59,36 +62,17 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 
-_warned_no_example_id: set[str] = set()
+def _example_id(value: object) -> ExampleId:
+    """Preserve dataset IDs, including integer zero. An empty string means missing."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, Integral) and not isinstance(value, bool):
+        return int(value)  # NumPy integers need conversion before JSON serialization.
+    return ""
 
 
-def _get_example_ids(envs: list[Env], benchmark_name: str, *, multi_sample: bool) -> list[str]:
-    """Resolve IDs once per round, before sampling or saving trajectories."""
-    ids: list[str] = []
-    for idx, env in enumerate(envs):
-        eid = getattr(env, "example_id", None)
-        if eid:
-            ids.append(eid)
-            continue
-        # A position can refer to a different problem after make_envs shuffles.
-        if multi_sample:
-            raise ValueError(
-                f"{benchmark_name} requires a stable example_id for pass@k. "
-                "Set it from the dataset ID or use make_example_id from _common.py."
-            )
-        if benchmark_name not in _warned_no_example_id:
-            _warned_no_example_id.add(benchmark_name)
-            logger.warning(
-                "%s envs have no example_id. Using positional index, which is unstable "
-                "across shuffles. Set example_id on your MessageEnv.",
-                benchmark_name,
-            )
-        ids.append(str(idx))
-    if multi_sample and len(set(ids)) != len(ids):
-        raise ValueError(
-            f"{benchmark_name} requires unique example_id values within each pass@k round."
-        )
-    return ids
+def _get_example_ids(envs: list[Env]) -> list[ExampleId]:
+    return [_example_id(getattr(env, "example_id", None)) for env in envs]
 
 
 def _trajectory_to_stored(
@@ -97,7 +81,7 @@ def _trajectory_to_stored(
     benchmark_name: str,
     tokenizer,
     time_seconds: float,
-    example_id: str,
+    example_id: ExampleId,
 ) -> StoredTrajectory:
     """Convert a Trajectory to a StoredTrajectory with decoded text."""
     turns: list[StoredTurn] = []
@@ -181,19 +165,23 @@ def _get_storage(save_dir: str) -> Storage:
     return storage_from_uri(save_dir)
 
 
-def _load_completed(storage: Storage, benchmark_name: str) -> dict[str, _ResumedExample]:
-    """Load completed trajectories keyed by ``example_id``.
+# A dataset ID of "0" and a row at position 0 must never share a cached reward.
+_ResumeKey = tuple[ExampleId, int | None]
 
-    Uses ``example_id`` (content-hash) instead of positional ``idx``,
-    making resumability robust to dataset shuffling and ``max_examples``
-    changes between runs.
-    """
+
+def _resume_key(eid: ExampleId, idx: int) -> _ResumeKey:
+    return (eid, None) if eid != "" else ("", idx)
+
+
+def _load_completed(storage: Storage, benchmark_name: str) -> dict[_ResumeKey, _ResumedExample]:
+    """Reuse only unambiguous trajectories, including legacy rows without an ID."""
     traj_path = f"{benchmark_name}/trajectories.jsonl"
     try:
         data = storage.read(traj_path)
     except FileNotFoundError:
         return {}
-    results: dict[str, _ResumedExample] = {}
+    results: dict[_ResumeKey, _ResumedExample] = {}
+    duplicates: set[_ResumeKey] = set()
 
     for line_num, raw_line in enumerate(
         io.TextIOWrapper(io.BytesIO(data), encoding="utf-8", errors="replace"), 1
@@ -203,8 +191,17 @@ def _load_completed(storage: Storage, benchmark_name: str) -> dict[str, _Resumed
             continue
         try:
             d = json.loads(line)
-            eid = d.get("example_id") or str(d["idx"])
-            results[eid] = _ResumedExample(
+            eid = _example_id(d.get("example_id"))
+            # A legacy string matching its row index may have been synthesized.
+            if eid == str(d["idx"]) and "example_id_is_positional" not in d:
+                continue
+            if d.get("example_id_is_positional"):
+                eid = ""
+            key = _resume_key(eid, d["idx"])
+            if key in results:
+                duplicates.add(key)
+                continue
+            results[key] = _ResumedExample(
                 reward=d.get("reward", 0.0),
                 metrics=d.get("metrics", {}),
                 is_error=d.get("error") is not None,
@@ -214,6 +211,8 @@ def _load_completed(storage: Storage, benchmark_name: str) -> dict[str, _Resumed
                 f"Skipping malformed trajectory line {line_num} in "
                 f"{benchmark_name}/trajectories.jsonl: {e}"
             )
+    for key in duplicates:
+        del results[key]
     return results
 
 
@@ -227,6 +226,9 @@ def _get_save_lock(key: str) -> asyncio.Lock:
 
 async def _save_trajectory(storage: Storage, benchmark_name: str, traj: StoredTrajectory) -> None:
     """Append one trajectory to the JSONL file (per-file lock for parallel safety)."""
+    if traj.example_id == "":
+        traj.example_id = str(traj.idx)
+        traj.example_id_is_positional = True
     filepath = f"{benchmark_name}/trajectories.jsonl"
     async with _get_save_lock(filepath):
         storage.append(filepath, (json.dumps(dict(traj.to_dict())) + "\n").encode("utf-8"))
@@ -251,16 +253,7 @@ def _save_result(storage: Storage, result: BenchmarkResult) -> None:
 
 def _save_summary(storage: Storage, results: dict[str, BenchmarkResult]) -> None:
     """Save a combined summary across all benchmarks."""
-    summary = {}
-    for name, r in results.items():
-        entry: dict = {
-            "score": r.score,
-            "num_examples": r.num_examples,
-            "num_correct": r.num_correct,
-        }
-        if r.pass_at_k:
-            entry["pass_at_k"] = {str(k): v for k, v in r.pass_at_k.items()}
-        summary[name] = entry
+    summary = {name: result.to_summary_dict() for name, result in results.items()}
     storage.write("summary.json", json.dumps(summary, indent=2).encode("utf-8"))
 
 
@@ -285,8 +278,11 @@ def _pass_at_k_single(n: int, c: int, k: int) -> float:
     return 1.0 - math.comb(n - c, k) / math.comb(n, k)
 
 
+_ExampleKey = TypeVar("_ExampleKey")
+
+
 def _compute_pass_at_k(
-    per_example_results: dict[str, list[float]],
+    per_example_results: Mapping[_ExampleKey, list[float]],
     k_values: list[int],
     *,
     metrics: Metrics | None = None,
@@ -295,7 +291,7 @@ def _compute_pass_at_k(
     """Compute each pass@k over examples with at least k samples.
 
     Args:
-        per_example_results: Maps example_id to list of rewards from each sample.
+        per_example_results: Maps each example to the rewards from its samples.
         k_values: List of k values to compute (e.g. [1, 5, 10]).
         metrics: If supplied, record the eligible and skipped counts for each k.
         benchmark_name: Identifies the run when benchmarks log concurrently.
@@ -523,16 +519,6 @@ async def run_benchmark(
     # Create storage backend from save_dir (supports local paths and cloud URIs)
     storage: Storage | None = _get_storage(config.save_dir) if config.save_dir else None
 
-    # Only single-sample runs can reuse completed examples.
-    completed: dict[str, _ResumedExample] = {}
-    if storage is not None and num_samples == 1:
-        completed = _load_completed(storage, benchmark.name)
-        if completed:
-            logger.info(
-                f"  Resuming: {len(completed)} already completed, "
-                f"{len(envs) - len(completed)} remaining"
-            )
-
     # Build policy
     policy = TinkerTokenCompleter(
         sampling_client=sampling_client,
@@ -551,25 +537,38 @@ async def run_benchmark(
     num_errors = 0
     num_completed = 0
 
-    # Build idx -> example_id mapping and pre-fill from resumed results
-    env_example_ids = _get_example_ids(envs, benchmark.name, multi_sample=num_samples > 1)
-    for idx, eid in enumerate(env_example_ids):
-        if eid in completed:
-            ex = completed[eid]
-            rewards[idx] = ex.reward
-            metrics_list[idx] = ex.metrics
-            if ex.is_error:
-                num_errors += 1
-
-    total_to_run = sum(1 for eid in env_example_ids if eid not in completed)
+    env_example_ids = _get_example_ids(envs)
+    total_to_run = len(envs)
+    if num_samples == 1:
+        counts = Counter(env_example_ids)
+        if "" in counts or any(n > 1 for n in counts.values()):
+            logger.warning(
+                "%s has missing or duplicate example_id values. Missing IDs use row position, "
+                "which is unstable across shuffles. Rows with duplicate IDs cannot resume.",
+                benchmark.name,
+            )
+        if storage is not None:
+            completed = _load_completed(storage, benchmark.name)
+            for idx, eid in enumerate(env_example_ids):
+                if eid != "" and counts[eid] > 1:
+                    continue
+                if ex := completed.get(_resume_key(eid, idx)):
+                    rewards[idx] = ex.reward
+                    metrics_list[idx] = ex.metrics
+                    num_errors += int(ex.is_error)
+                    total_to_run -= 1
+            if total_to_run < len(envs):
+                logger.info(
+                    f"  Resuming: {len(envs) - total_to_run} already completed, {total_to_run} remaining"
+                )
 
     tokenizer = renderer.tokenizer
 
     async def run_one(idx: int, env) -> None:
         nonlocal num_completed, num_errors
 
-        # Skip already-completed (matched by example_id, not positional idx)
-        if env_example_ids[idx] in completed:
+        # Resumed failures have reward zero and are also complete.
+        if rewards[idx] is not None:
             return
 
         async with sem:
@@ -739,7 +738,8 @@ async def run_benchmark(
     # --- Multi-sample mode (pass@k) ---
     # Run the benchmark num_samples times, each time creating fresh envs.
     # Track per-example rewards keyed by example_id.
-    per_example_rewards: dict[str, list[float]] = {}
+    per_example_rewards: dict[ExampleId, list[float]] = {}
+    ambiguous_ids: set[ExampleId] = set()
     all_rewards: list[float] = []
     all_metrics: list[Metrics] = []
     total_errors = 0
@@ -752,14 +752,24 @@ async def run_benchmark(
             sample_envs = envs  # Reuse the already-created first batch
         else:
             sample_envs = list(benchmark.make_envs(renderer, config))
-            env_example_ids = _get_example_ids(sample_envs, benchmark.name, multi_sample=True)
+            env_example_ids = _get_example_ids(sample_envs)
+        counts = Counter(env_example_ids)
+        invalid = {eid for eid, n in counts.items() if eid == "" or n > 1}
+        if invalid and not ambiguous_ids:
+            logger.warning(
+                "%s has %d rows with missing or duplicate example_id values in round %d. "
+                "Their attempts count toward the overall score but are excluded from pass@k.",
+                benchmark.name,
+                sum(counts[eid] for eid in invalid),
+                sample_idx + 1,
+            )
+        ambiguous_ids.update(invalid)
 
         # Reset per-round state
         rewards = [None] * len(sample_envs)
         metrics_list = [{} for _ in range(len(sample_envs))]
         num_errors = 0
         num_completed = 0
-        completed = {}  # No resumability in pass@k mode
         total_to_run = len(sample_envs)
 
         await asyncio.gather(*[run_one(i, env) for i, env in enumerate(sample_envs)])
@@ -787,6 +797,12 @@ async def run_benchmark(
     result.num_errors = total_errors
     result.num_truncated = total_truncated
     result.time_seconds = time.monotonic() - t0
+    # A duplicate may first appear in a later round. Exclude its entire history
+    # from per-example estimates, while keeping every attempt in the raw score.
+    if ambiguous_ids:
+        unmatched = sum(len(per_example_rewards.pop(eid, [])) for eid in ambiguous_ids)
+        result.metrics["pass_at_k_unmatched_attempts"] = unmatched
+        logger.info("%s excluded %d unmatched attempts from pass@k", benchmark.name, unmatched)
     result.pass_at_k = _compute_pass_at_k(
         per_example_rewards,
         _choose_k_values(num_samples),
@@ -805,7 +821,8 @@ async def run_benchmark(
         f"({result.num_correct}/{result.num_examples}, {total_errors} errors) "
         f"in {result.time_seconds:.0f}s"
     )
-    logger.info(f"  {benchmark.name}: {pass_at_k_str}")
+    if pass_at_k_str:
+        logger.info(f"  {benchmark.name}: {pass_at_k_str}")
 
     if storage is not None:
         _save_result(storage, result)
@@ -828,7 +845,7 @@ async def run_benchmarks(
     ``parallel=False`` for sequential execution (useful for debugging).
 
     When ``config.save_dir`` is set, a ``summary.json`` is written with
-    scores across all benchmarks after completion.
+    scores and per-k coverage across all benchmarks after completion.
 
     Args:
         names: List of benchmark names from :data:`REGISTRY`

@@ -1,11 +1,13 @@
 """Tests for the benchmark evaluation framework."""
 
+import numpy as np
 import pytest
 
 from tinker_cookbook.eval.benchmarks._runner import (
     _choose_k_values,
     _compute_pass_at_k,
     _compute_token_turn_summary,
+    _example_id,
     _pass_at_k_single,
 )
 from tinker_cookbook.eval.benchmarks._types import (
@@ -496,6 +498,13 @@ class TestConfigValidation:
         c = BenchmarkConfig(concurrency=32, num_samples=5)
         assert c.concurrency == 32
         assert c.num_samples == 5
+
+
+@pytest.mark.parametrize("value", [np.int64(0), np.uint64(2**63 + 1)])
+def test_dataset_integer_ids_are_json_serializable(value):
+    eid = _example_id(value)
+    assert type(eid) is int and eid == int(value)
+    assert eid != _example_id(str(value))
 
 
 class TestPassAtK:
