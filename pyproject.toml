@@ -83,6 +83,10 @@ cloud = [
     "s3fs>=2023.1.0",
     "adlfs>=2023.1.0",
 ]
+hf-peft = [
+    "peft>=0.22.0",
+    "transformers>=5.19.0",
+]
 wandb = [
     "wandb>=0.16.0",
     "plotly>=5.0.0",
@@ -151,6 +155,7 @@ all = [
     "tinker_cookbook[modal]",
     "tinker_cookbook[multiplayer-rl]",
     "tinker_cookbook[vector-search]",
+    "tinker_cookbook[hf-peft]",
     "tinker_cookbook[wandb]",
     "tinker_cookbook[neptune-scale]",
     "tinker_cookbook[trackio]",

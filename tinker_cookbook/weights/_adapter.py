@@ -19,6 +19,7 @@ import json
 import logging
 import re
 from pathlib import Path
+from typing import Literal
 
 import torch
 from safetensors.torch import save_file
@@ -78,12 +79,14 @@ def build_lora_adapter(
     adapter_path: str,
     output_path: str,
     trust_remote_code: bool | None = None,
+    target_format: Literal["serving", "hf_peft"] = "serving",
 ) -> None:
     """Convert a Tinker LoRA adapter to standard PEFT format for serving.
 
-    The output can be loaded directly by vLLM (``--lora-modules``),
-    SGLang (``--lora-paths``), or any framework supporting PEFT LoRA
-    adapters. No merging into base model weights is performed.
+    By default, the output is intended for vLLM (``--lora-modules``) and
+    SGLang (``--lora-paths``) serving. Some model families require a different
+    layout for native Transformers/PEFT loading. No merging into base model
+    weights is performed.
 
     Args:
         base_model: HuggingFace model name (e.g. ``"Qwen/Qwen3.5-9B"``)
@@ -96,6 +99,11 @@ def build_lora_adapter(
         trust_remote_code: Whether to trust remote code when loading HF
             model configs. If ``None`` (default), falls back to the
             ``HF_TRUST_REMOTE_CODE`` environment variable, then ``False``.
+        target_format: ``"serving"`` retains the existing serving-engine
+            layout. ``"hf_peft"`` converts split QKV and expert LoRA tensors
+            to the fused native Transformers/PEFT layout of Qwen3.5/3.6 MoE models
+            with ``Qwen3_5MoeForConditionalGeneration`` and fused expert
+            parameters. Requires the ``hf-peft`` extra.
 
     Raises:
         FileNotFoundError: If adapter files are missing.
@@ -105,7 +113,9 @@ def build_lora_adapter(
     """
     # Resolve trust_remote_code from parameter or HF_TRUST_REMOTE_CODE env var,
     # consistent with build_hf_model and get_tokenizer.
-    _trust = resolve_trust_remote_code(trust_remote_code)  # reserved for future HF calls
+    resolved_trust = resolve_trust_remote_code(trust_remote_code)
+    if target_format not in ("serving", "hf_peft"):
+        raise WeightsAdapterError(f"Unsupported target_format: {target_format!r}.")
     out = Path(output_path)
     if out.exists():
         raise FileExistsError(f"Output path already exists: {out}")
@@ -115,6 +125,27 @@ def build_lora_adapter(
     for key in ("lora_alpha", "r"):
         if key not in adapter_config:
             raise WeightsAdapterError(f"Adapter config missing required key: {key!r}")
+
+    if target_format == "hf_peft":
+        from tinker_cookbook.weights._adapter_hf import convert_qwen35_hf_adapter
+
+        config_dict = load_config_dict(base_model, trust_remote_code=resolved_trust)
+        peft_weights, peft_config = convert_qwen35_hf_adapter(
+            adapter_weights,
+            adapter_config,
+            base_model,
+            config_dict,
+        )
+        out.mkdir(parents=True)
+        try:
+            _write_peft_adapter(out, peft_weights, peft_config)
+            logger.info(
+                "Native HF PEFT adapter saved to %s (%d weight tensors)", out, len(peft_weights)
+            )
+        except Exception:
+            cleanup_on_failure(out)
+            raise
+        return
 
     # Resolve model directory (may download from HF Hub), then load config
     # from the local directory.
