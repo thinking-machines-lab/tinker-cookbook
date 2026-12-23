@@ -127,6 +127,14 @@ result = await run_benchmark("mbpp", sampling_client, renderer, config)
 print(result.pass_at_k)  # {1: 0.45, 5: 0.72, 10: 0.85}
 ```
 
+Give each example a stable `example_id`, unique within each round. The runner
+matches attempts across rounds by ID, even when their order changes. For each
+`k`, only examples with at least `k` attempts contribute to the estimate.
+Errors and timeouts count as attempted failures. If a round omits an example,
+the runner warns for each affected `k` and records coverage in
+`result.metrics` (for example, `pass@5/num_eligible` and `pass@5/num_skipped`).
+If no examples qualify, the runner omits that score.
+
 ### Use benchmarks as inline training evaluators
 
 `BenchmarkEvaluator` bridges any benchmark into the `SamplingClientEvaluator` interface:
@@ -202,7 +210,7 @@ register(MyBenchmarkBuilder())
 
 Key points:
 - **`MessageEnv` + `EnvFromMessageEnv`**: Thinking-token stripping and context overflow handling are automatic. Your `step()` receives a clean message with thinking already removed.
-- **`example_id`**: Set `self.example_id` on your MessageEnv for stable cross-run comparison and resumability. Use `make_example_id(prefix, text)` for a deterministic content hash. `EnvFromMessageEnv` forwards it automatically. Without it, the runner falls back to positional index (fragile).
+- **`example_id`**: Set `self.example_id` on your MessageEnv for stable cross-run comparison and resumability. Use a dataset ID or `make_example_id(prefix, text)` for a deterministic content hash. `EnvFromMessageEnv` forwards it automatically. Only single-sample runs can fall back to the positional index.
 - **`failed_parse_reward=0.0, context_overflow_reward=0.0`**: Truncated or unparseable responses score 0 and are tracked in `BenchmarkResult.num_truncated`.
 - **Sandbox benchmarks**: Use `SandboxMixin` from `_common.py` and set `requires_sandbox = True` on the builder. See `mbpp.py` for an example.
 - **Multi-turn benchmarks**: Set `multi_turn = True` on the builder (uses `agent_concurrency` instead of `concurrency`). See `_terminal_bench.py` for an example.
