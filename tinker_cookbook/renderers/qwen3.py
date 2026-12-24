@@ -31,6 +31,7 @@ from tinker_cookbook.renderers.base import (
     ToolCall,
     ToolSpec,
     UnparsedToolCall,
+    _parse_tool_call_json,
     _tool_call_payload,
     detect_unterminated_tool_block,
     has_thinking,
@@ -354,7 +355,7 @@ class Qwen3Renderer(Renderer):
         content = assistant_message["content"]
 
         # Parse all blocks in one pass, preserving order
-        result = parse_content_blocks(content)
+        result = parse_content_blocks(content, tool_call_parser=self._parse_tool_call_block)
 
         if result is not None:
             parts, tool_results = result
@@ -374,6 +375,16 @@ class Qwen3Renderer(Renderer):
 
         self._append_unterminated_tool_block(assistant_message, content)
         return assistant_message, termination
+
+    def _parse_tool_call_block(
+        self, tool_call_content: str, raw_text: str
+    ) -> ToolCall | UnparsedToolCall:
+        """Parse one ``<tool_call>...</tool_call>`` block.
+
+        Subclasses with a non-JSON tool-call syntax (such as Qwen3.5 XML)
+        override this so mixed-format blocks stay in encounter order.
+        """
+        return _parse_tool_call_json(tool_call_content, raw_text)
 
     @staticmethod
     def _append_unterminated_tool_block(message: Message, content: str) -> None:
@@ -412,7 +423,7 @@ class Qwen3Renderer(Renderer):
         assert isinstance(assistant_message["content"], str)
         content = assistant_message["content"]
 
-        result = parse_content_blocks(content)
+        result = parse_content_blocks(content, tool_call_parser=self._parse_tool_call_block)
 
         if result is not None:
             parts, tool_results = result

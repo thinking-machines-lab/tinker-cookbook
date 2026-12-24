@@ -1139,6 +1139,45 @@ def test_parse_response_roundtrips_through_render(glm_tokenizer, glm_renderer):
     )
 
 
+def test_parse_response_mixed_format_tool_calls_preserve_order(glm_tokenizer, glm_renderer):
+    """Mixed GLM and JSON tool calls keep encounter order in batch, streaming, and roundtrip."""
+    response_text = (
+        "plan</think>"
+        "<tool_call>write_file<arg_key>path</arg_key><arg_value>app.py</arg_value></tool_call>"
+        '<tool_call>{"name": "run_tests", "arguments": {"target": "app.py"}}</tool_call>'
+        "<tool_call>{not glm format}</tool_call>"
+        "<tool_call>summarize<arg_key>ok</arg_key><arg_value>true</arg_value></tool_call>"
+        "<|observation|>"
+    )
+    tokens = glm_tokenizer.encode(response_text, add_special_tokens=False)
+
+    message, termination = glm_renderer.parse_response(tokens)
+    assert termination.is_stop_sequence
+    assert [tc.function.name for tc in message.get("tool_calls", [])] == [
+        "write_file",
+        "run_tests",
+        "summarize",
+    ]
+    unparsed = message.get("unparsed_tool_calls", [])
+    assert len(unparsed) == 1
+    assert unparsed[0].error == "Malformed GLM tool call"
+
+    stream_deltas = list(glm_renderer.parse_response_streaming(tokens))
+    final_msg = cast(Message, stream_deltas[-1])
+    assert [tc.function.name for tc in final_msg.get("tool_calls", [])] == [
+        "write_file",
+        "run_tests",
+        "summarize",
+    ]
+    assert len(final_msg.get("unparsed_tool_calls", [])) == 1
+
+    rendered = glm_renderer.build_supervised_example(
+        [Message(role="user", content="Fix app"), message]
+    )[0].to_ints()
+    decoded = glm_tokenizer.decode(rendered)
+    assert decoded.index("write_file") < decoded.index("run_tests") < decoded.index("summarize")
+
+
 # =============================================================================
 # Supervised / Generation / Parse Consistency
 # =============================================================================

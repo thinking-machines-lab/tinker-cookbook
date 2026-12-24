@@ -146,6 +146,37 @@ def test_parse_content_blocks_invalid_tool_call():
     assert "Invalid JSON" in tool_calls[0].error
 
 
+def test_parse_content_blocks_custom_tool_call_parser_preserves_order():
+    """Custom tool_call_parser preserves encounter order across mixed formats."""
+    content = (
+        "<tool_call>custom:first</tool_call>"
+        '<tool_call>{"name": "second", "arguments": {"x": 2}}</tool_call>'
+        "<tool_call>bad</tool_call>"
+        "<tool_call>custom:third</tool_call>"
+    )
+
+    def _custom_parser(body: str, raw_text: str) -> ToolCall | UnparsedToolCall:
+        if body.startswith("custom:"):
+            return ToolCall(
+                function=ToolCall.FunctionBody(name=body.removeprefix("custom:"), arguments="{}")
+            )
+        if body.startswith("{"):
+            return ToolCall(function=ToolCall.FunctionBody(name="second", arguments='{"x": 2}'))
+        return UnparsedToolCall(raw_text=raw_text, error="Unrecognized tool call")
+
+    result = parse_content_blocks(content, tool_call_parser=_custom_parser)
+    assert result is not None
+    _, tool_results = result
+    assert len(tool_results) == 4
+    assert isinstance(tool_results[0], ToolCall) and tool_results[0].function.name == "first"
+    assert isinstance(tool_results[1], ToolCall) and tool_results[1].function.name == "second"
+    assert (
+        isinstance(tool_results[2], UnparsedToolCall)
+        and tool_results[2].raw_text == "<tool_call>bad</tool_call>"
+    )
+    assert isinstance(tool_results[3], ToolCall) and tool_results[3].function.name == "third"
+
+
 def test_format_content_as_string_roundtrip():
     """Formatted content should be parseable back to original."""
     content = [

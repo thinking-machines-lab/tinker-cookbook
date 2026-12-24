@@ -637,6 +637,7 @@ def _parse_tool_call_json(tool_call_str: str, raw_text: str) -> ToolCall | Unpar
 
 def parse_content_blocks(
     content: str,
+    tool_call_parser: Callable[[str, str], ToolCall | UnparsedToolCall] = _parse_tool_call_json,
 ) -> tuple[list[ContentPart], list[ToolCall | UnparsedToolCall]] | None:
     """
     Parse a string with <think>...</think> and <tool_call>...</tool_call> tags.
@@ -652,6 +653,9 @@ def parse_content_blocks(
     Args:
         content (str): String potentially containing ``<think>`` and/or
             ``<tool_call>`` blocks.
+        tool_call_parser: Parser invoked for each ``<tool_call>...</tool_call>``
+            block with ``(inner_content, raw_block_text)``. Defaults to
+            ``_parse_tool_call_json``.
 
     Returns:
         tuple[list[ContentPart], list[ToolCall | UnparsedToolCall]] | None:
@@ -692,9 +696,9 @@ def parse_content_blocks(
                 parts.append(ThinkingPart(type="thinking", thinking=thinking))
         else:
             # This is a <tool_call> block — goes into separate tool_calls list
-            tool_call_json = match.group(2)
+            tool_call_content = match.group(2)
             raw_text = match.group(0)  # Full match including tags
-            tool_calls.append(_parse_tool_call_json(tool_call_json, raw_text))
+            tool_calls.append(tool_call_parser(tool_call_content, raw_text))
 
         pos = match.end()
 

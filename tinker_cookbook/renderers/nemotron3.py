@@ -338,9 +338,9 @@ class Nemotron3Renderer(Qwen3_5Renderer):
 
         Nemotron-3 uses a single ``\\n`` between ``</think>`` and text content,
         while Qwen3.5 uses ``\\n\\n``. We strip the single newline here, then
-        delegate to the parent for thinking whitespace trimming and XML tool
-        call conversion. This ensures both ``parse_response`` and
-        ``_parse_response_for_streaming`` get the correct behavior.
+        delegate to the parent for thinking whitespace trimming. This ensures
+        both ``parse_response`` and ``_parse_response_for_streaming`` get the
+        correct behavior.
         """
         content = message.get("content")
         if isinstance(content, list):

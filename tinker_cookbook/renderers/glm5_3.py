@@ -89,6 +89,7 @@ from tinker_cookbook.renderers.base import (
     ToolSpec,
     TrainOnWhat,
     UnparsedToolCall,
+    _parse_tool_call_json,
     detect_unterminated_tool_block,
     parse_content_blocks,
 )
@@ -202,6 +203,16 @@ def _parse_glm_tool_call(raw_text: str) -> ToolCall | UnparsedToolCall:
     return ToolCall(
         function=ToolCall.FunctionBody(name=function_name, arguments=json.dumps(arguments))
     )
+
+
+def _parse_glm_tool_call_block(
+    tool_call_content: str, raw_text: str
+) -> ToolCall | UnparsedToolCall:
+    """Parse JSON or GLM-format tool-call blocks in a single ordered pass."""
+    parsed = _parse_tool_call_json(tool_call_content, raw_text)
+    if isinstance(parsed, ToolCall):
+        return parsed
+    return _parse_glm_tool_call(raw_text)
 
 
 def _sort_tool_block(block: list[Message], prev_message: Message | None) -> list[Message]:
@@ -618,23 +629,15 @@ class Glm5_3Renderer(Renderer):
 
         message = Message(role="assistant", content=content)
 
-        # Parse <think>...</think> and <tool_call>...</tool_call> blocks together.
-        # parse_content_blocks assumes JSON tool call payloads, so GLM-format tool
-        # calls come back as UnparsedToolCall and are re-parsed here.
-        result = parse_content_blocks(content)
+        # Parse <think>...</think> and <tool_call>...</tool_call> blocks in one
+        # pass so mixed JSON and GLM-format tool calls preserve encounter order.
+        result = parse_content_blocks(content, tool_call_parser=_parse_glm_tool_call_block)
         if result is not None:
             parts, tool_results = result
             message["content"] = parts
 
             tool_calls = [t for t in tool_results if isinstance(t, ToolCall)]
-            unparsed: list[UnparsedToolCall] = []
-            for tool_result in tool_results:
-                if isinstance(tool_result, UnparsedToolCall):
-                    parsed = _parse_glm_tool_call(tool_result.raw_text)
-                    if isinstance(parsed, ToolCall):
-                        tool_calls.append(parsed)
-                    else:
-                        unparsed.append(parsed)
+            unparsed = [t for t in tool_results if isinstance(t, UnparsedToolCall)]
             if tool_calls:
                 message["tool_calls"] = tool_calls
             if unparsed:
