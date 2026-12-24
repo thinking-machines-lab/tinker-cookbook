@@ -467,6 +467,7 @@ async def test_group_keeps_its_finished_rollouts_when_one_fails(
 
     assert trajectories.final_rewards_G == [1.0, 0.0, 1.0]
     assert len(trajectories.trajectories_G) == 3
+    assert trajectories.num_missing_trajectories == 1
     assert len(harbor.submitted) == 1
     (warning,) = caplog.messages
     assert f"skipping Incomplete Harbor rollout {summaries[1].id}" in warning
@@ -491,6 +492,7 @@ async def test_rollouts_that_end_before_a_model_turn_are_run_again(
         trajectories = await group.run(policy)
 
     assert trajectories.final_rewards_G == [1.0, 0.0, 1.0]
+    assert trajectories.num_missing_trajectories == 0
     assert [(job["n_attempts"], job["n_concurrent_trials"]) for job in harbor.submitted] == [
         (3, 3),
         (1, 1),

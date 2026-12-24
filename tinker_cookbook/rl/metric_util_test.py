@@ -4,17 +4,24 @@ isolation between overlapping evaluations."""
 from __future__ import annotations
 
 import asyncio
+import json
+from typing import cast
 
+import numpy as np
 import pytest
 import tinker
 
 from tinker_cookbook.completers import StopCondition, TokenCompleter, TokensWithLogprobs
 from tinker_cookbook.eval.benchmarks._types import BenchmarkResult
 from tinker_cookbook.rl.metric_util import RLTestSetEvaluator
+from tinker_cookbook.rl.rollout_error_resilience_test import _FakeEnvGroupBuilder, _FakePolicy
+from tinker_cookbook.rl.rollout_settings import with_rollout_settings
+from tinker_cookbook.rl.rollout_strategy import MinViableGroup
 from tinker_cookbook.rl.types import (
     Env,
     EnvGroupBuilder,
     RLDataset,
+    RolloutError,
     StepResult,
     Trajectory,
     TrajectoryGroup,
@@ -64,6 +71,69 @@ def _make_evaluator(name: str, builders: list[EnvGroupBuilder]) -> RLTestSetEval
     evaluator.rollout_loops_P = builders
     evaluator.last_result = None
     return evaluator
+
+
+def test_skipped_groups_count_as_zero_in_group_means():
+    evaluator = _make_evaluator("test", [_FakeBuilder() for _ in range(16)])
+    results: list[TrajectoryGroup | None] = [
+        _make_trajectory_group([reward]) for reward in [1.0, 0.0] * 4
+    ]
+    results.extend([None] * 8)
+    metrics = evaluator._collect_eval_metrics(results, rollout_summary_export=None)
+
+    assert metrics["test/env/all/reward/total"] == 0.5
+    assert metrics["test/env/all/by_group/mean_reward_with_errors"] == 0.25
+    assert metrics["test/env/all/by_group/trajectory_coverage"] == 0.5
+    assert metrics["test/rollout_errors/groups_skipped"] == 8
+
+
+def test_group_mean_weights_problems_equally_even_without_errors():
+    evaluator = _make_evaluator("val", [_FakeBuilder(), _FakeBuilder()])
+    metrics = evaluator._collect_eval_metrics(
+        [_make_trajectory_group([1.0]), _make_trajectory_group([0.0, 0.0, 0.0])],
+        rollout_summary_export=None,
+    )
+
+    assert metrics["val/env/all/reward/total"] == 0.25
+    assert metrics["val/env/all/by_group/mean_reward_with_errors"] == 0.5
+    assert metrics["val/env/all/by_group/trajectory_coverage"] == 1.0
+
+
+def test_empty_evaluation_has_no_group_means():
+    evaluator = _make_evaluator("test", [])
+    assert evaluator._collect_eval_metrics([], rollout_summary_export=None) == {}
+
+
+def test_partial_group_with_signed_rewards_is_json_serializable():
+    evaluator = _make_evaluator("test", [_FakeBuilder([tag]) for tag in ("a", "skipped", "b")])
+    group = _make_trajectory_group([cast(float, np.float32(-0.5))])
+    group.num_missing_trajectories = 1
+    metrics = evaluator._collect_eval_metrics(
+        [group, None, _make_trajectory_group([0.0])], rollout_summary_export=None
+    )
+
+    assert metrics["test/env/all/reward/total"] == -0.25
+    assert metrics["test/env/all/by_group/mean_reward_with_errors"] == pytest.approx(-0.25 / 3)
+    assert metrics["test/env/all/by_group/trajectory_coverage"] == 0.5
+    assert metrics["test/env/a/reward/total"] == -0.5
+    assert metrics["test/env/b/reward/total"] == 0.0
+    assert "test/env/skipped/reward/total" not in metrics
+    json.dumps(metrics)
+
+
+def test_empty_custom_group_counts_as_skipped():
+    evaluator = _make_evaluator("test", [_FakeBuilder()])
+    group = TrajectoryGroup(
+        [], [], [], [RolloutError("TimeoutError", "timeout")], num_missing_trajectories=1
+    )
+    metrics = evaluator._collect_eval_metrics([group], rollout_summary_export=None)
+
+    assert metrics["test/env/all/by_group/mean_reward_with_errors"] == 0.0
+    assert metrics["test/env/all/by_group/trajectory_coverage"] == 0.0
+    assert metrics["test/rollout_errors/groups_skipped"] == 1
+    assert metrics["test/rollout_errors/total"] == 1
+    assert evaluator.last_result is not None
+    assert evaluator.last_result.num_errors == 1
 
 
 class TestLastResult:
@@ -118,7 +188,11 @@ class TestLastResult:
         evaluator = _make_evaluator("test", builders)
 
         results: list[TrajectoryGroup | None] = [None, None]
-        evaluator._collect_eval_metrics(results, rollout_summary_export=None)
+        metrics = evaluator._collect_eval_metrics(results, rollout_summary_export=None)
+
+        assert "test/env/all/reward/total" not in metrics
+        assert metrics["test/env/all/by_group/mean_reward_with_errors"] == 0.0
+        assert metrics["test/env/all/by_group/trajectory_coverage"] == 0.0
 
         result = evaluator.last_result
         assert isinstance(result, BenchmarkResult)
@@ -215,6 +289,40 @@ class _CachedDataset(RLDataset):
 
     def __len__(self) -> int:
         return 1
+
+
+@pytest.mark.parametrize(
+    "fail_indices, floor, expected",
+    [({0, 1}, 3, 0.75), ({0}, 4, 1.0)],
+)
+def test_group_means_count_missing_trajectories_after_retry(
+    fail_indices: set[int], floor: int, expected: float
+):
+    # One retry succeeds. Only the slots still missing from the original four count.
+    builder = with_rollout_settings(
+        _FakeEnvGroupBuilder(n_envs=4), strategy=MinViableGroup(min_successful=floor, max_retries=1)
+    )
+    evaluator = RLTestSetEvaluator(_CachedDataset([builder]), max_tokens=4)
+    metrics = asyncio.run(evaluator.eval_token_completer(_FakePolicy(fail_indices)))
+
+    assert metrics["test/rollout_errors/total"] == len(fail_indices)
+    assert metrics["test/env/all/reward/total"] == 1.0
+    assert metrics["test/env/all/by_group/mean_reward_with_errors"] == expected
+    assert metrics["test/env/all/by_group/trajectory_coverage"] == expected
+    assert evaluator.last_result is not None
+    assert evaluator.last_result.score == 1.0
+
+
+def test_group_below_the_floor_counts_as_skipped():
+    builder = with_rollout_settings(_FakeEnvGroupBuilder(4), strategy=MinViableGroup(max_retries=0))
+    evaluator = RLTestSetEvaluator(_CachedDataset([builder]), max_tokens=4)
+    metrics = asyncio.run(evaluator.eval_token_completer(_FakePolicy({0, 1})))
+
+    assert metrics["test/env/all/by_group/mean_reward_with_errors"] == 0.0
+    assert metrics["test/env/all/by_group/trajectory_coverage"] == 0.0
+    assert metrics["test/rollout_errors/groups_skipped"] == 1
+    assert evaluator.last_result is not None
+    assert evaluator.last_result.num_errors == 1
 
 
 class _GatedPolicy(TokenCompleter):

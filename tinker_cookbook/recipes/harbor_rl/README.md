@@ -199,8 +199,10 @@ python -m tinker_cookbook.recipes.harbor_rl.train \
   num_eval_tasks=10 eval_every=5
 ```
 
-The same tasks are held out on every run, whatever the `seed`, so held-out reward
-(`test/env/all/reward/total`) is comparable between runs.
+The same tasks are held out on every run, whatever the `seed`.
+`test/env/all/reward/total` averages only completed rollouts. To compare runs
+with skipped tasks, use `test/env/all/by_group/mean_reward_with_errors` (zero for
+each skipped task) alongside `test/env/all/by_group/trajectory_coverage`.
 
 `eval_dataset=<dataset>` evaluates on every task of a second dataset, named in the same
 ways as `dataset`, and trains on all of `dataset`. For example, to train on the 100 terminal

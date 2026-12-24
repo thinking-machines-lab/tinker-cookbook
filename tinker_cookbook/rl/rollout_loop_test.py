@@ -418,6 +418,21 @@ class TestExternalRolloutLoop:
             asyncio.run(do_group_rollout(builder, _DummyPolicy()))
         assert builder.cleanup_calls == 1
 
+    @pytest.mark.parametrize("missing", [-1, 0.5, float("nan"), True])
+    def test_invalid_missing_count_respects_group_error_policy(self, missing: object):
+        group = TrajectoryGroup(
+            [_external_trajectory(1.0)], [0.0], [{}], num_missing_trajectories=cast(int, missing)
+        )
+        dataset = _ListDataset([[_ExternalRolloutLoop(group)]])
+        evaluator = RLTestSetEvaluator(dataset, max_tokens=4)
+        with pytest.raises(ValueError, match="num_missing_trajectories"):
+            asyncio.run(evaluator.eval_token_completer(_DummyPolicy()))
+
+        tolerant = RLTestSetEvaluator(dataset, max_tokens=4, catch_group_errors=True)
+        metrics = asyncio.run(tolerant.eval_token_completer(_DummyPolicy()))
+        assert metrics["test/rollout_errors/groups_skipped"] == 1
+        assert metrics["test/env/all/by_group/trajectory_coverage"] == 0.0
+
     def test_group_is_returned_as_the_loop_built_it(self):
         """A rollout loop owns its grading, including how limit-stopped
         trajectories are rewarded: do_group_rollout does not adjust the group."""

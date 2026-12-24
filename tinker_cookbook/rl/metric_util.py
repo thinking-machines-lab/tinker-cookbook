@@ -31,7 +31,7 @@ from tinker_cookbook.rl.rollouts import (
 from tinker_cookbook.rl.types import RLDataset, RolloutLoop, TrajectoryGroup
 from tinker_cookbook.utils import logtree
 from tinker_cookbook.utils.deprecation import warn_deprecated
-from tinker_cookbook.utils.misc_utils import all_same, dict_mean
+from tinker_cookbook.utils.misc_utils import all_same, dict_mean, safezip
 
 logger = logging.getLogger(__name__)
 
@@ -181,6 +181,15 @@ class RLTestSetEvaluator(SamplingClientEvaluator):
     metrics, and optionally writes per-rollout JSONL summaries.  Supports
     both direct ``TokenCompleter`` evaluation and executor-dispatched
     evaluation via a ``SamplingClient``.
+
+    ``env/all/reward/total`` averages the returns of surviving trajectories.
+    Two evaluation metrics under ``env/all/by_group/`` give each requested
+    group equal weight, even when group sizes differ. ``mean_reward_with_errors``
+    averages each group's mean return with reported missing trajectories
+    scored as zero. ``trajectory_coverage`` averages the fraction of requested
+    trajectories returned per group. Skipped groups and groups returned
+    with no trajectories contribute zero to both. Zero can increase the
+    mean for negative rewards. An empty dataset produces neither metric.
 
     Evaluations can overlap, since async training runs one per evaluated step.
     Each runs on its own shallow copy of the rollout loops, so state that
@@ -363,15 +372,19 @@ class RLTestSetEvaluator(SamplingClientEvaluator):
         for callers that want typed, structured access to the evaluation outcome.
         """
         error_counter = RolloutErrorCounter()
-        for result in results:
+        trajectory_groups_P: list[TrajectoryGroup] = []
+        taglist_P: list[list[str]] = []
+        for builder, result in safezip(self.rollout_loops_P, results):
             error_counter.ingest(result)
+            if result is None:
+                continue
+            if not result.trajectories_G:
+                # Count the empty group as skipped in addition to its recorded errors.
+                error_counter.ingest(None)
+                continue
+            trajectory_groups_P.append(result)
+            taglist_P.append(builder.logging_tags())
 
-        trajectory_groups_P = [r for r in results if r is not None]
-        taglist_P = [
-            builder.logging_tags()
-            for builder, r in zip(self.rollout_loops_P, results)
-            if r is not None
-        ]
         if rollout_summary_export is not None and store is not None:
             sampling_client_steps_P = (
                 [rollout_summary_export.sampling_client_step] * len(trajectory_groups_P)
@@ -390,27 +403,34 @@ class RLTestSetEvaluator(SamplingClientEvaluator):
                 records,
                 base_name=rollout_summary_export.base_name,
             )
-        num_errors = sum(1 for r in results if r is None)
         if trajectory_groups_P:
             metrics = compute_trajectory_metrics(trajectory_groups_P, taglist_P)
         else:
             metrics = {}
         metrics.update(error_counter.get_metrics())
 
-        # Build typed BenchmarkResult from the same data.
-        # Count at the group level (one group = one test problem) so that
-        # num_examples matches len(rollout_loops_P) regardless of
-        # group_size.  Errors count in the denominator (scored as 0).
-        num_groups_correct = sum(
-            1 for tg in trajectory_groups_P if any(r > 0 for r in tg.get_total_rewards())
-        )
+        # Skipped groups contribute zero without needing to know their size.
+        # A recovered retry leaves an error record but no missing trajectory.
+        num_groups_correct = 0
+        group_reward_sum = group_coverage_sum = 0.0
+        for tg in trajectory_groups_P:
+            rewards_G = tg.get_total_rewards()
+            num_groups_correct += any(r > 0 for r in rewards_G)
+            requested = len(rewards_G) + tg.num_missing_trajectories
+            group_reward_sum += sum(map(float, rewards_G)) / requested
+            group_coverage_sum += len(rewards_G) / requested
+
         total_groups = len(results)
+        if total_groups:
+            metrics["env/all/by_group/mean_reward_with_errors"] = group_reward_sum / total_groups
+            metrics["env/all/by_group/trajectory_coverage"] = group_coverage_sum / total_groups
+
         self.last_result = BenchmarkResult(
             name=self.name,
             score=num_groups_correct / total_groups if total_groups > 0 else 0.0,
             num_examples=total_groups,
             num_correct=num_groups_correct,
-            num_errors=num_errors,
+            num_errors=total_groups - len(trajectory_groups_P),
             metrics=dict(metrics),
         )
 

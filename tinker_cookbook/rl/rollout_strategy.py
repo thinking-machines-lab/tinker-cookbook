@@ -23,7 +23,7 @@ import logging
 import math
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TypeVar
 
 from tinker_cookbook.completers import TokenCompleter
@@ -45,11 +45,14 @@ class RolloutResult:
             trajectories, in the same order as ``trajectories``.
         errors (list[RolloutError]): Errors encountered during rollout
             collection.  Empty when all rollouts succeed.
+        num_missing_trajectories (int): Requested trajectories still missing
+            after retries. Strategies returning partial groups set this count.
     """
 
     trajectories: list[Trajectory]
     envs: Sequence[Env]
     errors: list[RolloutError]
+    num_missing_trajectories: int = field(default=0, kw_only=True)
 
 
 class RolloutStrategy(ABC):
@@ -481,6 +484,7 @@ class MinViableGroup(RolloutStrategy):
             trajectories=trajectories,
             envs=surviving_envs,
             errors=errors,
+            num_missing_trajectories=group_size - len(trajectories),
         )
 
 
