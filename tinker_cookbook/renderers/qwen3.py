@@ -11,6 +11,7 @@ Includes:
 
 import copy
 import json
+import re
 from typing import cast
 
 import tinker
@@ -77,6 +78,41 @@ def _unframe_thinking(parts: list[ContentPart]) -> list[ContentPart]:
             out.append(p)
             after_block = False
     return out
+
+
+_CONTENT_BLOCK_RE = re.compile(r"<think>.*?</think>|<tool_call>.*?</tool_call>", re.DOTALL)
+
+
+def _unframe_tool_call_separators(content: str, *, frames_thinking: bool) -> str:
+    """Strip the single separator newline render_message writes before and between tool calls.
+
+    Reverses the leading newline emitted before the first <tool_call> when text precedes it and
+    the newline joining consecutive <tool_call> blocks so parse_response -> render_message
+    round-trips identically.
+    """
+    if "<tool_call>" not in content:
+        return content
+    out: list[str] = []
+    pos = 0
+    prev_kind: str | None = None
+    for match in _CONTENT_BLOCK_RE.finditer(content):
+        gap = content[pos : match.start()]
+        is_tool_call = match.group(0).startswith("<tool_call>")
+        if is_tool_call:
+            if prev_kind == "tool_call":
+                if gap == "\n":
+                    gap = ""
+            elif prev_kind == "think" and frames_thinking:
+                if gap.lstrip("\n") and gap.endswith("\n"):
+                    gap = gap[:-1]
+            elif gap.endswith("\n") and len(gap) > 1:
+                gap = gap[:-1]
+        out.append(gap)
+        out.append(match.group(0))
+        pos = match.end()
+        prev_kind = "tool_call" if is_tool_call else "think"
+    out.append(content[pos:])
+    return "".join(out)
 
 
 def _merge_consecutive_text_parts(
@@ -245,6 +281,7 @@ class Qwen3Renderer(Renderer):
             # Render parts in order, preserving interleaved thinking/text structure.
             # No separator needed - whitespace is preserved in TextPart for roundtrip identity.
             rendered_parts = []
+            has_text = False
             after_block = False
             for p in parts:
                 if p["type"] == "thinking":
@@ -257,7 +294,10 @@ class Qwen3Renderer(Renderer):
                 elif p["type"] == "text":
                     # `content.lstrip('\n')` from template line 44: the block has just
                     # written the padding, so content must not add its own.
-                    rendered_parts.append(p["text"].lstrip("\n") if after_block else p["text"])
+                    text = p["text"].lstrip("\n") if after_block else p["text"]
+                    rendered_parts.append(text)
+                    if text:
+                        has_text = True
                     after_block = False
             output_content = "".join(rendered_parts)
         elif frames and "</think>" in content:
@@ -265,18 +305,17 @@ class Qwen3Renderer(Renderer):
             # normalizes it, so `<think>\n\n</think>\nx` and `<think>\n\n</think>\n\nx`
             # both render as the latter rather than passing through as written.
             reasoning, _, rest = content.partition("</think>")
-            output_content = _frame_thinking(reasoning.rpartition("<think>")[2]) + rest.lstrip("\n")
+            text = rest.lstrip("\n")
+            output_content = _frame_thinking(reasoning.rpartition("<think>")[2]) + text
+            has_text = bool(text)
         else:
             # String content - pass through as-is.
             # Note: strip_thinking_from_history only works with list-based content.
             # For stripping to work on historical messages, use structured content
             # with ThinkingPart separated from text (as returned by parse_response).
             output_content = content
-
-        # The template's `content` is the message's own text, and the separator below asks
-        # about that -- not about the empty block, which is framing the template writes
-        # itself. Captured before the block is prepended.
-        has_text = bool(output_content)
+            # The template's `content` is the message's own text, not the framing think block.
+            has_text = bool(output_content)
 
         # The template opens the block on the turn being produced whether or not it
         # reasoned, so a turn that did not reason still gets an empty one -- whatever
@@ -354,7 +393,9 @@ class Qwen3Renderer(Renderer):
         content = assistant_message["content"]
 
         # Parse all blocks in one pass, preserving order
-        result = parse_content_blocks(content)
+        result = parse_content_blocks(
+            _unframe_tool_call_separators(content, frames_thinking=self.frames_thinking)
+        )
 
         if result is not None:
             parts, tool_results = result
@@ -412,7 +453,9 @@ class Qwen3Renderer(Renderer):
         assert isinstance(assistant_message["content"], str)
         content = assistant_message["content"]
 
-        result = parse_content_blocks(content)
+        result = parse_content_blocks(
+            _unframe_tool_call_separators(content, frames_thinking=self.frames_thinking)
+        )
 
         if result is not None:
             parts, tool_results = result
