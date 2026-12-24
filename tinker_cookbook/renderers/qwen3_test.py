@@ -24,7 +24,7 @@ from tinker_cookbook.renderers.base import ensure_list
 from tinker_cookbook.renderers.qwen3 import Qwen3Renderer
 from tinker_cookbook.renderers.qwen3_5 import Qwen3_5Renderer
 from tinker_cookbook.renderers.testing_utils import extract_token_ids
-from tinker_cookbook.tokenizer_utils import get_tokenizer
+from tinker_cookbook.tokenizer_utils import Tokenizer, get_tokenizer
 
 
 def _is_message(obj) -> TypeGuard[Message]:
@@ -80,16 +80,18 @@ def test_qwen3_message_content_cannot_create_turn_boundaries(renderer_name: str)
 
 @pytest.mark.parametrize("renderer_name", ["qwen3", "qwen3_vl"])
 def test_empty_tool_calls_do_not_change_assistant_tokens(renderer_name: str):
-    from tokenizers import Tokenizer
+    from tokenizers import Tokenizer as BackendTokenizer
     from tokenizers.models import BPE
     from tokenizers.pre_tokenizers import ByteLevel
     from transformers import PreTrainedTokenizerFast
 
     alphabet = ByteLevel.alphabet()
-    backend = Tokenizer(BPE(vocab={token: idx for idx, token in enumerate(alphabet)}, merges=[]))
+    backend = BackendTokenizer(
+        BPE(vocab={token: idx for idx, token in enumerate(alphabet)}, merges=[])
+    )
     backend.pre_tokenizer = ByteLevel(add_prefix_space=False)
     backend.add_special_tokens(["<|im_start|>", "<|im_end|>"])
-    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend)
+    tokenizer = cast(Tokenizer, PreTrainedTokenizerFast(tokenizer_object=backend))
     renderer = get_renderer(renderer_name, tokenizer)
     message: Message = {"role": "assistant", "content": "Here is the result."}
     explicit_empty: Message = {**message, "tool_calls": []}
