@@ -3,6 +3,7 @@
 import json
 import re
 import warnings
+from collections.abc import Iterator
 from datetime import datetime
 
 import tinker
@@ -518,9 +519,6 @@ class GptOssRenderer(Renderer):
         assert stop_idx is not None
         str_response = str(self.tokenizer.decode(response[:stop_idx]))
         parts, tool_calls, unparsed = self._parse_harmony_output(str_response)
-        dangling = self._detect_dangling_tool_block(str_response, tool_calls, unparsed)
-        if dangling is not None:
-            unparsed = [*unparsed, dangling]
         content: list[ContentPart] | str = parts if parts else str_response
 
         message: Message = {"role": "assistant", "content": content}
@@ -579,32 +577,6 @@ class GptOssRenderer(Renderer):
 
         return result
 
-    @staticmethod
-    def _detect_dangling_tool_block(
-        content: str, tool_calls: list[ToolCall], unparsed: list[UnparsedToolCall]
-    ) -> UnparsedToolCall | None:
-        """Detect a Harmony tool-call header that produced no tool call.
-
-        A ``to=functions.<name>`` recipient header can terminate cleanly (a
-        ``<|return|>`` fired, or the arguments body is empty / the
-        ``<|message|>`` marker never arrived) without ``_parse_harmony_output``
-        producing a ToolCall or UnparsedToolCall for it — the tool-call intent
-        silently degrades to plain text. Compare the number of tool-call
-        headers in the raw text against the parses actually produced.
-        """
-        intents = content.count("to=functions.")
-        if intents <= len(tool_calls) + len(unparsed):
-            return None
-        start = content.rfind("<|start|>")
-        raw_text = content[start:] if start != -1 else content
-        return UnparsedToolCall(
-            raw_text=raw_text,
-            error=(
-                f"{UNTERMINATED_TOOL_BLOCK_ERROR}: 'to=functions.' tool-call header "
-                "without a parsable arguments payload"
-            ),
-        )
-
     def _parse_harmony_output(
         self, content: str
     ) -> tuple[list[ContentPart], list[ToolCall], list[UnparsedToolCall]]:
@@ -616,11 +588,19 @@ class GptOssRenderer(Renderer):
         for msg in messages:
             msg_content = msg["content"] or ""
             msg_raw_text = msg["raw_text"] or ""
-            if not msg_content.strip():
-                continue
-
             recipient = msg["recipient"]
             if recipient and recipient.startswith("functions."):
+                if not msg_content.strip():
+                    unparsed.append(
+                        UnparsedToolCall(
+                            raw_text=msg_raw_text,
+                            error=(
+                                f"{UNTERMINATED_TOOL_BLOCK_ERROR}: 'to=functions.' tool-call header "
+                                "without a parsable arguments payload"
+                            ),
+                        )
+                    )
+                    continue
                 tool_name = recipient.split("functions.", 1)[1]
                 try:
                     json.loads(msg_content)
@@ -638,6 +618,8 @@ class GptOssRenderer(Renderer):
                     )
                 continue
 
+            if not msg_content.strip():
+                continue
             channel = msg["channel"]
             if channel == "analysis":
                 parts.append(ThinkingPart(type="thinking", thinking=msg_content))
@@ -646,38 +628,30 @@ class GptOssRenderer(Renderer):
 
         return parts, tool_calls, unparsed
 
-    def _parse_harmony_messages(self, content: str) -> list[dict[str, str | None]]:
-        """Parse Harmony format content into a list of message dicts.
-
-        Uses manual string parsing (find/rfind) rather than regex. This approach
-        is intentional: it will continue to work if we move away from using
-        stringified tokens, which would be preferable for robustness.
-        """
-        messages: list[dict[str, str | None]] = []
+    @staticmethod
+    def _harmony_message_spans(content: str) -> Iterator[str]:
+        """Yield each message with its original delimiters, including incomplete headers."""
+        # parse_response has already removed the final <|call|> or <|return|>.
+        end_token = "<|end|>"
         idx = 0
-        message_token = "<|message|>"
-        end_tokens = ("<|end|>", "<|call|>", "<|return|>")
+        while idx < len(content):
+            end = content.find(end_token, idx)
+            end = len(content) if end == -1 else end + len(end_token)
+            marker = content.find("<|message|>", idx, end)
+            header_end = end if marker == -1 else marker
+            # A fresh start before the body belongs to a new header. Never
+            # attach its arguments to an earlier, incomplete recipient.
+            while (start := content.find("<|start|>", idx + 1, header_end)) != -1:
+                yield content[idx:start]
+                idx = start
+            yield content[idx:end]
+            idx = end
 
-        while True:
-            message_idx = content.find(message_token, idx)
-            if message_idx == -1:
-                break
-
-            header_start = content.rfind("<|start|>", idx, message_idx)
-            if header_start == -1:
-                header_start = idx
-            header = content[header_start:message_idx]
-
-            content_start = message_idx + len(message_token)
-            end_idx = len(content)
-            end_token = ""
-            for token in end_tokens:
-                token_idx = content.find(token, content_start)
-                if token_idx != -1 and token_idx < end_idx:
-                    end_idx = token_idx
-                    end_token = token
-
-            body = content[content_start:end_idx]
+    def _parse_harmony_messages(self, content: str) -> list[dict[str, str | None]]:
+        """Parse Harmony headers independently of the text or JSON in their bodies."""
+        messages: list[dict[str, str | None]] = []
+        for raw_text in self._harmony_message_spans(content):
+            header, marker, body = raw_text.removesuffix("<|end|>").partition("<|message|>")
 
             channel = None
             channel_match = re.search(r"<\|channel\|>([^<\s]+)", header)
@@ -685,7 +659,14 @@ class GptOssRenderer(Renderer):
                 channel = channel_match.group(1)
 
             recipient = None
-            recipient_match = re.search(r"to=([^\s<]+)", header)
+            if marker or any(
+                tag in header for tag in ("<|start|>", "<|channel|>", "<|constrain|>")
+            ):
+                recipient_match = re.search(r"to=([^\s<]+)", header)
+            else:
+                # The prompt can supply <|start|>assistant. Without any other
+                # framing, only a bare recipient is evidence of a partial call.
+                recipient_match = re.fullmatch(r"\s*to=([^\s<]+)\s*", header)
             if recipient_match:
                 recipient = recipient_match.group(1)
 
@@ -700,13 +681,9 @@ class GptOssRenderer(Renderer):
                     "recipient": recipient,
                     "content_type": content_type,
                     "content": body,
-                    "raw_text": content[header_start : end_idx + len(end_token)]
-                    if end_token
-                    else content[header_start:],
+                    "raw_text": raw_text,
                 }
             )
-
-            idx = end_idx + len(end_token)
 
         return messages
 
