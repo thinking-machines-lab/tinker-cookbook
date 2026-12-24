@@ -344,8 +344,11 @@ class FromConversationFileBuilder(ChatDatasetBuilder):
                     )
                 conversations.append(data)
 
-        # Create HuggingFace dataset from the loaded data
-        dataset = datasets.Dataset.from_list(conversations)
+        # Create HuggingFace dataset from the loaded data. Messages are stored as JSON because
+        # Arrow rejects a mix of string and list content and adds None for missing keys.
+        dataset = datasets.Dataset.from_list(
+            [{"messages": json.dumps(conversation["messages"])} for conversation in conversations]
+        )
 
         # Shuffle if seed is provided
         if self.shuffle_seed is not None:
@@ -370,8 +373,9 @@ class FromConversationFileBuilder(ChatDatasetBuilder):
         renderer = self.renderer
 
         def flatmap_fn(row: dict) -> list[tinker.Datum]:
+            messages = json.loads(row["messages"])
             return conversation_to_datums(
-                row["messages"], renderer, self.common_config.max_length, train_on_what
+                messages, renderer, self.common_config.max_length, train_on_what
             )
 
         # Create supervised dataset
