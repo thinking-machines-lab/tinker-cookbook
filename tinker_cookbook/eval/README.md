@@ -25,13 +25,13 @@ Full benchmark framework reusing the RL `Env` abstraction. Each benchmark create
 
 ```python
 from tinker_cookbook import cli_utils
-from tinker_cookbook.eval.benchmarks import run_benchmark, run_benchmarks
+from tinker_cookbook.eval.benchmarks import BenchmarkConfig, run_benchmark, run_benchmarks
 
 # Single benchmark
 result = await run_benchmark("gsm8k", sampling_client, renderer)
 print(f"GSM8K: {result.score:.1%}")  # GSM8K: 78.3%
 
-# When save_dir is set, the runner automatically resumes from previously completed examples.
+# With save_dir, single-sample runs resume from previously completed examples.
 
 # Multiple benchmarks (parallel by default)
 results = await run_benchmarks(
@@ -127,13 +127,25 @@ result = await run_benchmark("mbpp", sampling_client, renderer, config)
 print(result.pass_at_k)  # {1: 0.45, 5: 0.72, 10: 0.85}
 ```
 
-Give each example a stable `example_id`, unique within each round. The runner
-matches attempts across rounds by ID, even when their order changes. For each
-`k`, only examples with at least `k` attempts contribute to the estimate.
-Errors and timeouts count as attempted failures. If a round omits an example,
-the runner warns for each affected `k` and records coverage in
-`result.metrics` (for example, `pass@5/num_eligible` and `pass@5/num_skipped`).
-If no examples qualify, the runner omits that score.
+Each pass@k estimate uses examples with at least `k` attempts. Errors and timeouts
+count as failed attempts. If only 10 of 11 examples have ten attempts, the runner
+warns and reports 10 in `result.metrics["pass@10/num_eligible"]` and 1 in
+`result.metrics["pass@10/num_skipped"]`. With a save directory, `run_benchmarks`
+also writes both counts to `summary.json` under `pass_at_k_coverage["10"]`.
+If no examples qualify, the counts remain available and the score is omitted.
+
+Give each example a stable string or integer `example_id` that is unique within
+each round. Integer `1` and string `"1"` identify different examples. A missing ID
+or an ID repeated within any round triggers a warning. The runner keeps all
+attempts in the overall score and excludes the affected ID's entire history
+from pass@k, including pass@1. Since the number of distinct examples is unknown,
+it reports these attempts separately as `pass_at_k_unmatched_attempts` in
+`result.metrics` and the combined summary. `EvalStore.write_summary` preserves the
+same scores and counts.
+
+Single-sample runs can resume rows without IDs by position if the order stays
+fixed. The runner reevaluates rows with ambiguous saved IDs, including older
+entries where a string ID equals its row index and could be a fallback.
 
 ### Use benchmarks as inline training evaluators
 
@@ -154,13 +166,13 @@ evaluator_builders = [
 2. Implement a `MessageEnv` (recommended) — the renderer handles thinking-token stripping and prompt building automatically:
 
 ```python
-from tinker_cookbook.eval.benchmarks._common import build_messages, make_example_id
+from tinker_cookbook.eval.benchmarks._common import build_messages
 from tinker_cookbook.renderers import get_text_content
 from tinker_cookbook.renderers.base import Message
 from tinker_cookbook.rl.message_env import MessageEnv, MessageStepResult
 
 class MyMessageEnv(MessageEnv):
-    def __init__(self, question: str, expected: str, example_id: str = ""):
+    def __init__(self, question: str, expected: str, example_id: str | int = ""):
         self.question = question
         self.expected = expected
         self.example_id = example_id
@@ -183,8 +195,11 @@ class MyMessageEnv(MessageEnv):
 3. Implement a `BenchmarkBuilder` that creates envs and wraps them with `EnvFromMessageEnv`:
 
 ```python
-from tinker_cookbook.eval.benchmarks._types import BenchmarkBuilder, BenchmarkConfig
+from datasets import load_dataset
+
 from tinker_cookbook.eval.benchmarks import register
+from tinker_cookbook.eval.benchmarks._common import make_example_id
+from tinker_cookbook.eval.benchmarks._types import BenchmarkBuilder
 from tinker_cookbook.rl.message_env import EnvFromMessageEnv
 
 class MyBenchmarkBuilder(BenchmarkBuilder):
@@ -196,7 +211,10 @@ class MyBenchmarkBuilder(BenchmarkBuilder):
             ds = ds.select(range(min(config.max_examples, len(ds))))
         envs = []
         for row in ds:
-            msg_env = MyMessageEnv(row["question"], row["answer"])
+            example_id = row.get("id")
+            if example_id is None or example_id == "":
+                example_id = make_example_id(self.name, row["question"])
+            msg_env = MyMessageEnv(row["question"], row["answer"], example_id=example_id)
             envs.append(EnvFromMessageEnv(
                 renderer=renderer,
                 message_env=msg_env,
@@ -210,7 +228,7 @@ register(MyBenchmarkBuilder())
 
 Key points:
 - **`MessageEnv` + `EnvFromMessageEnv`**: Thinking-token stripping and context overflow handling are automatic. Your `step()` receives a clean message with thinking already removed.
-- **`example_id`**: Set `self.example_id` on your MessageEnv for stable cross-run comparison and resumability. Use a dataset ID or `make_example_id(prefix, text)` for a deterministic content hash. `EnvFromMessageEnv` forwards it automatically. Only single-sample runs can fall back to the positional index.
+- **`example_id`** helps the runner match attempts and resume evaluations. Prefer a unique dataset ID. If questions repeat, include the distinguishing context or choices in the text passed to `make_example_id`. `EnvFromMessageEnv` forwards the ID automatically.
 - **`failed_parse_reward=0.0, context_overflow_reward=0.0`**: Truncated or unparseable responses score 0 and are tracked in `BenchmarkResult.num_truncated`.
 - **Sandbox benchmarks**: Use `SandboxMixin` from `_common.py` and set `requires_sandbox = True` on the builder. See `mbpp.py` for an example.
 - **Multi-turn benchmarks**: Set `multi_turn = True` on the builder (uses `agent_concurrency` instead of `concurrency`). See `_terminal_bench.py` for an example.
