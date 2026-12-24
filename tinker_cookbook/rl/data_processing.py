@@ -302,6 +302,49 @@ def assemble_training_data(
     return data_D, metadata_D
 
 
+DATUM_SPLIT_METRIC_PREFIX = "data/datum/"
+
+
+def compute_datum_split_metrics(
+    data_D: list[tinker.Datum], metadata_D: list[dict[str, int]]
+) -> dict[str, int]:
+    """Measure prefix breaks using the datums actually assembled for training.
+
+    A trajectory can require multiple datums when a later observation is not
+    an extension of the earlier observation and action. Counting shared input
+    prefix tokens of adjacent datums measures context processed again because
+    of such splits. It is not a counterfactual token count for a different
+    renderer, and does not count common prefixes across different trajectories.
+    The right shift is already reflected in the model inputs.
+    """
+    splits = 0
+    repeated_prefix_tokens = 0
+    split_trajectories: set[tuple[int, int]] = set()
+    previous_datum = None
+    previous_id = None
+    for datum, metadata in safezip(data_D, metadata_D):
+        trajectory_id = (metadata["group_idx"], metadata["traj_idx"])
+        if previous_datum is not None and trajectory_id == previous_id:
+            splits += 1
+            split_trajectories.add(trajectory_id)
+            for previous, current in zip(
+                _flatten_chunks(previous_datum.model_input.chunks),
+                _flatten_chunks(datum.model_input.chunks),
+            ):
+                if previous != current:
+                    break
+                repeated_prefix_tokens += 1 if isinstance(current, int) else current.length
+        previous_datum = datum
+        previous_id = trajectory_id
+    return {
+        f"{DATUM_SPLIT_METRIC_PREFIX}count": len(data_D),
+        f"{DATUM_SPLIT_METRIC_PREFIX}prefix_splits": splits,
+        f"{DATUM_SPLIT_METRIC_PREFIX}split_trajectories": len(split_trajectories),
+        f"{DATUM_SPLIT_METRIC_PREFIX}repeated_prefix_input_tokens": repeated_prefix_tokens,
+        f"{DATUM_SPLIT_METRIC_PREFIX}input_tokens": sum(d.model_input.length for d in data_D),
+    }
+
+
 def remove_constant_reward_groups(
     trajectory_groups_P: list[TrajectoryGroup],
 ) -> list[TrajectoryGroup]:

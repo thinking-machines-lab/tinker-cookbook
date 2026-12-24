@@ -32,8 +32,10 @@ from tinker_cookbook.display import colorize_example
 from tinker_cookbook.eval.evaluators import SamplingClientEvaluator, SamplingClientEvaluatorBuilder
 from tinker_cookbook.exceptions import ConfigurationError
 from tinker_cookbook.rl.data_processing import (
+    DATUM_SPLIT_METRIC_PREFIX,
     assemble_training_data,
     compute_advantages,
+    compute_datum_split_metrics,
     remove_constant_reward_groups,
 )
 from tinker_cookbook.rl.dataset_utils import EpochCycledRLDataset
@@ -2111,9 +2113,10 @@ async def prepare_minibatch(
     # Assemble training data
     async with trace.scope_span("assemble_training_data"):
         advantages_P = compute_advantages(trajectory_groups_P)
-        data_D, _metadata_D = assemble_training_data(
+        data_D, metadata_D = assemble_training_data(
             trajectory_groups_P, advantages_P, include_provenance=include_provenance
         )
+        metrics.update(compute_datum_split_metrics(data_D, metadata_D))
 
     # Incorporate KL penalty if configured
     if kl_penalty_coef > 0 and kl_reference_client is not None:
@@ -2367,7 +2370,11 @@ async def do_train_step_streaming_and_get_sampling_client(
                 kl_penalty_coef=config.kl_penalty_coef,
                 kl_discount_factor=config.kl_discount_factor,
             )
-            metrics.update(prepare_minibatch_metrics)
+            for key, value in prepare_minibatch_metrics.items():
+                if key.startswith(DATUM_SPLIT_METRIC_PREFIX):
+                    metrics[key] = metrics.get(key, 0) + value
+                else:
+                    metrics[key] = value
             usage += minibatch_usage
 
             # Enqueue forward-backward (we'll await results after all minibatches are enqueued)

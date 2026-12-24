@@ -91,7 +91,9 @@ def test_trajectory_metrics_count_prefix_cache_hits():
 
 def test_prepare_minibatch_returns_the_rollout_usage_plus_the_kl_pass(monkeypatch):
     monkeypatch.setattr(train, "print_group", lambda *a, **k: None)
-    monkeypatch.setattr(train, "assemble_training_data", lambda *a, **k: (DATA_D, []))
+    monkeypatch.setattr(
+        train, "assemble_training_data", lambda *a, **k: (DATA_D, [{"group_idx": 0, "traj_idx": 0}])
+    )
 
     async def kl_penalty(data_D, *args):
         return {"kl_policy_base": 0.0}, REFERENCE_KL_USAGE
@@ -114,6 +116,9 @@ def test_prepare_minibatch_returns_the_rollout_usage_plus_the_kl_pass(monkeypatc
         )
     )
     assert metrics["kl_policy_base"] == 0.0
+    assert metrics["data/datum/count"] == 1
+    assert metrics["data/datum/input_tokens"] == 700
+    assert metrics["data/datum/prefix_splits"] == 0
     assert usage == ROLLOUT_USAGE + REFERENCE_KL_USAGE
 
 
@@ -304,7 +309,11 @@ def test_streaming_step_sums_the_usage_of_its_minibatches(monkeypatch):
             return _Future(SimpleNamespace(metrics={}))
 
     async def prepare_minibatch(env_group_builders, trajectory_groups, tokenizer, kl_client, **kw):
-        return [DATA_D[0]], {"kl_policy_base": 0.5}, ROLLOUT_USAGE + REFERENCE_KL_USAGE
+        return (
+            [DATA_D[0]],
+            {"kl_policy_base": 0.5, "data/datum/prefix_splits": 1, "data/datum/input_tokens": 700},
+            ROLLOUT_USAGE + REFERENCE_KL_USAGE,
+        )
 
     seen_usage: list[TokenUsage] = []
 
@@ -361,6 +370,8 @@ def test_streaming_step_sums_the_usage_of_its_minibatches(monkeypatch):
     minibatch = ROLLOUT_USAGE + REFERENCE_KL_USAGE
     assert seen_usage == [minibatch + minibatch]
     assert metrics["kl_policy_base"] == 0.5
+    assert metrics["data/datum/prefix_splits"] == 2
+    assert metrics["data/datum/input_tokens"] == 1400
 
 
 def test_resumed_tracker_continues_checkpointed_totals():
