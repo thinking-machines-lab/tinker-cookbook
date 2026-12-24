@@ -19,6 +19,8 @@ from typing import Any
 
 import aiohttp
 
+from tinker_cookbook.exceptions import SandboxError
+
 
 class SandboxFusionClient:
     """
@@ -70,6 +72,8 @@ class SandboxFusionClient:
         files: dict[str, str],
         timeout: float,
         language: str = "python",
+        *,
+        raise_on_sandbox_error: bool = False,
     ) -> tuple[bool, dict[str, Any]]:
         """
         Execute code with supporting files in the sandbox.
@@ -79,6 +83,8 @@ class SandboxFusionClient:
             files: Additional files to include {filename: content}
             timeout: Execution timeout in seconds
             language: Programming language (default: python)
+            raise_on_sandbox_error: Raise SandboxError for transport, HTTP, or
+                explicit SandboxError responses instead of returning a failed score.
 
         Returns:
             Tuple of (success: bool, response: dict)
@@ -101,17 +107,25 @@ class SandboxFusionClient:
             async with session.post(self._url, json=payload) as resp:
                 if resp.status != 200:
                     error_text = await resp.text()
+                    if raise_on_sandbox_error:
+                        raise SandboxError(f"HTTP {resp.status}: {error_text}")
                     return False, {"error": f"HTTP {resp.status}: {error_text}"}
 
                 data: dict[str, Any] = await resp.json()
 
                 if data.get("status") == "SandboxError":
+                    if raise_on_sandbox_error:
+                        raise SandboxError(data.get("message", "SandboxError"))
                     return False, {"error": data.get("message", "SandboxError"), **data}
 
                 success = data.get("status") == "Success"
                 return success, data
 
         except Exception as e:
+            if raise_on_sandbox_error:
+                if isinstance(e, SandboxError):
+                    raise
+                raise SandboxError(str(e)) from e
             return False, {"error": str(e)}
 
     async def close(self) -> None:

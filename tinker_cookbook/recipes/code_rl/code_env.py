@@ -183,6 +183,7 @@ class DeepcoderEnvGroupBuilder(EnvGroupBuilder):
     # Retry budget for failed trajectory rollouts (container crash, sandbox
     # flake, etc.). None = crash on any error.
     rollout_max_retries: int | None = None
+    raise_on_sandbox_error: bool = False
 
     def rollout_strategy(self) -> RolloutStrategy:
         if self.rollout_max_retries is None:
@@ -203,6 +204,7 @@ class DeepcoderEnvGroupBuilder(EnvGroupBuilder):
                         sandbox_backend=self.sandbox_backend,
                         timeout=self.timeout,
                         format_coef=self.format_coef,
+                        raise_on_sandbox_error=self.raise_on_sandbox_error,
                     ),
                     max_trajectory_tokens=self.max_trajectory_tokens,
                     max_generation_tokens=self.max_generation_tokens,
@@ -251,6 +253,7 @@ class DeepcoderDatasetBuilder(RLDatasetBuilder):
     max_generation_tokens: int | None = None
     context_overflow_reward: float = -0.1
     rollout_max_retries: int | None = None
+    raise_on_sandbox_error: bool = False
 
     def get_renderer(self) -> Renderer | None:
         return self.renderer
@@ -270,6 +273,7 @@ class DeepcoderDatasetBuilder(RLDatasetBuilder):
                 max_generation_tokens=self.max_generation_tokens,
                 context_overflow_reward=self.context_overflow_reward,
                 rollout_max_retries=self.rollout_max_retries,
+                raise_on_sandbox_error=self.raise_on_sandbox_error,
             )
             for task in train_tasks
         ]
@@ -292,6 +296,7 @@ class DeepcoderDatasetBuilder(RLDatasetBuilder):
                 max_generation_tokens=self.max_generation_tokens,
                 context_overflow_reward=self.context_overflow_reward,
                 rollout_max_retries=self.rollout_max_retries,
+                raise_on_sandbox_error=self.raise_on_sandbox_error,
             )
             for task in test_tasks
         ]

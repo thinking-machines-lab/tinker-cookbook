@@ -185,7 +185,10 @@ class ModalSandbox:
         except Exception as e:
             if _is_sandbox_terminated(e):
                 raise SandboxTerminatedError(str(e)) from e
-            return SandboxResult(stdout="", stderr=str(e), exit_code=-1)
+            # This is an operation failure, not a subprocess exit status.
+            return SandboxResult(
+                stdout="", stderr=str(e), exit_code=-1, metrics={"sandbox_error": True}
+            )
 
     @_cancellation_as_terminated
     async def read_file(
@@ -241,7 +244,9 @@ class ModalSandbox:
         except Exception as e:
             if _is_sandbox_terminated(e):
                 raise SandboxTerminatedError(str(e)) from e
-            return SandboxResult(stdout="", stderr=str(e), exit_code=-1)
+            return SandboxResult(
+                stdout="", stderr=str(e), exit_code=-1, metrics={"sandbox_error": True}
+            )
 
     @_cancellation_as_terminated
     async def cleanup(self) -> None:
@@ -324,6 +329,8 @@ class ModalSandboxPool:
         files: dict[str, str],
         command: list[str],
         timeout: int | None = None,
+        *,
+        raise_on_sandbox_error: bool = False,
     ) -> SandboxResult:
         """
         Execute command with files using an available sandbox from the pool.
@@ -335,6 +342,8 @@ class ModalSandboxPool:
             files: Files to write {filename: content}
             command: Command and arguments (e.g., ["python", "run.py"])
             timeout: Execution timeout in seconds
+            raise_on_sandbox_error: Raise on setup or sandbox-operation failures;
+                actual command exits are still returned as SandboxResult.
         """
         if self._terminated:
             raise SandboxError("ModalSandboxPool has been terminated.")
@@ -348,6 +357,8 @@ class ModalSandboxPool:
                 f"mkdir -p {shlex.quote(workdir)}", timeout=timeout or 60
             )
             if result.exit_code != 0:
+                if raise_on_sandbox_error:
+                    raise SandboxError(f"Failed to create grading workdir: {result.stderr}")
                 return SandboxResult(
                     stdout="",
                     stderr=f"Failed to create workdir: {workdir}",
@@ -355,15 +366,24 @@ class ModalSandboxPool:
                 )
 
             if files:
-                await asyncio.gather(
+                results = await asyncio.gather(
                     *(
                         sandbox.write_file(f"{workdir}/{filename}", content)
                         for filename, content in files.items()
                     )
                 )
-            return await sandbox.run_command(
+                if raise_on_sandbox_error:
+                    for write_result in results:
+                        if write_result.exit_code != 0:
+                            raise SandboxError(
+                                f"Failed to write grading file: {write_result.stderr}"
+                            )
+            result = await sandbox.run_command(
                 shlex.join(command), workdir=workdir, timeout=timeout or self._sandbox_timeout_secs
             )
+            if raise_on_sandbox_error and result.metrics.get("sandbox_error"):
+                raise SandboxError(result.stderr)
+            return result
         finally:
             self._active_count -= 1
             self._to_terminate.append(sandbox)

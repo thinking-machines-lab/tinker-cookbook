@@ -64,6 +64,9 @@ class CLIConfig:
     # Maximum number of times to retry a failed trajectory rollout (container crash,
     # sandbox flake, etc.). None (default) = crash on any error. 0+ = retry budget.
     rollout_max_retries: int | None = None
+    # Treat final-grader sandbox failures as failed rollouts (not reward zero).
+    # Use rollout_max_retries to allow the existing retry strategy to handle them.
+    raise_on_sandbox_error: bool = False
 
 
 async def cli_main(cli_config: CLIConfig) -> None:
@@ -98,6 +101,7 @@ async def cli_main(cli_config: CLIConfig) -> None:
         sandbox_backend=cli_config.sandbox_backend,
         max_generation_tokens=cli_config.max_tokens,
         rollout_max_retries=cli_config.rollout_max_retries,
+        raise_on_sandbox_error=cli_config.raise_on_sandbox_error,
     )
 
     config = Config(
