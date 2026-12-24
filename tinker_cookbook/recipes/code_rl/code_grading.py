@@ -1,14 +1,16 @@
 """
 Code grading utilities for RL training.
 
-Supports two execution backends:
+Supports three execution backends:
 - sandboxfusion: Local Docker-based sandbox (default)
 - modal: Cloud-based Modal sandbox
+- boxd: Cloud-based boxd sandbox
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
 from typing import Any
 
@@ -18,6 +20,10 @@ from tinker_cookbook.sandbox import SandboxBackend, SandboxFusionClient
 # Global sandbox backend clients (lazily initialized)
 _sandboxfusion_client: SandboxFusionClient | None = None
 _modal_pool: Any = None  # ModalSandboxPool, but avoid import at module level
+_boxd_pool: Any = None  # BoxdSandboxPool, but avoid import at module level
+
+# Installs the test runner's one third-party dependency on a fresh boxd machine.
+BOXD_SETUP_COMMAND = "uv pip install --system --break-system-packages --quiet numpy"
 
 
 def _get_sandboxfusion_client() -> SandboxFusionClient:
@@ -39,6 +45,24 @@ def _get_modal_pool():
         image = modal.Image.debian_slim().pip_install("numpy")
         _modal_pool = ModalSandboxPool(image=image)
     return _modal_pool
+
+
+def _get_boxd_pool():
+    """Get or create the boxd sandbox pool.
+
+    With BOXD_SNAPSHOT set, machines start from that snapshot (which must have numpy)
+    and skip the setup command.
+    """
+    global _boxd_pool
+    if _boxd_pool is None:
+        from tinker_cookbook.sandbox.boxd_sandbox import BoxdSandboxPool
+
+        snapshot = os.environ.get("BOXD_SNAPSHOT") or None
+        _boxd_pool = BoxdSandboxPool(
+            from_snapshot=snapshot,
+            setup_command=None if snapshot else BOXD_SETUP_COMMAND,
+        )
+    return _boxd_pool
 
 
 def extract_code_from_model(model_response: str) -> str | None:
@@ -116,6 +140,31 @@ async def _check_with_modal(
     }
 
 
+async def _check_with_boxd(
+    test_cases: dict[str, str],
+    generation: str,
+    timeout: int,
+    total_timeout: int,
+) -> tuple[bool, dict[str, Any]]:
+    """Execute tests using boxd sandbox."""
+    pool = _get_boxd_pool()
+    result = await pool.run_in_workdir(
+        files={
+            "test_cases.txt": json.dumps(test_cases),
+            "code.py": generation,
+            "testing_util.py": TEST_UTIL,
+            "run.py": TEST_CODE % {"timeout": timeout},
+        },
+        command=["python3", "run.py"],
+        timeout=total_timeout,
+    )
+    return result.exit_code == 0, {
+        "exit_code": result.exit_code,
+        "stdout": result.stdout,
+        "stderr": result.stderr,
+    }
+
+
 async def sandbox_check_correctness(
     sample: list[dict[str, Any]],
     generation: str,
@@ -146,6 +195,8 @@ async def sandbox_check_correctness(
 
         if use_backend == SandboxBackend.MODAL:
             return await _check_with_modal(test_cases, generation, timeout, total_timeout)
+        elif use_backend == SandboxBackend.BOXD:
+            return await _check_with_boxd(test_cases, generation, timeout, total_timeout)
         elif use_backend == SandboxBackend.SANDBOXFUSION:
             return await _check_with_sandboxfusion(test_cases, generation, timeout, total_timeout)
         else:
