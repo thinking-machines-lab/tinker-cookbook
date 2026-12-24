@@ -8,7 +8,7 @@ lives in tests/integration/test_math_dataset_builder.py.
 import pytest
 
 from tinker_cookbook.recipes.math_rl.arithmetic_env import _extract_final_int
-from tinker_cookbook.recipes.math_rl.math_env import extract_gsm8k_final_answer
+from tinker_cookbook.recipes.math_rl.math_env import extract_gsm8k_final_answer, safe_grade
 from tinker_cookbook.recipes.math_rl.math_grading import (
     extract_boxed,
     grade_answer,
@@ -161,3 +161,15 @@ class TestSplitTuple:
 
     def test_comma_in_number(self):
         assert split_tuple("1,000") == ["1000"]
+
+
+class TestSafeGrade:
+    @pytest.mark.parametrize("grader", ["sympy", "math_verify"])
+    def test_correct_and_wrong_answers(self, grader):
+        assert safe_grade("5", "5", grader) is True
+        assert safe_grade("\\frac{1}{2}", "\\frac{1}{2}", grader) is True
+        assert safe_grade("6", "5", grader) is False
+
+    def test_math_verify_equivalent_forms(self):
+        assert safe_grade("0.5", "\\frac{1}{2}", "math_verify") is True
+        assert safe_grade("\\dfrac{3}{4}", "\\frac{3}{4}", "math_verify") is True
