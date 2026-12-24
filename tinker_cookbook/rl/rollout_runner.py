@@ -358,15 +358,15 @@ class _RolloutRun:
         timeout = self.limits.rollout_timeout_seconds if self.limits is not None else None
         if timeout is None:
             return await self._run_loop()
+        deadline = asyncio.timeout(timeout)
         try:
-            async with asyncio.timeout(timeout):
+            async with deadline:
                 return await self._run_loop()
         except TimeoutError:
+            if not deadline.expired():
+                raise
             # Graceful whole-rollout timeout: keep the trajectory prefix
-            # collected so far (still gradeable downstream) instead of
-            # raising. The loop was cancelled, so this stop is not
-            # hook-clearable. (SamplingTurnTimeoutError is not a TimeoutError
-            # subclass, so the raising per-sample timeout passes through.)
+            # collected so far. The cancelled loop cannot call the stop hook.
             return await self._finalize_runner_stop(StopReason.ROLLOUT_TIMEOUT)
 
     # ------------------------------------------------------------------
@@ -518,13 +518,13 @@ class _RolloutRun:
         async with trace.scope_span("policy_sample"):
             if turn_timeout is None:
                 return await self._call_policy(budget)
+            deadline = asyncio.timeout(turn_timeout)
             try:
-                async with asyncio.timeout(turn_timeout):
+                async with deadline:
                     return await self._call_policy(budget)
             except TimeoutError as e:
-                # Note: if the *outer* rollout timeout fires during sampling,
-                # the cancellation passes through here as CancelledError (this
-                # inner timeout did not expire), so it is not misclassified.
+                if not deadline.expired():
+                    raise
                 raise SamplingTurnTimeoutError(
                     f"Sampling call exceeded sampling_turn_timeout_seconds={turn_timeout}"
                 ) from e
