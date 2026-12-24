@@ -3,6 +3,7 @@
 import asyncio
 import json
 import pickle
+import subprocess
 from pathlib import Path
 
 from tml_renderers import renderers
@@ -76,6 +77,63 @@ class FakeSandbox:
 class TestHarborReward:
     def _make_reward(self, tmp_path: Path, sandbox: FakeSandbox, **kwargs) -> HarborReward:
         return HarborReward(tests_dir=tmp_path, sandbox=sandbox, **kwargs)
+
+    def test_reward_files_must_come_from_this_grader(self, tmp_path: Path) -> None:
+        """A stale text score must neither survive a failed test nor shadow fresh JSON."""
+
+        class ShellSandbox(FakeSandbox):
+            async def run_command(
+                self,
+                command: str,
+                workdir: str | None = None,
+                timeout: int = 60,
+                max_output_bytes: int | None = None,
+            ) -> SandboxResult:
+                if command == "bash /tests/test.sh":
+                    command = self.files["/tests/test.sh"]
+                result = subprocess.run(
+                    [
+                        "bash",
+                        "-c",
+                        command.replace("/logs/verifier", "./verifier").replace(
+                            "/tests", "./tests"
+                        ),
+                    ],
+                    cwd=tmp_path,
+                    timeout=timeout,
+                    capture_output=True,
+                    text=True,
+                )
+                return SandboxResult(
+                    stdout=result.stdout, stderr=result.stderr, exit_code=result.returncode
+                )
+
+            async def read_file(
+                self, path: str, max_bytes: int | None = None, timeout: int = 60
+            ) -> SandboxResult:
+                return await self.run_command(f"cat {path}")
+
+        tests = tmp_path / "fixtures"
+        tests.mkdir()
+        logs = tmp_path / "verifier"
+        logs.mkdir()
+        reward_fn = self._make_reward(tests, ShellSandbox())
+        for name in ("reward.txt", "reward.json"):
+            (logs / name).write_text("1" if name.endswith("txt") else '{"reward": 1}')
+            (tests / "test.sh").write_text("exit 1")
+            reward, _ = asyncio.run(reward_fn([]))
+            assert reward == 0.0
+
+        (logs / "reward.txt").write_text("1")
+        (tests / "test.sh").write_text("""echo '{"reward": 0.25}' > /logs/verifier/reward.json""")
+        reward, _ = asyncio.run(reward_fn([]))
+        assert reward == 0.25
+
+        # A failed reset must stop grading before any stale file can be read.
+        (logs / "reward.txt").mkdir()
+        reward, info = asyncio.run(reward_fn([]))
+        assert reward == 0.0
+        assert info["grading_error"] == 1.0
 
     def test_reward_from_txt(self, tmp_path: Path) -> None:
         sandbox = FakeSandbox()
