@@ -2423,6 +2423,8 @@ async def do_train_step_streaming_and_get_sampling_client(
 
     metrics = {}
     usage = TokenUsage()
+    reference_kl_sum = 0.0
+    reference_kl_weight = 0.0
 
     # Run multiple optimizer substeps per training iteration
     all_data_D = []
@@ -2474,6 +2476,15 @@ async def do_train_step_streaming_and_get_sampling_client(
             )
             metrics.update(prepare_minibatch_metrics)
             usage += minibatch_usage
+
+            if "kl_policy_base" in prepare_minibatch_metrics:
+                # Reference KL is computed as a mean over the unmasked action tokens.
+                action_weight = sum(
+                    float(datum.loss_fn_inputs["mask"].to_numpy().sum()) for datum in data_D
+                )
+                if action_weight:
+                    reference_kl_sum += prepare_minibatch_metrics["kl_policy_base"] * action_weight
+                    reference_kl_weight += action_weight
 
             # Enqueue forward-backward (we'll await results after all minibatches are enqueued)
             async with trace.scope_span(
@@ -2532,6 +2543,8 @@ async def do_train_step_streaming_and_get_sampling_client(
         return None, metrics, []
 
     # Aggregate metrics across the entire batch
+    if reference_kl_weight:
+        metrics["kl_policy_base"] = reference_kl_sum / reference_kl_weight
     metrics.update(compute_sampling_client_metrics(all_wrapped_trajectory_groups))
     metrics.update(
         compute_trajectory_metrics(

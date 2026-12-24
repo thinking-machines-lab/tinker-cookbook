@@ -283,8 +283,8 @@ def test_post_kl_usage_is_recorded_after_the_checkpoint_it_follows(monkeypatch):
     assert out["tokens/cumulative/prefill_uncached"] == 1001 + 600
 
 
-def test_streaming_step_sums_the_usage_of_its_minibatches(monkeypatch):
-    """Two minibatches each report usage; the step hands the sum to the cost accounting."""
+def test_streaming_step_aggregates_usage_and_reference_kl(monkeypatch):
+    """Aggregate usage and weight reference KL by the number of action tokens."""
 
     class _Future:
         def __init__(self, result: Any) -> None:
@@ -312,7 +312,19 @@ def test_streaming_step_sums_the_usage_of_its_minibatches(monkeypatch):
         seen_usage.append(kwargs["usage"])
         return "sampler", {}
 
-    monkeypatch.setattr(train, "prepare_minibatch", prepare_minibatch)
+    # The full-step mean is 0.5, while the last minibatch's mean is 0.75.
+    minibatches = iter([([1, 0, 0], -0.25), ([1, 1, 1], 0.75)])
+
+    async def prepare_minibatch_with_reference_kl(*args, **kwargs):
+        _, metrics, usage = await prepare_minibatch(*args, **kwargs)
+        mask, kl = next(minibatches)
+        datum = tinker.Datum(
+            model_input=tinker.ModelInput.from_ints([1, 2, 3]),
+            loss_fn_inputs={"mask": tinker.TensorData(data=mask, dtype="float32", shape=[3])},
+        )
+        return [datum], {**metrics, "kl_policy_base": kl}, usage
+
+    monkeypatch.setattr(train, "prepare_minibatch", prepare_minibatch_with_reference_kl)
     monkeypatch.setattr(train, "_training_logprobs_from_fwd_bwd", lambda result: [])
     monkeypatch.setattr(train, "_check_provenance", lambda data_D, loss_fn: None)
     monkeypatch.setattr(train, "compute_trajectory_metrics", lambda *a, **k: {})
