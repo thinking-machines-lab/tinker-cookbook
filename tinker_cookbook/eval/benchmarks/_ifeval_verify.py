@@ -189,7 +189,9 @@ def verify_instruction(instruction_id: str, response: str, kwargs: dict) -> bool
                 return False
 
         elif iid == "detectable_format:constrained_response":
-            return True  # Hard to verify without specific constraints
+            # Google's ConstrainedResponseChecker allows surrounding text.
+            options = ("My answer is yes.", "My answer is no.", "My answer is maybe.")
+            return any(option in response for option in options)
 
         elif iid == "detectable_format:bigram_wrapping":
             return "<<" in response and ">>" in response
