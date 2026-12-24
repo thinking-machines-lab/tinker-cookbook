@@ -10,6 +10,7 @@ Two build paths for trained LoRA adapters:
 - [Model Support Matrix](#model-support-matrix)
 - [Recommended Settings](#recommended-settings)
 - [Architecture Details](#architecture-details)
+- [Native Transformers/PEFT Loading](#native-transformerspeft-loading)
 - [Unsupported Models — Adapter Serving](#unsupported-models--adapter-serving)
 - [vLLM Serving Compatibility](#vllm-serving-compatibility)
 - [Testing](#testing)
@@ -92,7 +93,7 @@ Detection is config-based (`quantization_config.format == "pack-quantized"`), no
 
 ### Qwen3.5 / Qwen3.6 Split QKV
 
-Qwen3.5 and Qwen3.6 linear attention layers use a fused `in_proj_qkv` weight, but Tinker trains separate `in_proj_q/k/v` LoRA adapters (which may have unequal dimensions). The merge path fuses them back; the adapter path keeps them split (vLLM handles this via `packed_modules_mapping`).
+Qwen3.5 and Qwen3.6 linear attention layers use a fused `in_proj_qkv` weight, but Tinker trains separate `in_proj_q/k/v` LoRA adapters (which may have unequal dimensions). The merge and native PEFT paths fuse them back. The default serving adapter path keeps them split (vLLM handles this via `packed_modules_mapping`).
 
 ### Key Remapping
 
@@ -104,6 +105,32 @@ Qwen3.5 and Qwen3.6 linear attention layers use a fused `in_proj_qkv` weight, bu
 | `model.*` → `language_model.model.*` | Kimi-K2.6 | Outer `language_model.` prefix (different from Qwen pattern) |
 | `.attn` → `.self_attn` | GPT-OSS | Tinker internal naming → HF naming |
 | `w1/w2/w3` → `gate_proj/down_proj/up_proj` | MoE expert keys | Tinker expert naming → HF naming |
+
+## Native Transformers/PEFT Loading
+
+The default `build_lora_adapter` output is a serving-engine adapter. Its PEFT-style file format does not imply that native Transformers/PEFT modules have the same names. For example, Qwen3.5/3.6 MoE serving adapters can contain split Q/K/V and per-expert keys, while Transformers 5.x represents the corresponding layers as fused `in_proj_qkv` modules and 3D expert parameters. A native PEFT load can accept only part of the checkpoint and report the rest as unexpected keys.
+
+For unquantized Qwen3.5/3.6 MoE checkpoints using `Qwen3_5MoeForConditionalGeneration` with fused expert parameters in the runtime model, install the optional `hf-peft` extra and use the native format (tested with PEFT 0.22.0 and Transformers 5.19.0):
+
+```python
+from peft import PeftModel
+from tinker_cookbook import weights
+from transformers import AutoModelForImageTextToText
+
+base_model = "Qwen/Qwen3.6-35B-A3B"
+weights.build_lora_adapter(
+    base_model=base_model,
+    adapter_path="./adapter",
+    output_path="./native_adapter",
+    target_format="hf_peft",
+)
+model = AutoModelForImageTextToText.from_pretrained(base_model)
+model = PeftModel.from_pretrained(model, "./native_adapter", strict_adapter_check="error")
+```
+
+The conversion combines the separate LoRA ranks into fused factors, targets the native expert parameters, and checks the output keys and shapes against a model skeleton on the meta device. Native conversion requires only the base model configuration and the adapter tensors. It folds the original `alpha/r` into the output factors so fused ranks preserve their effective delta. Use the original base model revision used for training and compare inference on representative inputs after loading.
+
+The serving format remains the default and retains the existing split/per-expert layout. Native PEFT output has not been validated for vLLM or SGLang. For an unsupported native adapter layout or an engine that does not support the adapter layout, use `build_hf_model` to export merged weights.
 
 ## Unsupported Models — Adapter Serving
 
