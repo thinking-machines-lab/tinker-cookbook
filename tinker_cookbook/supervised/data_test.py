@@ -5,7 +5,11 @@ import pytest
 from tml_renderers import renderers
 
 from tinker_cookbook.messages import Message, TrainOnWhat
-from tinker_cookbook.supervised.data import FromConversationFileBuilder, build_supervised_examples
+from tinker_cookbook.supervised.data import (
+    FromConversationFileBuilder,
+    build_supervised_examples,
+    conversation_to_datums,
+)
 from tinker_cookbook.supervised.types import ChatDatasetBuilderCommonConfig
 
 USER: Message = {"role": "user", "content": "What is 2+2?"}
@@ -63,3 +67,61 @@ def test_builder_rejects_a_mode_that_only_the_old_renderers_support(tmp_path):
 
     with pytest.raises(ValueError, match="Use LAST_ASSISTANT_MESSAGE, LAST_ASSISTANT_TURN"):
         train.get_batch(0)
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        pytest.param(
+            [
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "Two plus two is four."},
+                        {"type": "text", "text": "4"},
+                    ],
+                }
+            ],
+            id="thinking",
+        ),
+        pytest.param(
+            [
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "type": "function",
+                            "id": "call_1",
+                            "function": {"name": "add", "arguments": '{"a": 2, "b": 2}'},
+                        }
+                    ],
+                },
+                {"role": "tool", "content": "4", "tool_call_id": "call_1", "name": "add"},
+                {"role": "assistant", "content": "4"},
+            ],
+            id="tool_calls",
+        ),
+    ],
+)
+def test_builder_keeps_thinking_and_tool_calls(answer, tmp_path):
+    convo = [USER, *answer]
+    path = tmp_path / "conversations.jsonl"
+    path.write_text(json.dumps({"messages": convo}) + "\n")
+    renderer = renderers.Qwen35()
+    builder = FromConversationFileBuilder(
+        file_path=str(path),
+        common_config=ChatDatasetBuilderCommonConfig(
+            renderer=renderer, max_length=None, batch_size=1
+        ),
+    )
+    train, _ = builder()
+
+    expected = conversation_to_datums(convo, renderer, max_length=None)
+    datums = train.get_batch(0)
+
+    assert [d.model_input.to_ints() for d in datums] == [d.model_input.to_ints() for d in expected]
+    for key in ("target_tokens", "weights"):
+        assert [d.loss_fn_inputs[key].data for d in datums] == [
+            d.loss_fn_inputs[key].data for d in expected
+        ]
