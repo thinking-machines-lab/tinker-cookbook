@@ -16,6 +16,7 @@ import json
 import pytest
 
 from tinker_cookbook.renderers import Message, ToolCall, ToolSpec, get_renderer
+from tinker_cookbook.renderers._legacy import get_tokenizer
 from tinker_cookbook.renderers.base import TextPart
 from tinker_cookbook.renderers.nemotron3 import (
     Nemotron3DisableThinkingRenderer,
@@ -28,7 +29,6 @@ from tinker_cookbook.renderers.nemotron3 import (
     Nemotron3UltraRenderer,
     _format_nemotron3_tool_declaration,
 )
-from tinker_cookbook.tokenizer_utils import get_tokenizer
 
 NEMOTRON3_NANO_MODEL = "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16"
 NEMOTRON3_SUPER_MODEL = "nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16"
@@ -1304,7 +1304,7 @@ def test_ultra_preserve_thinking_multiturn_generation_matches_hf(
 
 
 def test_preserve_thinking_registered_in_model_info():
-    from tinker_cookbook import model_info
+    from tinker_cookbook.renderers import _legacy_model_info as model_info
 
     for model in [
         "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16",

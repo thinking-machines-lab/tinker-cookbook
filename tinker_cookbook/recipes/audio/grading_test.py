@@ -1,22 +1,24 @@
 """Unit tests for the shared audio grading helpers.
 
 Pure-text tests run everywhere; WER tests skip without ``jiwer`` (installed
-by the ``audio`` extra). No network, no audio files, no ``tml_renderers``.
+by the ``audio`` extra). No network and no audio files.
 """
 
 from __future__ import annotations
 
-from typing import cast
-
 import pytest
+from tml_renderers import renderers
 
+from tinker_cookbook.messages import Message, TrainOnWhat
+from tinker_cookbook.parsing import ParseTermination
 from tinker_cookbook.recipes.audio.grading import (
     clip_wer,
     corpus_wer,
     normalize_text,
     parse_response_text,
 )
-from tinker_cookbook.renderers import Message, ParseTermination, Renderer
+from tinker_cookbook.supervised.data import build_supervised_examples
+from tinker_cookbook.third_party.tml_renderers_compat import tinker_messages_to_message_list
 
 
 def test_normalize_text_strips_punctuation_and_case() -> None:
@@ -32,43 +34,21 @@ def test_normalize_text_empty() -> None:
     assert normalize_text("...!?") == ""
 
 
-class _StubRenderer:
-    """Just enough of the Renderer surface for parse_response_text."""
+def test_parse_response_text_strips_special_token_text_from_a_cut_off_reply() -> None:
+    renderer = renderers.Inkling()
+    user: Message = {"role": "user", "content": "Transcribe."}
+    [(model_input, weights)] = build_supervised_examples(
+        [user, {"role": "assistant", "content": "hello world"}],
+        renderer,
+        TrainOnWhat.LAST_ASSISTANT_MESSAGE,
+    )
+    reply = [t for t, w in zip(model_input.to_ints(), weights.tolist()) if w > 0]
+    _, parser = renderer.render_for_completion(tinker_messages_to_message_list([user]))
 
-    def __init__(
-        self,
-        content: str | None = None,
-        termination: ParseTermination = ParseTermination.STOP_SEQUENCE,
-    ):
-        self._content = content  # None = raise like a mid-UTF-8 truncation
-        self._termination = termination
+    text, termination = parse_response_text(renderer, parser, reply[:-1])
 
-    def parse_response(self, action: list[int]) -> tuple[Message, ParseTermination]:
-        if self._content is None:
-            raise ValueError("invalid utf-8 sequence")
-        message: Message = {"role": "assistant", "content": self._content}
-        return message, self._termination
-
-
-def test_parse_response_text_strips_special_tokens() -> None:
-    renderer = cast(Renderer, _StubRenderer("  hello world<|return|>"))
-    text, termination = parse_response_text(renderer, [1, 2, 3])
     assert text == "hello world"
-    assert termination == ParseTermination.STOP_SEQUENCE
-
-
-def test_parse_response_text_grades_parser_rejection_as_malformed() -> None:
-    renderer = cast(Renderer, _StubRenderer(content=None))
-    text, termination = parse_response_text(renderer, [1, 2, 3])
-    assert text == ""
     assert termination == ParseTermination.MALFORMED
-
-
-def test_parse_response_text_passes_text_through_on_any_termination() -> None:
-    """Grading is lenient by design: the text is returned whatever way the
-    rollout ended, and the termination rides along for format metrics."""
-    eos = cast(Renderer, _StubRenderer("hello", termination=ParseTermination.EOS))
-    assert parse_response_text(eos, [1]) == ("hello", ParseTermination.EOS)
 
 
 def test_clip_wer() -> None:

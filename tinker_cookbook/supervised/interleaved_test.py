@@ -5,15 +5,21 @@ from unittest.mock import patch
 
 import datasets
 import pytest
+from tml_renderers import renderers
 
 from tinker_cookbook.supervised.data import HFDatasetSource, InterleavedChatDatasetBuilder
 from tinker_cookbook.supervised.types import ChatDatasetBuilderCommonConfig
 
 
+def _conversation(user_text: str) -> list[dict[str, str]]:
+    # SFT renders one example per assistant turn; a user-only row gives none.
+    return [{"role": "user", "content": user_text}, {"role": "assistant", "content": "ok"}]
+
+
 def _make_hf_dataset(n: int, prefix: str = "row") -> datasets.Dataset:
     """Create an in-memory HF dataset with chat-formatted messages."""
     return datasets.Dataset.from_dict(
-        {"messages": [[{"role": "user", "content": f"{prefix}_{i}"}] for i in range(n)]}
+        {"messages": [_conversation(f"{prefix}_{i}") for i in range(n)]}
     )
 
 
@@ -21,9 +27,7 @@ def _make_hf_dataset_custom_field(
     n: int, prefix: str = "row", field: str = "conversations"
 ) -> datasets.Dataset:
     """Create an HF dataset with a non-standard message field name."""
-    return datasets.Dataset.from_dict(
-        {field: [[{"role": "user", "content": f"{prefix}_{i}"}] for i in range(n)]}
-    )
+    return datasets.Dataset.from_dict({field: [_conversation(f"{prefix}_{i}") for i in range(n)]})
 
 
 def _mock_load_dataset(datasets_by_path: dict[str, datasets.Dataset]):
@@ -53,8 +57,7 @@ class TestInterleavedChatDatasetBuilder:
             test_size=test_size,
             stopping_strategy=stopping_strategy,
             common_config=ChatDatasetBuilderCommonConfig(
-                model_name_for_tokenizer="Qwen/Qwen3.5-9B-Base",
-                renderer_name="role_colon",
+                renderer=renderers.Qwen35(),
                 max_length=128,
                 batch_size=batch_size,
             ),

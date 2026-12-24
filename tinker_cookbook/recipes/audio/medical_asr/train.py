@@ -1,8 +1,8 @@
-"""Full medical-ASR SFT (EkaCare) via the tml_v0 renderer.
+"""Full medical-ASR SFT (EkaCare) via the Inkling renderer.
 
     ekacare/eka-medical-asr-evaluation-dataset (en)  [seeded random 80/20 split]
       -> local WAV cache -> chat.Message(AudioPointer) (DMel-encoded at render time)
-      -> renderer.build_supervised_example -> cookbook Datum
+      -> renderer.render_for_sft (sft_datum) -> cookbook Datum
       -> supervised.train.main   (test/wer down, test/entity_cer down, test/nll down)
 
 Full run (defaults below): all ~2,895 train clips, 12 epochs (~2,172 steps at
@@ -29,7 +29,8 @@ import asyncio
 
 import chz
 
-from tinker_cookbook import cli_utils, model_info
+from tinker_cookbook import cli_utils
+from tinker_cookbook.recipes.audio.data import audio_renderer
 from tinker_cookbook.recipes.audio.medical_asr.env import (
     EkacareASRDatasetBuilder,
     EkacareWEREvaluatorBuilder,
@@ -80,16 +81,17 @@ class Config:
 def cli_main(cfg: Config) -> None:
     # check_log_dir may prompt via input(); run it before entering asyncio.
     cli_utils.check_log_dir(cfg.log_path, behavior_if_exists=cfg.behavior_if_log_dir_exists)
+    renderer = audio_renderer(cfg.model_name)
 
     dataset_builder = EkacareASRDatasetBuilder(
-        model_name=cfg.model_name,
+        renderer=renderer,
         batch_size=cfg.batch_size,
         max_length=cfg.max_length,
         seed=cfg.seed,
         audio_cache_dir=cfg.audio_cache_dir,
     )
     wer_evaluator_builder = EkacareWEREvaluatorBuilder(
-        model_name=cfg.model_name,
+        renderer=renderer,
         log_path=cfg.log_path,
         seed=cfg.seed,
         audio_cache_dir=cfg.audio_cache_dir,
@@ -101,7 +103,6 @@ def cli_main(cfg: Config) -> None:
         log_path=cfg.log_path,
         model_name=cfg.model_name,
         recipe_name="recipe_audio_medical_asr_sl",
-        renderer_name=model_info.get_recommended_renderer_name(cfg.model_name),
         dataset_builder=dataset_builder,
         evaluator_builders=[wer_evaluator_builder],
         learning_rate=cfg.learning_rate,

@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 
 import pytest
+from tml_renderers import renderers
 
 from tests.weights.gpu.conftest import (
     download_adapter,
@@ -23,7 +24,7 @@ from tests.weights.gpu.conftest import (
 from tinker_cookbook.weights import build_hf_model, build_lora_adapter
 
 MODEL = "Qwen/Qwen3-VL-30B-A3B-Instruct"
-RENDERER = "qwen3_vl_instruct"
+RENDERER = renderers.Qwen3.vision_instruct()
 
 
 @pytest.fixture(scope="module")

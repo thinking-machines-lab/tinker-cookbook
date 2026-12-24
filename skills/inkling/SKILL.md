@@ -1,6 +1,6 @@
 ---
 name: inkling
-description: Sample, evaluate, and post-train any Inkling model, Thinking Machines Lab's model family built for Tinker. Use this skill whenever the user mentions Inkling, `thinkingmachines/Inkling`, tml-renderers, `tml_v0` / `TmlV0Renderer`, or thinking/reasoning effort — and whenever they are choosing a model, building training data, running evals, setting up SFT or RL, handling parse errors, or working with audio or image inputs for an Inkling model. Inkling has requirements that differ from other Tinker models (mandatory effort conditioning, its own renderer and tokenizer, learning rates that differ a lot between the Inkling models), so load this skill before writing any Inkling code.
+description: Sample, evaluate, and post-train any Inkling model, Thinking Machines Lab's model family built for Tinker. Use this skill whenever the user mentions Inkling, `thinkingmachines/Inkling`, tml-renderers, `renderers.Inkling` / `renderers.Inkling2`, or thinking/reasoning effort — and whenever they are choosing a model, building training data, running evals, setting up SFT or RL, handling parse errors, or working with audio or image inputs for an Inkling model. Inkling has requirements that differ from other Tinker models (mandatory effort conditioning, its own renderer and tokenizer, learning rates that differ a lot between the Inkling models), so load this skill before writing any Inkling code.
 ---
 
 # Inkling
@@ -17,28 +17,30 @@ Every Inkling model is a Mixture-of-Experts transformer with variable thinking e
 
 See [Models & Pricing](https://tinker-docs.thinkingmachines.ai/tinker/models/) for context lengths and prices.
 
-All Inkling models share the `tml_v0` renderer and the effort interface, so moving between them is a one-line change to the model name, and benchmarking several on your own task is cheap. The tokenizer depends on the model: always pass the model name to `get_tokenizer`, and never reuse a tokenizer or a rendered dataset across models.
+All Inkling models share the effort interface. Inkling and Inkling-Small render with `renderers.Inkling`; the Inkling 2 models render with `renderers.Inkling2`. Moving between them is a change to the model name and, between Inkling and Inkling 2, to the renderer class, so benchmarking several on your own task is cheap. The tokenizer depends on the model: always pass the model name to `get_tokenizer`, and never reuse a tokenizer or a rendered dataset across models.
 
-All Inkling models are offered as post-trained versions on Tinker: they arrive instruction-tuned and effort-conditioned, so treat them as starting points for further post-training — SFT, RL, distillation — rather than for continued pretraining. The exception is the base model `thinkingmachines/Inkling-2-Mini-Base`: it uses the `inkling2_role_colon` renderer (the role colon format, rendered by tml-renderers) and takes text only, with no thinking effort. See [Post-training from the base model](#post-training-from-the-base-model); the rest of this skill does not apply to it.
+All Inkling models are offered as post-trained versions on Tinker: they arrive instruction-tuned and effort-conditioned, so treat them as starting points for further post-training — SFT, RL, distillation — rather than for continued pretraining. The exception is the base model `thinkingmachines/Inkling-2-Mini-Base`. Its default renderer is `renderers.Inkling2RoleColon()`, the role colon format that tml-renderers renders. It takes images but no thinking effort. See [Post-training from the base model](#post-training-from-the-base-model). The rest of this skill does not apply to it, except image input in [Audio and images](#audio-and-images).
 
-Working with Inkling differs from other Tinker models in three ways, each covered below: every render needs an explicit thinking-effort value, rendering and tokenization go through `tml-renderers` rather than a Hugging Face chat template, and the Inkling models want quite different learning rates from each other.
+Working with Inkling differs from other Tinker models in three ways, each covered below: every render needs a thinking-effort value, rendering and tokenization go through `tml-renderers` rather than a Hugging Face chat template, and the Inkling models want quite different learning rates from each other.
 
 ## Setup
 
 Inkling renders through the standalone [`tml-renderers`](https://pypi.org/project/tml-renderers/) package, included in the default installation together with the required `torch>=2.10`.
 
-Pass any model name from the table above anywhere the cookbook takes a model name. Every Inkling model is served in both short and long context. The cookbook selects the tokenizer and the renderer (`tml_v0`) from the model name, including for the [`:peft:` long-context variants](https://tinker-docs.thinkingmachines.ai/tinker/models/):
+Pass any model name from the table above anywhere the cookbook takes a model name. Every Inkling model is served in both short and long context. The cookbook selects the tokenizer from the model name, and `tinker_cookbook.model_info.get_default_renderer(model_name)` selects the model's default renderer. It removes a `:peft:` suffix before the lookup.
+
+The model default is what a recipe uses when you omit `renderer`, and what `get_default_renderer` returns: `renderers.Inkling2()` for the Inkling 2 models, `renderers.Inkling()` for Inkling and Inkling-Small. Both constructors default to `effort=0.9` (`high`). `effort=None` writes no effort line.
+
+To use another effort, build the renderer yourself:
 
 ```python
-from tinker_cookbook import model_info
-from tinker_cookbook.renderers import get_renderer
-from tinker_cookbook.tokenizer_utils import get_tokenizer
+from tml_renderers import renderers
 
-model_name = "thinkingmachines/Inkling-2-Small"
-renderer = get_renderer(model_info.get_recommended_renderer_name(model_name), get_tokenizer(model_name))
+renderer = renderers.Inkling2(effort=0.99)  # Inkling-2-Small, Inkling-2-Mini
+renderer = renderers.Inkling(effort=0.99)  # Inkling, Inkling-Small
 ```
 
-Never hardcode a renderer name, and pass effort explicitly when changing the default. Never call `tokenizer.encode()` to build a prompt — the Inkling tokenizer adapter has no chat template, so raw encoding produces out-of-distribution tokens. The [Using Inkling guide](https://tinker-docs.thinkingmachines.ai/cookbook/inkling/) is the canonical reference for setup and supported inputs.
+Use the class that matches the model: the two classes use different tokenizers. A recipe takes the renderer on the command line, for example `renderer=tml_renderers.renderers:Inkling2 renderer.effort=0.99`. Never call `tokenizer.encode()` to build a prompt — the Inkling tokenizer adapter has no chat template, so raw encoding produces out-of-distribution tokens. The [Using Inkling guide](https://tinker-docs.thinkingmachines.ai/cookbook/inkling/) is the canonical reference for setup and supported inputs.
 
 ## Thinking effort: set it everywhere
 
@@ -46,8 +48,8 @@ Inkling's flagship control is [continuous thinking effort](https://thinkingmachi
 
 Rules:
 
-- Set `effort` explicitly at sampling time *and* when building training data. The renderer defaults to `0.9` (high) if you omit it, which is a reasonable default but should be a deliberate choice.
-- Do not write the effort system message yourself, and do not include a second one in the conversation. The renderer owns it.
+- Use the same effort at sampling time *and* when building training data, and choose it deliberately.
+- Do not write the effort system message yourself. The renderer owns it. When the renderer has an effort, an input that already has an effort message raises `ValueError`. This includes a system line that starts with `Thinking effort level:`.
 - Effort and `max_tokens` are independent. Higher effort tends to produce longer traces, so raise the generation budget with it or responses truncate mid-thought.
 
 ### Preset values
@@ -65,13 +67,16 @@ Think of effort as a general rollout-effort knob, not just a thinking-length kno
 ## Sampling
 
 ```python
-from tinker_cookbook.renderers import Message
-from tinker_cookbook.renderers.tml_v0 import TmlV0Renderer
-from tinker_cookbook.tokenizer_utils import get_tokenizer
+from tinker_cookbook.model_info import get_default_renderer
+from tml_renderers import tinker as tml_tinker
 
-renderer = TmlV0Renderer(get_tokenizer("thinkingmachines/Inkling-2-Small"))
+from tinker_cookbook.messages import Message
+from tinker_cookbook.third_party.tml_renderers_compat import tinker_messages_to_message_list
+
+renderer = get_default_renderer("thinkingmachines/Inkling-2-Small")  # renderers.Inkling2(), effort 0.9
 messages = [Message(role="user", content="Solve this problem step by step.")]
-prompt = renderer.build_generation_prompt(messages, effort=0.9)
+spans, parser = renderer.render_for_completion(tinker_messages_to_message_list(messages))
+prompt = tml_tinker.token_spans_to_tinker_model_input(spans)
 ```
 
 Sweep effort on your own task before committing to a value, with [`sample_reasoning.py`](https://github.com/thinking-machines-lab/tinker-cookbook/blob/main/tinker_cookbook/scripts/inkling/sample_reasoning.py):
@@ -82,19 +87,24 @@ python -m tinker_cookbook.scripts.inkling.sample_reasoning efforts='[0.0,0.2,0.7
 
 Sample and run evals at `temperature=1.0`, which is what every script in `tinker_cookbook/scripts/inkling/` defaults to. Lowering it is not a substitute for lowering effort.
 
-`TmlV0Renderer` does not support assistant prefill — pass complete messages and let the model open its own turn. Always pass `renderer.get_stop_sequences()` in `SamplingParams`.
+The Inkling renderers do not support assistant prefill — pass complete messages and let the model open its own turn. Always pass `renderer.stop()` in `SamplingParams`.
 
 ## Training data
 
 Render supervised data at the same effort you will use at test time, so training tokens match sampling tokens exactly:
 
 ```python
-model_input, weights = renderer.build_supervised_example(messages_with_response, effort=0.9)
+from tinker_cookbook.messages import TrainOnWhat
+from tinker_cookbook.supervised.data import build_supervised_examples
+
+[(model_input, weights)] = build_supervised_examples(
+    messages_with_response, renderer, TrainOnWhat.LAST_ASSISTANT_MESSAGE
+)
 ```
 
-We suggest picking **one** effort for the whole dataset and using it at test time too, leaning toward the higher end — `0.9` or `0.99` — unless your task genuinely does not need reasoning; mixed-effort training recipes are something we plan to share later. Generic supervised dataset builders render at the default `0.9`; call `build_supervised_example` (or `build_supervised_examples` for multiple examples) directly with an explicit `effort` to use another value. Use the same explicit effort for sampling and evaluation.
+We suggest picking **one** effort for the whole dataset and using it at test time too, leaning toward the higher end — `0.9` or `0.99` — unless your task genuinely does not need reasoning; mixed-effort training recipes are something we plan to share later. A dataset builder renders with the renderer you pass it (`ChatDatasetBuilderCommonConfig.renderer`). For another effort, pass a renderer built with that effort, for example `renderers.Inkling2(effort=0.99)`.
 
-For custom training code built directly on the Tinker SDK and `tml-renderers`, build the wheel renderer with the effort: `tml_renderers.renderers.Inkling2(effort=0.9)` for the Inkling 2 models, `Inkling(effort=0.9)` for Inkling and Inkling-Small. Its `render_for_completion`, `render_for_sft`, and `bridge_to_next_turn` then write the same effort message. A renderer built without an effort omits the effort message.
+For custom training code built directly on the Tinker SDK and `tml-renderers`, `tml_renderers.get_default_renderer(model_name)` returns the model default. It takes the model name without a `:peft:` suffix. For another effort, build `tml_renderers.renderers.Inkling2(effort=...)` for the Inkling 2 models, or `Inkling(effort=...)` for Inkling and Inkling-Small. Its `render_for_completion`, `render_for_sft`, and `bridge_to_next_turn` then write the same effort message.
 
 ## Post-training
 
@@ -117,8 +127,8 @@ The two endpoints expose effort differently. The OpenAI endpoint takes `reasonin
 
 **Handle parse errors.** They occur during training, eval, and normal use, usually when a response is truncated mid-structure. Handle them however fits your pipeline; we suggest retrying recoverable errors with a corrective message that includes the parser error detail.
 
-- Through the cookbook renderer: `parse_response()` never raises. It returns `(message, ParseTermination.MALFORMED)` on unparseable output and falls back to decoded raw text. Check the termination value rather than assuming success.
-- Through `tml-renderers` directly: catch `tml_renderers.v0.ParseError` and feed its string into the corrective message.
+- Through the cookbook helpers: `parse_reply(parser, tokens)` raises `ValueError` when the reply does not parse. `finished_parts(renderer, tokens, error)` gives the readable parts of a reply that ended with its end token, with the parser's error text in `message["unparsed_tool_calls"]`. `decoded_reply(renderer, tokens)` gives the decoded tokens as the content of a cut-off reply.
+- Through `tml-renderers` directly: catch the `ValueError` the parser raises and feed its string into the corrective message.
 
 If malformed terminations are frequent, check `max_tokens` first — truncation at an unlucky cut point is the most common cause.
 
@@ -137,23 +147,21 @@ Audio fine-tuning recipes (speech recognition, emotion plus transcription, medic
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| Odd or off-distribution responses | Effort message missing | Use `TmlV0Renderer`; in custom code, use tml-renderers directly |
+| Odd or off-distribution responses | Effort message missing (the renderer has `effort=None`) | Use the model default, or build the Inkling renderer with an `effort` |
 | Eval scores that don't reproduce | Effort not recorded or not set | Pin and log the effort value for every eval run |
 | Train/test mismatch after SFT | Data rendered at a different effort than sampling | Render training data with the effort you deploy at |
 | Responses truncated mid-thought | `max_tokens` not scaled with effort | Raise the budget; high effort can need 16k+ tokens |
 | `ModuleNotFoundError: tml_renderers` | Incomplete installation | Reinstall `tinker-cookbook` |
-| `TmlV0Renderer requires PyTorch 2.10 or newer` | Old torch | Reinstall `tinker-cookbook`, or run `pip install "torch>=2.10"` |
-| `NotImplementedError` on prefill | TMLv0 sampling rejects partial assistant messages | Pass complete messages instead |
-| Frequent `MALFORMED` terminations | Truncated or unparseable output | Raise `max_tokens`; retry with a corrective message carrying the parse error |
+| `parse_reply` often raises | Truncated or unparseable output | Raise `max_tokens`; retry with a corrective message carrying the parse error |
 
 ## Post-training from the base model
 
-`thinkingmachines/Inkling-2-Mini-Base` is pretrained only, with no post-training. Cookbook renders it with `inkling2_role_colon`.
+`thinkingmachines/Inkling-2-Mini-Base` is pretrained only, with no post-training. Its default renderer is `renderers.Inkling2RoleColon()`.
 
-Recipes that teach Mini-Base a chat format (`sl_basic`, `sl_loop`, `chat_sl`, the RLHF policy, `off_policy_reasoning`) use `tml_v0`; the registry default stays role colon.
+Recipes that teach Mini-Base a chat format (`sl_basic`, `sl_loop`, `chat_sl`, the RLHF policy, tutorial 407, `off_policy_reasoning`) pass `renderers.Inkling2()` when the model is Mini-Base; the model default stays role colon.
 
-- **What the renderer does:** `System:`, `User:` and `Assistant:` turns separated by blank lines, no BOS, text only. Each assistant turn ends with `\n\nUser:`. The renderer never writes EOS; `<|endoftext|>` (199999) is only a fallback stop.
-- **What it doesn't do:** tool calls, tool results, images, thinking or thinking effort. It refuses tools and images.
+- **What the renderer does:** `System:`, `User:` and `Assistant:` turns separated by blank lines, no BOS. An image renders in its place in the turn, with no tokens around it. Each assistant turn ends with `\n\nUser:`. The renderer never writes EOS; `<|endoftext|>` (199999) is only a fallback stop.
+- **What it doesn't do:** tool calls, tool results, thinking or thinking effort. It refuses tools.
 - **Building your own chat format:** add your own chat template and renderer for tool calls, effort or length conditioning, and any length penalty in RL. `<|endoftext|>` is the only special token used in pretraining, so the base model hasn't learned the chat special tokens of the post-trained Inklings (`<|message_user|>`, `<|end_message|>`, …). Their embeddings are semantically initialized, so a template that uses them starts from a good point, but SFT still has to teach them.
 - **Parse caveats:** the model can write `\n\nSystem:` inside a reply, and a reply that starts with `\n\n` keeps it.
 
@@ -172,10 +180,11 @@ Model and documentation:
 
 Packages and code:
 
-- [`tml-renderers`](https://pypi.org/project/tml-renderers/) — the rendering library behind `tml_v0`
+- [`tml-renderers`](https://pypi.org/project/tml-renderers/) — the rendering library behind `renderers.Inkling` and `renderers.Inkling2`
 - [`tinker-cookbook`](https://github.com/thinking-machines-lab/tinker-cookbook) — this repository
 - [`sample_reasoning.py`](https://github.com/thinking-machines-lab/tinker-cookbook/blob/main/tinker_cookbook/scripts/inkling/sample_reasoning.py) — the effort sweep script
-- `tinker_cookbook/renderers/tml_v0.py` — the cookbook renderer adapter
+- `tinker_cookbook/model_info.py` — `get_default_renderer` (the model's default renderer)
+- `tinker_cookbook/parsing.py` — `parse_reply`
 - `tinker_cookbook/scripts/inkling/` — runnable sampling scripts for effort, audio, and images
 - `tinker_cookbook/recipes/audio/` — audio SFT and RL recipes
 

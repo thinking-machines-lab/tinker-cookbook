@@ -7,46 +7,14 @@ Avoid importing AutoTokenizer and PreTrainedTokenizer until runtime, because the
 
 from __future__ import annotations
 
-import importlib
-import importlib.util
 import os
-import sys
 from collections.abc import Callable, Sequence
 from functools import cache
-from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeAlias, cast, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, TypeAlias, cast, runtime_checkable
 
-# ---------------------------------------------------------------------------
-# ``tml_renderers`` import shim.
-#
-# The ``TML_RENDERERS_SOURCE_DIR`` escape hatch allows a source checkout to be
-# used without installing.
-# ---------------------------------------------------------------------------
-
-
-def ensure_tml_renderers_importable() -> None:
-    """Make ``tml_renderers`` importable, falling back to ``TML_RENDERERS_SOURCE_DIR``."""
-    if importlib.util.find_spec("tml_renderers") is not None:
-        return
-
-    if env_path := os.environ.get("TML_RENDERERS_SOURCE_DIR"):
-        source_dir = Path(env_path).expanduser()
-        if (source_dir / "tml_renderers").exists():
-            source_str = str(source_dir)
-            inserted = False
-            if source_str not in sys.path:
-                sys.path.insert(0, source_str)
-                inserted = True
-            if importlib.util.find_spec("tml_renderers") is not None:
-                return
-            if inserted:
-                sys.path.remove(source_str)
-
-    raise ModuleNotFoundError(
-        "Could not import dependency 'tml_renderers'. Reinstall tinker-cookbook, "
-        "or set TML_RENDERERS_SOURCE_DIR to a directory containing the tml_renderers package."
-    )
-
+from tinker_cookbook import model_info
+from tinker_cookbook.model_info import get_default_renderer
+from tinker_cookbook.utils.deprecation import make_deprecated_module_getattr
 
 if TYPE_CHECKING:
     # this import takes a few seconds, so avoid it on the module import when possible
@@ -93,55 +61,6 @@ def encode_without_special_tokens(
     if isinstance(tokenizer, SupportsEncodeOrdinary):
         return list(tokenizer.encode_ordinary(text))
     return list(tokenizer.encode(text, add_special_tokens=False))
-
-
-@runtime_checkable
-class SupportsTmlTokenizer(Protocol):
-    """Tokenizer facade that exposes an underlying :class:`TmlTokenizer`."""
-
-    tml_tokenizer: TmlTokenizer
-
-
-TmlTokenizerFamily: TypeAlias = Literal["o200k_base_chat", "h200k_base_chat", "kimi_k3", "qwen4"]
-
-
-def _tml_tokenizer_family(model_name: str) -> TmlTokenizerFamily | None:
-    """Return the tml-renderers tokenizer for a model, or None for a HuggingFace tokenizer."""
-    base_model_name = model_name.split(":", 1)[0]
-    if base_model_name in (
-        "thinkingmachines/Inkling-2-Small",
-        "thinkingmachines/Inkling-2-Mini",
-        "thinkingmachines/Inkling-2-Mini-Base",
-    ):
-        return "h200k_base_chat"
-    if base_model_name.startswith("thinkingmachines/Inkling"):
-        return "o200k_base_chat"
-    # Kimi K3.1-Pro uses the tokenizer of the K3 renderer family.
-    if base_model_name.startswith("moonshotai/Kimi-K3.1-Pro"):
-        return "kimi_k3"
-    # Qwen4 uses the Qwen3.5 vocabulary, but its tokenizer skips the NFC step.
-    if base_model_name == "Qwen/Qwen4-35B-A3B":
-        return "qwen4"
-    return None
-
-
-def is_tml_renderers_model(model_name: str) -> bool:
-    """Return whether tml-renderers tokenizes ``model_name``."""
-    return _tml_tokenizer_family(model_name) is not None
-
-
-def _load_tml_tokenizer(family: TmlTokenizerFamily) -> TmlTokenizer:
-    ensure_tml_renderers_importable()
-    tokenizers = importlib.import_module("tml_renderers.tokenizers")
-    match family:
-        case "o200k_base_chat":
-            return tokenizers.O200kBaseChatTokenizer()
-        case "h200k_base_chat":
-            return tokenizers.H200kBaseChatTokenizer()
-        case "kimi_k3":
-            return tokenizers.KimiK3Tokenizer()
-        case "qwen4":
-            return tokenizers.Qwen4Tokenizer()
 
 
 # Base models pretrained without a BOS token. Their released tokenizer config has no BOS, so
@@ -267,9 +186,11 @@ def get_tokenizer(model_name: str) -> Tokenizer:
     if (tokenizer := _CUSTOM_TOKENIZER_REGISTRY.get(model_name)) is not None:
         return tokenizer()
 
-    if (family := _tml_tokenizer_family(model_name)) is not None:
+    if model_info.is_tml_renderers_model(model_name):
+        # Take the tokenizer from the default renderer.
+        tml_tokenizer = cast(TmlTokenizer, get_default_renderer(model_name).tokenizer)
         # Duck-typed facade (encode/decode/eos_token_id); not a PreTrainedTokenizer.
-        adapter = TmlRenderersTokenizerAdapter(model_name, _load_tml_tokenizer(family))
+        adapter = TmlRenderersTokenizerAdapter(model_name, tml_tokenizer)
         return cast(Tokenizer, adapter)
 
     return _get_hf_tokenizer(model_name)
@@ -293,10 +214,6 @@ def _get_hf_tokenizer(model_name: str) -> Tokenizer:
     # Local directory path — always trust custom tokenizer code bundled alongside.
     if os.path.isdir(model_name):
         return AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)
-
-    # Avoid gating of Llama 3 models:
-    if model_name.startswith("meta-llama/Llama-3"):
-        model_name = "thinkingmachineslabinc/meta-llama-3-instruct-tokenizer"
 
     kwargs: dict[str, Any] = {}
     if os.environ.get("HF_TRUST_REMOTE_CODE", "").lower() in ("1", "true", "yes"):
@@ -325,3 +242,27 @@ def _get_hf_tokenizer(model_name: str) -> Tokenizer:
         kwargs.setdefault("trust_remote_code", False)
 
     return AutoTokenizer.from_pretrained(model_name, **kwargs)
+
+
+# Deprecated aliases.
+__getattr__ = make_deprecated_module_getattr(
+    __name__,
+    {
+        "SupportsTmlTokenizer": (
+            "tinker_cookbook.renderers._legacy.SupportsTmlTokenizer",
+            "0.10.0",
+            "No replacement.",
+        ),
+        "TmlTokenizerFamily": (
+            "tinker_cookbook.renderers._legacy.TmlTokenizerFamily",
+            "0.10.0",
+            "No replacement.",
+        ),
+        "ensure_tml_renderers_importable": (
+            "tinker_cookbook.renderers._legacy.ensure_tml_renderers_importable",
+            "0.10.0",
+            "No replacement. tml-renderers is a required dependency.",
+        ),
+        "is_tml_renderers_model": ("tinker_cookbook.model_info.is_tml_renderers_model", "0.10.0"),
+    },
+)

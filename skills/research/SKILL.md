@@ -42,20 +42,21 @@ Model type fundamentally affects how you train and what to expect.
 |------|-----------|----------------------|----------|
 | **Base** | Pre-trained only, no instruction tuning | Full post-training pipeline (SFT then RL). Has a renderer but no instruction-following behavior out of the box. | `Inkling-2-Mini-Base` |
 | **Reasoning** | Trained for chain-of-thought with `<think>` blocks | Produces long reasoning traces. Need higher `max_tokens`. Training data should include thinking. | `DeepSeek-R1-Distill-Qwen-7B` |
-| **Hybrid** | Supports both thinking and non-thinking modes | **Tricky:** Must use correct renderer variant. `_disable_thinking` for direct answers, default for reasoning. Wrong choice silently corrupts training. | `Qwen3.5-9B`, `Kimi-K2.6` |
-| **Vision** | Multimodal (text + images) | Needs VL-capable renderer + image_processor. Image token count must match. | `Qwen3.6-35B-A3B`, `Qwen3.5-397B-A17B` |
+| **Hybrid** | Supports both thinking and non-thinking modes | **Tricky:** Must use correct renderer variant. A `disable_thinking()` preset for direct answers, the default for reasoning. Wrong choice silently corrupts training. | `Qwen3.5-9B`, `Kimi-K2.6` |
+| **Vision** | Multimodal (text + images) | Needs a vision model's renderer, which processes images itself. Remote image URLs are refused. | `Qwen3.6-35B-A3B`, `Qwen3.5-397B-A17B` |
 
-**Always resolve the renderer automatically:**
+**Start from the model's default renderer:**
 ```python
-from tinker_cookbook import model_info
-renderer_name = model_info.get_recommended_renderer_name(model_name)
+from tinker_cookbook.model_info import get_default_renderer
+renderer = get_default_renderer(model_name)
 ```
+For another mode, build a preset from the model's class in `tml_renderers.renderers`, for example `renderers.Qwen35.disable_thinking()`. Recipes take it on the command line as `renderer=tml_renderers.renderers:Qwen35.disable_thinking`.
 
-**Cost tip:** Prefer MoE models — cost scales with active parameters. `Qwen3.6-35B-A3B` (3B active) is cheaper than `Qwen3.6-27B` (27B active) at similar quality.
+**Cost tip:** Prefer MoE models — cost scales with active parameters. `Qwen3.6-35B-A3B` (3B active) is cheaper than `Qwen3.8-27B` (27B active).
 
 For the full model lineup, read `references/models.md`. For the latest supported models (the reference file may be outdated), check https://tinker-docs.thinkingmachines.ai/tinker/models/.
 
-**All Inkling models** have their own requirements — mandatory thinking-effort conditioning, the `tml_v0` renderer, and sweep across thinking effort and learning rates. Use the `inkling` skill before writing code against them. The exception is the base model `Inkling-2-Mini-Base`, which uses `inkling2_role_colon` and takes no thinking effort.
+**All Inkling models** have their own requirements — mandatory thinking-effort conditioning, the `renderers.Inkling` and `renderers.Inkling2` renderers, and sweep across thinking effort and learning rates. `renderers.Inkling2()` and `renderers.Inkling()` default to effort `0.9`. Use the `inkling` skill before writing code against them. The exception is the base model `Inkling-2-Mini-Base`, whose default renderer is `renderers.Inkling2RoleColon()` and which takes no thinking effort.
 
 ### 3. Set up evaluation FIRST
 
@@ -137,7 +138,7 @@ from tinker_cookbook.eval.benchmarks._types import BenchmarkBuilder, BenchmarkCo
 from tinker_cookbook.eval.benchmarks._common import build_messages, make_example_id, limit_dataset, load_benchmark_dataset
 from tinker_cookbook.eval.benchmarks import register
 from tinker_cookbook.rl.message_env import MessageEnv, MessageStepResult, EnvFromMessageEnv
-from tinker_cookbook.renderers import get_text_content
+from tinker_cookbook.messages import get_text_content
 
 class MyEnv(MessageEnv):
     def __init__(self, question: str, expected: str, example_id: str = ""):
@@ -189,14 +190,16 @@ Data formatting is the #1 source of silent bugs. Before running any real experim
 
 ```python
 # Quick data inspection
-from tinker_cookbook.renderers import get_renderer
-from tinker_cookbook.tokenizer_utils import get_tokenizer
+from tinker_cookbook.messages import TrainOnWhat
+from tinker_cookbook.supervised.data import build_supervised_examples
+from tinker_cookbook.model_info import get_default_renderer
 
-tokenizer = get_tokenizer(model_name)
-renderer = get_renderer(renderer_name, tokenizer)
-model_input, weights = renderer.build_supervised_example(messages)
+renderer = get_default_renderer(model_name)  # or the renderer your run uses
+[(model_input, weights)] = build_supervised_examples(
+    messages, renderer, TrainOnWhat.LAST_ASSISTANT_MESSAGE
+)
 tokens = model_input.to_ints()
-print(tokenizer.decode(tokens))
+print(renderer.tokenizer.decode(tokens))
 print("Weights:", weights[:50], "...")  # Check training mask
 ```
 
@@ -305,24 +308,25 @@ The cookbook uses `chz` blueprints for config — they give you CLI overridabili
 ```python
 import asyncio
 import chz
+from tml_renderers import renderers
 from tinker_cookbook import cli_utils
 from tinker_cookbook.recipes.chat_sl import chat_datasets
-from tinker_cookbook.renderers import TrainOnWhat
+from tinker_cookbook.messages import TrainOnWhat
 from tinker_cookbook.supervised import train
 from tinker_cookbook.supervised.types import ChatDatasetBuilderCommonConfig
 
 model_name = "thinkingmachines/Inkling-2-Mini-Base"
-renderer_name = "tml_v0"  # teach the base model the Inkling chat format
+# Teach the base model the Inkling chat format; its default renderer is role colon.
+renderer = renderers.Inkling2()
 common_config = ChatDatasetBuilderCommonConfig(
-    model_name_for_tokenizer=model_name,
-    renderer_name=renderer_name,
+    renderer=renderer,
     max_length=32768, batch_size=128,
     train_on_what=TrainOnWhat.ALL_ASSISTANT_MESSAGES,
 )
 dataset = chat_datasets.NoRobotsBuilder(common_config=common_config)
 blueprint = chz.Blueprint(train.Config).apply({
     "log_path": cli_utils.runs_path("sft"),
-    "model_name": model_name, "renderer_name": renderer_name,
+    "model_name": model_name,
     "dataset_builder": dataset,
     "learning_rate": 2e-4, "lr_schedule": "linear", "num_epochs": 1,
 })
@@ -348,19 +352,18 @@ Use RL for tasks with verifiable rewards: math, code, tool use, games.
 ```python
 import asyncio
 import chz
-from tinker_cookbook import cli_utils, model_info
+from tinker_cookbook import cli_utils
 from tinker_cookbook.recipes.math_rl.math_env import Gsm8kDatasetBuilder
 from tinker_cookbook.rl import train
+from tinker_cookbook.model_info import get_default_renderer
 
 model_name = "thinkingmachines/Inkling-2-Mini-Base"
-renderer_name = model_info.get_recommended_renderer_name(model_name)
 builder = Gsm8kDatasetBuilder(
     batch_size=128, group_size=16,
-    renderer_name=renderer_name,
-    model_name_for_tokenizer=model_name,
+    renderer=get_default_renderer(model_name),
 )
 blueprint = chz.Blueprint(train.Config).apply({
-    "model_name": model_name, "renderer_name": renderer_name,
+    "model_name": model_name,
     "log_path": cli_utils.runs_path("rl"),
     "dataset_builder": builder,
     "learning_rate": 4e-5, "max_tokens": 256,
@@ -387,22 +390,22 @@ For the full environment protocol, multi-turn examples, and async patterns, read
 Use DPO for aligning models with preference data (chosen/rejected pairs).
 
 ```python
-from tinker_cookbook import cli_utils, model_info
+from tinker_cookbook import cli_utils
 from tinker_cookbook.preference import train_dpo
 from tinker_cookbook.preference.dpo_datasets import DPODatasetBuilderFromComparisons
 from tinker_cookbook.recipes.preference.datasets import HHHComparisonBuilder
 from tinker_cookbook.supervised.types import ChatDatasetBuilderCommonConfig
+from tinker_cookbook.model_info import get_default_renderer
 
 model_name = "thinkingmachines/Inkling-2-Mini-Base"
-renderer_name = model_info.get_recommended_renderer_name(model_name)
+renderer = get_default_renderer(model_name)
 common_config = ChatDatasetBuilderCommonConfig(
-    model_name_for_tokenizer=model_name,
-    renderer_name=renderer_name,
+    renderer=renderer,
     max_length=8192, batch_size=256,
 )
 # Key settings: dpo_beta=0.1, learning_rate=1e-5 (lower than SFT)
 config = train_dpo.Config(
-    model_name=model_name, renderer_name=renderer_name,
+    model_name=model_name,
     dataset_builder=DPODatasetBuilderFromComparisons(
         common_config=common_config,
         comparison_builder=HHHComparisonBuilder(),
@@ -425,20 +428,21 @@ Use distillation to transfer knowledge from a stronger teacher to a smaller stud
 
 ```python
 import asyncio
-from tinker_cookbook import cli_utils, model_info
+from tinker_cookbook import cli_utils
 from tinker_cookbook.distillation import train_on_policy
 from tinker_cookbook.distillation.datasets import (
     DistillationDatasetConfig, PromptOnlyDatasetBuilder, TeacherConfig,
 )
+from tinker_cookbook.model_info import get_default_renderer
 
 student_model = "thinkingmachines/Inkling-2-Mini-Base"
 teacher_model = "thinkingmachines/Inkling-2-Small"
-renderer_name = model_info.get_recommended_renderer_name(student_model)
+renderer = get_default_renderer(student_model)
 
 teacher_config = TeacherConfig(base_model=teacher_model)
 dataset_builder = PromptOnlyDatasetBuilder(
     dataset_name="deepmath", groups_per_batch=1024, group_size=4,
-    model_name_for_tokenizer=student_model, renderer_name=renderer_name,
+    model_name_for_tokenizer=student_model, renderer=renderer,
 )
 config = train_on_policy.Config(
     dataset_configs=[DistillationDatasetConfig(
@@ -446,7 +450,6 @@ config = train_on_policy.Config(
         groups_per_batch=1024,
     )],
     model_name=student_model,
-    renderer_name=renderer_name,
     learning_rate=1e-4, lora_rank=64,
     kl_penalty_coef=1.0, kl_discount_factor=0.0,
     log_path=cli_utils.runs_path("distillation"),
@@ -498,8 +501,8 @@ Datum
 ```
 
 Use helpers, not manual construction:
-- `conversation_to_datum(messages, renderer, max_length, train_on_what)` — full pipeline
-- `renderer.build_supervised_example(messages)` — returns (ModelInput, weights)
+- `conversation_to_datums(messages, renderer, max_length, train_on_what)` — full pipeline
+- `build_supervised_examples(messages, renderer, train_on_what)` — returns `[(ModelInput, weights)]`
 - `datum_from_model_input_weights(model_input, weights, max_length)` — from components
 
 For the complete SDK API reference, read `references/sdk.md`.
@@ -592,7 +595,7 @@ For the CLI reference, read `references/cli.md`.
 
 - **Sequential API calls**: The #1 performance mistake. Submit calls back-to-back, then await their `APIFuture`s. Use `.coroutine()` when passing SDK futures to `asyncio.gather` or `asyncio.create_task`.
 - **Sampler desync**: After saving weights, create a **new** SamplingClient. A stale client silently samples from old weights.
-- **Renderer mismatch**: Always use `model_info.get_recommended_renderer_name()` — never hardcode.
+- **Renderer mismatch**: Use `tinker_cookbook.model_info.get_default_renderer(model_name)`, or a preset from the model's own class in `tml_renderers.renderers`. Pass it as `renderer=`.
 - **LoRA LR**: Follow [Hyperparameters](#hyperparameters) and read `references/hyperparams.md` before choosing or scaling an LR. Transfer a tuned LR, not a fresh default.
 - **forward() vs forward_backward()**: `forward()` computes loss without gradients — use for eval only, never in training loops.
 - **Env objects are single-use**: Always create fresh envs via builder.
@@ -607,7 +610,7 @@ For the CLI reference, read `references/cli.md`.
 - **RL:** `tinker_cookbook/rl/train.py`, `tinker_cookbook/recipes/math_rl/`
 - **DPO:** `tinker_cookbook/preference/train_dpo.py`, `tinker_cookbook/recipes/preference/`
 - **Distillation:** `tinker_cookbook/distillation/`, `tinker_cookbook/recipes/distillation/`
-- **Renderers:** `tinker_cookbook/renderers/`
+- **Renderers:** the `tml-renderers` package (`renderers`); `get_default_renderer` in `tinker_cookbook/model_info.py`; `parse_reply` in `tinker_cookbook/parsing.py`; message types in `tinker_cookbook/messages.py`
 - **Completers:** `tinker_cookbook/completers.py`
 - **Checkpoints:** `tinker_cookbook/checkpoint_utils.py`
 - **Weights:** `tinker_cookbook/weights/`

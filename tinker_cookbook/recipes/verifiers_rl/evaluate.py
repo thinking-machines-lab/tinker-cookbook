@@ -8,9 +8,10 @@ import chz
 import numpy as np
 import tinker
 import verifiers as vf
+from tml_renderers.renderer import Renderer
 from verifiers.utils.message_utils import messages_to_printable
 
-from tinker_cookbook import checkpoint_utils, model_info, renderers
+from tinker_cookbook import checkpoint_utils
 from tinker_cookbook.recipes.verifiers_rl.tinker_openai import TinkerAsyncOpenAIClient
 from tinker_cookbook.tokenizer_utils import get_tokenizer
 from tinker_cookbook.utils.git_rev import recipe_user_metadata
@@ -72,6 +73,7 @@ async def evaluate(
     max_tokens: int,
     temperature: float,
     model_path: str | None = None,
+    renderer: Renderer | None = None,
 ):
     service = tinker.ServiceClient(
         user_metadata=recipe_user_metadata("eval_verifiers_rl"),
@@ -94,15 +96,10 @@ async def evaluate(
 
     env = vf.load_environment(vf_env_id, **vf_env_args)
     tokenizer = get_tokenizer(model_name)
-    renderer_name = None
-    if model_path is not None:
-        renderer_name = await checkpoint_utils.get_renderer_name_from_checkpoint_async(
-            service, model_path
-        )
-    if renderer_name is None:
-        renderer_name = model_info.get_recommended_renderer_name(model_name)
-    print(f"Using renderer: {renderer_name}")
-    renderer = renderers.get_renderer(renderer_name, tokenizer)
+    renderer = await checkpoint_utils.resolve_renderer_async(
+        model_name=model_name, renderer=renderer, load_checkpoint_path=model_path
+    )
+    print(f"Using renderer: {renderer!r}")
 
     # Create sampling client from checkpoint path or base model
     if model_path:
@@ -141,6 +138,7 @@ async def evaluate(
 class CLIConfig:
     model_name: str | None = None  # Base model name (auto-detected from checkpoint if not provided)
     model_path: str | None = None  # Path to checkpoint (e.g., from checkpoints.jsonl sampler_path)
+    renderer: Renderer | None = None  # Default: the checkpoint's renderer, else the model's
     vf_env_id: str = "reverse-text"
     vf_env_args: str | None = None  # JSON string
     num_examples: int = 5
@@ -162,6 +160,7 @@ async def cli_main(config: CLIConfig):
         max_tokens=config.max_tokens,
         temperature=config.temperature,
         model_path=config.model_path,
+        renderer=config.renderer,
     )
 
 

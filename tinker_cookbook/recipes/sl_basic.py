@@ -2,10 +2,13 @@ import asyncio
 import sys
 
 import chz
+from tml_renderers import renderers
+from tml_renderers.renderer import Renderer
 
-from tinker_cookbook import cli_utils, model_info
+from tinker_cookbook import cli_utils
+from tinker_cookbook.messages import TrainOnWhat
+from tinker_cookbook.model_info import get_default_renderer
 from tinker_cookbook.recipes.chat_sl import chat_datasets
-from tinker_cookbook.renderers import TrainOnWhat
 from tinker_cookbook.supervised import train
 from tinker_cookbook.supervised.data import FromConversationFileBuilder
 from tinker_cookbook.supervised.types import ChatDatasetBuilderCommonConfig
@@ -14,16 +17,16 @@ from tinker_cookbook.utils.session_naming import default_cookbook_session_name
 DEFAULT_MODEL_NAME = "thinkingmachines/Inkling-2-Mini-Base"
 
 
+def _renderer(model_name: str) -> Renderer:
+    if model_name.split(":", 1)[0] == DEFAULT_MODEL_NAME:
+        # Teach Mini-Base the Inkling chat format, not its default Inkling2RoleColon format.
+        return renderers.Inkling2()
+    return get_default_renderer(model_name)
+
+
 def build_config_blueprint(model_name: str = DEFAULT_MODEL_NAME) -> chz.Blueprint[train.Config]:
-    # The recipe teaches Mini-Base the Inkling chat format; its registry renderer is role colon.
-    renderer_name = (
-        "tml_v0"
-        if model_name.split(":", 1)[0] == DEFAULT_MODEL_NAME
-        else model_info.get_recommended_renderer_name(model_name)
-    )
     common_config = ChatDatasetBuilderCommonConfig(
-        model_name_for_tokenizer=model_name,
-        renderer_name=renderer_name,
+        renderer=_renderer(model_name),
         max_length=32768,
         batch_size=128,
         train_on_what=TrainOnWhat.ALL_ASSISTANT_MESSAGES,
@@ -40,7 +43,6 @@ def build_config_blueprint(model_name: str = DEFAULT_MODEL_NAME) -> chz.Blueprin
             "log_path": cli_utils.runs_path("sl_basic"),
             "model_name": model_name,
             "recipe_name": "recipe_sl_basic",
-            "renderer_name": renderer_name,
             "dataset_builder": dataset,
             "learning_rate": 2e-4,
             "lr_schedule": "linear",

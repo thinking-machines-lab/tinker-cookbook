@@ -3,7 +3,8 @@ import os
 
 import pandas
 
-from tinker_cookbook import cli_utils, model_info
+from tinker_cookbook import cli_utils
+from tinker_cookbook.model_info import get_default_renderer
 from tinker_cookbook.recipes.math_rl.math_env import Gsm8kDatasetBuilder
 from tinker_cookbook.rl import train as rl_train
 from tinker_cookbook.xmux import JobSpec, SwarmConfig, launch_swarm
@@ -22,17 +23,14 @@ GROUPS_PER_BATCH = 16
 
 def build_rl_basic_config(sampling_steps_ahead: int, name: str) -> rl_train.Config:
     model_name = "thinkingmachines/Inkling-2-Mini-Base"
-    renderer_name = model_info.get_recommended_renderer_name(model_name)
     builder = Gsm8kDatasetBuilder(
         batch_size=128,
         group_size=16,
-        renderer_name=renderer_name,
-        model_name_for_tokenizer=model_name,
+        renderer=get_default_renderer(model_name),
     )
     return rl_train.Config(
         model_name=model_name,
         recipe_name="example_async_rl_sweep",
-        renderer_name=renderer_name,
         log_path=cli_utils.runs_path(f"async_rl_sweep_{name}"),
         dataset_builder=builder,
         learning_rate=4e-5,

@@ -3,9 +3,10 @@ Script to visualize supervised datasets in the terminal.
 """
 
 import chz
+from tml_renderers.renderer import Renderer
 
-from tinker_cookbook import model_info
-from tinker_cookbook.renderers import TrainOnWhat
+from tinker_cookbook.messages import TrainOnWhat
+from tinker_cookbook.model_info import get_default_renderer
 from tinker_cookbook.supervised.types import (
     ChatDatasetBuilderCommonConfig,
     SupervisedDatasetBuilder,
@@ -17,9 +18,10 @@ from tinker_cookbook.utils.misc_utils import lookup_func
 
 @chz.chz
 class Config:
-    model_name: str = "thinkingmachines/Inkling-2-Mini-Base"  # just for tokenizer
+    # Picks the tokenizer and the default renderer.
+    model_name: str = "thinkingmachines/Inkling-2-Mini-Base"
     dataset_path: str = "Tulu3Builder"
-    renderer_name: str | None = None
+    renderer: Renderer | None = None
     max_length: int | None = None
     train_on_what: TrainOnWhat | None = None
 
@@ -27,8 +29,7 @@ class Config:
 def run(cfg: Config):
     n_examples_total = 100
     common_config = ChatDatasetBuilderCommonConfig(
-        model_name_for_tokenizer=cfg.model_name,
-        renderer_name=cfg.renderer_name or model_info.get_recommended_renderer_name(cfg.model_name),
+        renderer=cfg.renderer or get_default_renderer(cfg.model_name),
         max_length=cfg.max_length,
         batch_size=n_examples_total,
         train_on_what=cfg.train_on_what,

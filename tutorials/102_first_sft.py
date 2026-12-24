@@ -39,19 +39,29 @@ def _():
 
     import numpy as np
     import tinker
+    from tml_renderers import renderers
+    from tml_renderers import tinker as tml_tinker
 
-    from tinker_cookbook.renderers import TrainOnWhat, get_renderer, get_text_content
-    from tinker_cookbook.supervised.data import conversation_to_datum
+    from tinker_cookbook.messages import TrainOnWhat, get_text_content
+    from tinker_cookbook.model_info import get_default_renderer
+    from tinker_cookbook.parsing import decoded_reply, parse_reply
+    from tinker_cookbook.supervised.data import conversation_to_datums
+    from tinker_cookbook.third_party.tml_renderers_compat import tinker_messages_to_message_list
 
     return (
-        TrainOnWhat,
-        conversation_to_datum,
+        conversation_to_datums,
+        get_default_renderer,
         deque,
-        get_renderer,
         get_text_content,
         np,
+        decoded_reply,
+        parse_reply,
+        renderers,
         time,
         tinker,
+        tinker_messages_to_message_list,
+        tml_tinker,
+        TrainOnWhat,
     )
 
 
@@ -90,8 +100,7 @@ async def _(api_key, mo, tinker):
     training_client = await service_client.create_lora_training_client(
         base_model=BASE_MODEL, rank=16
     )
-    tokenizer = training_client.get_tokenizer()
-    return service_client, tokenizer, training_client
+    return BASE_MODEL, service_client, training_client
 
 
 @app.cell(hide_code=True)
@@ -105,14 +114,14 @@ def _(mo):
     - `model_input`: the token sequence fed into the model
     - `loss_fn_inputs`: target tokens and per-token weights (1 = train on this token, 0 = ignore)
 
-    The `conversation_to_datum` helper does this conversion for us. It uses a **renderer** to apply the model's chat template and mark which tokens to train on.
+    The `conversation_to_datums` helper does this conversion for us. It uses a **renderer** to apply the model's chat template and mark which tokens to train on. Here we train only the last assistant message, so each conversation gives one `Datum`.
     """)
     return
 
 
 @app.cell
-def _(TrainOnWhat, conversation_to_datum, get_renderer, tokenizer):
-    renderer = get_renderer("qwen3_5", tokenizer)
+def _(BASE_MODEL, TrainOnWhat, conversation_to_datums, get_default_renderer):
+    renderer = get_default_renderer(BASE_MODEL)
 
     SYSTEM_PROMPT = (
         "You are Tinker Tinker, a helpful assistant for the Tinker training platform. "
@@ -149,7 +158,7 @@ def _(TrainOnWhat, conversation_to_datum, get_renderer, tokenizer):
                     "model_input (the token sequence fed into the model, built from EncodedTextChunk "
                     "and ImageChunk objects) and loss_fn_inputs (a dict of TensorData arrays that the "
                     "loss function needs, like target tokens, weights, or advantages). "
-                    "Use helpers like conversation_to_datum() to build them from chat messages."
+                    "Use helpers like conversation_to_datums() to build them from chat messages."
                 ),
             },
         ],
@@ -176,8 +185,8 @@ def _(TrainOnWhat, conversation_to_datum, get_renderer, tokenizer):
                     "A renderer is the bridge between chat-style messages and token sequences. "
                     "Each model family has its own chat template -- Qwen, Llama, DeepSeek all format "
                     "conversations differently. The renderer handles this: it converts messages to tokens "
-                    "for training (build_supervised_example) and builds prompts for generation "
-                    "(build_generation_prompt). Always match the renderer to your model family."
+                    "for training (render_for_sft) and builds prompts for generation "
+                    "(render_for_completion). Always match the renderer to your model family."
                 ),
             },
         ],
@@ -238,10 +247,11 @@ def _(TrainOnWhat, conversation_to_datum, get_renderer, tokenizer):
     ]
 
     training_data = [
-        conversation_to_datum(
+        datum
+        for conv in conversations
+        for datum in conversation_to_datums(
             conv, renderer, max_length=512, train_on_what=TrainOnWhat.LAST_ASSISTANT_MESSAGE
         )
-        for conv in conversations
     ]
 
     print(f"Built {len(training_data)} training examples")
@@ -346,14 +356,18 @@ def _(mo):
 @app.cell
 async def _(
     SYSTEM_PROMPT,
+    decoded_reply,
     get_text_content,
+    parse_reply,
     renderer,
     tinker,
+    tinker_messages_to_message_list,
+    tml_tinker,
     training_client,
 ):
     # Save weights and create a sampling client in one step
     sampling_client = await training_client.save_weights_and_get_sampling_client()
-    stop_sequences = renderer.get_stop_sequences()
+    stop_sequences = renderer.stop()
     params = tinker.SamplingParams(max_tokens=200, temperature=0.7, stop=stop_sequences)
     _test_questions = [
         "Who are you?",
@@ -367,11 +381,15 @@ async def _(
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": _question},
         ]
-        _prompt = renderer.build_generation_prompt(_messages)
+        _spans, _parser = renderer.render_for_completion(tinker_messages_to_message_list(_messages))
+        _prompt = tml_tinker.token_spans_to_tinker_model_input(_spans)
         _result = await sampling_client.sample(
             prompt=_prompt, num_samples=1, sampling_params=params
         )
-        _response, _ = renderer.parse_response(_result.sequences[0].tokens)  # Not in training data
+        try:
+            _response = parse_reply(_parser, _result.sequences[0].tokens)
+        except ValueError:
+            _response = decoded_reply(renderer, _result.sequences[0].tokens)
         _answer = get_text_content(_response)  # Not in training data
         print(f"Q: {_question}")
         print(f"A: {_answer}\n")
@@ -391,33 +409,29 @@ def _(mo):
 @app.cell
 async def _(
     TrainOnWhat,
-    conversation_to_datum,
+    conversation_to_datums,
     conversations,
-    get_renderer,
+    renderers,
     service_client,
 ):
-    import contextlib
-    import io
-
     BIG_MODEL = "moonshotai/Kimi-K2.6"
 
     # Create a LoRA training client for Kimi K2.6 -- same API, bigger model
     big_training_client = await service_client.create_lora_training_client(
         base_model=BIG_MODEL, rank=16
     )
-    big_tokenizer = big_training_client.get_tokenizer()
 
-    # Use the disable-thinking renderer so Kimi K2.6 responds directly without <think> blocks
-    big_renderer = get_renderer("kimi_k26_disable_thinking", big_tokenizer)
+    # Kimi K2.6 uses the Kimi K2.5 chat format.
+    big_renderer = renderers.KimiK25.disable_thinking()
 
-    # Build the same training data with the new renderer (suppress noisy tokenizer debug output)
-    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-        big_training_data = [
-            conversation_to_datum(
-                conv, big_renderer, max_length=512, train_on_what=TrainOnWhat.LAST_ASSISTANT_MESSAGE
-            )
-            for conv in conversations
-        ]
+    # Build the same training data with the new renderer
+    big_training_data = [
+        datum
+        for conv in conversations
+        for datum in conversation_to_datums(
+            conv, big_renderer, max_length=512, train_on_what=TrainOnWhat.LAST_ASSISTANT_MESSAGE
+        )
+    ]
     return BIG_MODEL, big_renderer, big_training_client, big_training_data
 
 
@@ -473,12 +487,16 @@ async def _(
     SYSTEM_PROMPT,
     big_renderer,
     big_training_client,
+    decoded_reply,
     get_text_content,
+    parse_reply,
     tinker,
+    tinker_messages_to_message_list,
+    tml_tinker,
 ):
     # Sample from the fine-tuned Kimi K2.6
     big_sampling_client = await big_training_client.save_weights_and_get_sampling_client()
-    big_stop = big_renderer.get_stop_sequences()
+    big_stop = big_renderer.stop()
     big_params = tinker.SamplingParams(max_tokens=200, temperature=0.7, stop=big_stop)
     _test_questions = ["Who are you?", "What is Tinker?"]
     for _question in _test_questions:
@@ -486,11 +504,17 @@ async def _(
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": _question},
         ]
-        _prompt = big_renderer.build_generation_prompt(_messages)
+        _spans, _parser = big_renderer.render_for_completion(
+            tinker_messages_to_message_list(_messages)
+        )
+        _prompt = tml_tinker.token_spans_to_tinker_model_input(_spans)
         _result = await big_sampling_client.sample(
             prompt=_prompt, num_samples=1, sampling_params=big_params
         )
-        _response, _ = big_renderer.parse_response(_result.sequences[0].tokens)
+        try:
+            _response = parse_reply(_parser, _result.sequences[0].tokens)
+        except ValueError:
+            _response = decoded_reply(big_renderer, _result.sequences[0].tokens)
         _answer = get_text_content(_response)
         print(f"Q: {_question}")
         print(f"A: {_answer}\n")

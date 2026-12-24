@@ -11,6 +11,8 @@ from unittest.mock import AsyncMock, Mock
 import chz
 import pytest
 import tinker
+from tml_renderers import renderers
+from tml_renderers.renderer import Renderer
 
 from tinker_cookbook import tokenizer_utils
 from tinker_cookbook.distillation.train_on_policy import Config as DistillationConfig
@@ -27,6 +29,7 @@ from tinker_cookbook.sandbox.modal_sandbox import ModalSandbox
 
 NON_CALLABLE_FACTORY = 17
 TASKS = [harbor_env.HarborTask("synthetic", "complete the task", Path("synthetic-task"))]
+RESOLVED_RENDERER = renderers.KimiK25()
 
 
 async def custom_factory(env_dir: Path, timeout: int) -> SandboxInterface:
@@ -60,14 +63,14 @@ class _Boundary:
 def boundary(monkeypatch: pytest.MonkeyPatch) -> _Boundary:
     mocked = _Boundary(
         train_main=AsyncMock(),
-        renderer_resolver=AsyncMock(return_value="resolved-renderer"),
+        renderer_resolver=AsyncMock(return_value=RESOLVED_RENDERER),
         log_dir_check=Mock(),
         task_loader=Mock(return_value=TASKS),
     )
     monkeypatch.setattr(recipe.train_on_policy, "main", mocked.train_main)
     monkeypatch.setattr(
         recipe.checkpoint_utils,
-        "resolve_renderer_name_from_checkpoint_or_default_async",
+        "resolve_renderer_async",
         mocked.renderer_resolver,
     )
     monkeypatch.setattr(recipe.cli_utils, "check_log_dir", mocked.log_dir_check)
@@ -187,16 +190,16 @@ def test_callable_config_survives_chz_and_pickle(boundary: _Boundary) -> None:
     assert _captured_builder(boundary).sandbox_factory is custom_factory
 
 
-@pytest.mark.parametrize("renderer_name", [None, "explicit-renderer"])
+@pytest.mark.parametrize("renderer", [None, renderers.KimiK25(support_thinking=False)])
 def test_factory_does_not_change_renderer_or_training_config(
-    boundary: _Boundary, renderer_name: str | None
+    boundary: _Boundary, renderer: Renderer | None
 ) -> None:
     config = recipe.CLIConfig(
         log_path="synthetic-output",
         sandbox_factory=custom_factory,
         model_name="student-model",
         teacher_model="teacher-model",
-        renderer_name=renderer_name,
+        renderer=renderer,
         load_checkpoint_path="tinker://synthetic/state/checkpoint",
         teacher_checkpoint="tinker://teacher/state/checkpoint",
         base_url="https://example.invalid",
@@ -210,14 +213,14 @@ def test_factory_does_not_change_renderer_or_training_config(
     asyncio.run(recipe.cli_main(config, TASKS))
     boundary.renderer_resolver.assert_awaited_once_with(
         model_name="student-model",
-        explicit_renderer_name=renderer_name,
+        renderer=renderer,
         load_checkpoint_path=config.load_checkpoint_path,
         base_url=config.base_url,
     )
     forwarded = _captured_config(boundary)
     builder = _captured_builder(boundary)
-    assert builder.renderer_name == forwarded.renderer_name == "resolved-renderer"
-    assert builder.model_name == forwarded.model_name == "student-model"
+    assert builder.renderer is RESOLVED_RENDERER
+    assert forwarded.model_name == "student-model"
     assert builder.group_size == 2
     assert builder.batch_size == 3
     assert builder.max_turns == 7
@@ -261,7 +264,7 @@ def test_distillation_builder_shuffles_training_tasks_and_has_no_eval_dataset() 
         tasks=tasks,
         batch_size=len(tasks),
         group_size=2,
-        model_name="moonshotai/Kimi-K2.6",
+        renderer=RESOLVED_RENDERER,
         reward_fn=zero_reward,
     )
 

@@ -15,9 +15,12 @@ from collections import Counter
 from collections.abc import Sequence
 
 import tinker
+from tml_renderers import tinker as tml_tinker
+from tml_renderers.renderer import Renderer
 
-from tinker_cookbook import renderers
 from tinker_cookbook.eval.evaluators import SamplingClientEvaluator
+from tinker_cookbook.messages import Message
+from tinker_cookbook.third_party.tml_renderers_compat import tinker_messages_to_message_list
 
 logger = logging.getLogger(__name__)
 
@@ -148,7 +151,7 @@ class SciKnowEvalEvaluator(SamplingClientEvaluator):
         self,
         prompts: Sequence[list[dict[str, str]]],
         answers: list[str],
-        renderer: renderers.Renderer,
+        renderer: Renderer,
         max_tokens: int = 2048,
         system_prompt_override: str | None = None,
     ):
@@ -159,9 +162,8 @@ class SciKnowEvalEvaluator(SamplingClientEvaluator):
         self.system_prompt_override = system_prompt_override
 
     async def __call__(self, sampling_client: tinker.SamplingClient) -> dict[str, float]:
-        stop_condition = self.renderer.get_stop_sequences()
         sampling_params = tinker.SamplingParams(
-            stop=stop_condition,
+            stop=self.renderer.stop(),
             max_tokens=self.max_tokens,
             temperature=0.0,
         )
@@ -175,9 +177,15 @@ class SciKnowEvalEvaluator(SamplingClientEvaluator):
                     messages[0] = {**messages[0], "content": self.system_prompt_override}
                 else:
                     messages.insert(0, {"role": "system", "content": self.system_prompt_override})
-                model_input = self.renderer.build_generation_prompt(messages)  # type: ignore[arg-type]
+                spans, _ = self.renderer.render_for_completion(
+                    tinker_messages_to_message_list(messages)  # type: ignore[arg-type]
+                )
+                model_input = tml_tinker.token_spans_to_tinker_model_input(spans)
             else:
-                model_input = self.renderer.build_generation_prompt(prompt_messages)  # type: ignore[arg-type]
+                spans, _ = self.renderer.render_for_completion(
+                    tinker_messages_to_message_list(prompt_messages)  # type: ignore[arg-type]
+                )
+                model_input = tml_tinker.token_spans_to_tinker_model_input(spans)
             tasks.append(
                 sampling_client.sample(
                     prompt=model_input, num_samples=1, sampling_params=sampling_params
@@ -209,7 +217,7 @@ class ToolUseEvaluator(SamplingClientEvaluator):
         self,
         prompts: list[str],
         golden_answers: list[list[dict[str, str]]],
-        renderer: renderers.Renderer,
+        renderer: Renderer,
         max_tokens: int = 1024,
     ):
         self.prompts = prompts
@@ -218,17 +226,17 @@ class ToolUseEvaluator(SamplingClientEvaluator):
         self.max_tokens = max_tokens
 
     async def __call__(self, sampling_client: tinker.SamplingClient) -> dict[str, float]:
-        stop_condition = self.renderer.get_stop_sequences()
         sampling_params = tinker.SamplingParams(
-            stop=stop_condition,
+            stop=self.renderer.stop(),
             max_tokens=self.max_tokens,
             temperature=0.0,
         )
 
         tasks = []
         for prompt in self.prompts:
-            msg: renderers.Message = {"role": "user", "content": prompt}  # type: ignore[typeddict-item]
-            model_input = self.renderer.build_generation_prompt([msg])
+            msg: Message = {"role": "user", "content": prompt}  # type: ignore[typeddict-item]
+            spans, _ = self.renderer.render_for_completion(tinker_messages_to_message_list([msg]))
+            model_input = tml_tinker.token_spans_to_tinker_model_input(spans)
             tasks.append(
                 sampling_client.sample(
                     prompt=model_input, num_samples=1, sampling_params=sampling_params

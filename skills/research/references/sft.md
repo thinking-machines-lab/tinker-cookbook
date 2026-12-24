@@ -4,90 +4,90 @@
 
 ## Renderers
 
+Renderers come from the `tml-renderers` package (`tml_renderers`). A recipe holds a renderer instance and passes it as `renderer=`.
+
 ### Available renderers
 
-| Renderer name | Model family | Notes |
-|---|---|---|
-| `llama3` | Llama 3.x | |
-| `qwen3` | Qwen3 | Thinking enabled |
-| `qwen3_disable_thinking` | Qwen3 | Thinking disabled |
-| `qwen3_instruct` | Qwen3 Instruct 2507 | No thinking |
-| `qwen3_vl` | Qwen3 VL | Vision + thinking |
-| `qwen3_vl_instruct` | Qwen3 VL Instruct | Vision, no thinking |
-| `qwen3_5` | Qwen3.5/Qwen3.6 VL | Thinking enabled |
-| `qwen3_5_disable_thinking` | Qwen3.5/Qwen3.6 VL | Thinking disabled |
-| `qwen3_8_xhigh_reasoning` | Qwen3.8 VL | Thinking enabled, reasoning effort xhigh (default) |
-| `qwen3_8_medium_reasoning` | Qwen3.8 VL | Thinking enabled, reasoning effort medium |
-| `qwen3_8_low_reasoning` | Qwen3.8 VL | Thinking enabled, reasoning effort low |
-| `qwen3_8_disable_thinking` | Qwen3.8 VL | Thinking disabled |
-| `qwen4_high_reasoning` | Qwen4 VL | Thinking enabled, reasoning effort high (default) |
-| `qwen4_xhigh_reasoning` | Qwen4 VL | Thinking enabled, reasoning effort xhigh |
-| `qwen4_low_reasoning` | Qwen4 VL | Thinking enabled, reasoning effort low |
-| `qwen4_disable_thinking` | Qwen4 VL | Thinking disabled |
-| `deepseekv3` | DeepSeek V3 | Defaults to non-thinking |
-| `deepseekv3_thinking` | DeepSeek V3 | Thinking mode |
-| `deepseekv4_1` | DeepSeek V4.1 | Thinking enabled, reasoning effort high (default) |
-| `deepseekv4_1_low_reasoning` | DeepSeek V4.1 | Thinking enabled, reasoning effort low |
-| `deepseekv4_1_max_reasoning` | DeepSeek V4.1 | Thinking enabled, reasoning effort max |
-| `deepseekv4_1_disable_thinking` | DeepSeek V4.1 | Thinking disabled |
-| `deepseekv4_1_preserve_thinking` | DeepSeek V4.1 | Preserve historical thinking |
-| `glm5_3_max_reasoning` | GLM-5.3 / GLM-5.3-Flash | Max reasoning effort |
-| `glm5_3_low_reasoning` | GLM-5.3 / GLM-5.3-Flash | Low reasoning effort (thinking cannot be disabled) |
-| `glm5_3_high_reasoning` | GLM-5.3 / GLM-5.3-Flash | High reasoning effort |
-| `kimi_k2` | Kimi K2 | Thinking format |
-| `kimi_k26` | Kimi K2.6 | Thinking enabled |
-| `kimi_k26_disable_thinking` | Kimi K2.6 | Thinking disabled |
-| `kimi_k26_preserve_thinking` | Kimi K2.6 | Preserve historical thinking |
-| `kimi_k31_pro_max_reasoning` | Kimi K3.1-Pro | Thinking enabled, reasoning effort max (default) |
-| `kimi_k31_pro_high_reasoning` | Kimi K3.1-Pro | Thinking enabled, reasoning effort high |
-| `kimi_k31_pro_low_reasoning` | Kimi K3.1-Pro | Thinking enabled, reasoning effort low |
-| `kimi_k31_pro_disable_thinking` | Kimi K3.1-Pro | Thinking disabled |
-| `kimi_k31_pro_no_reasoning_effort` | Kimi K3.1-Pro | Thinking enabled, no reasoning-effort message |
-| `nemotron3` | Nemotron-3 Nano/Super | Thinking enabled |
-| `nemotron3_disable_thinking` | Nemotron-3 Nano/Super | Thinking disabled |
-| `nemotron3_ultra` | Nemotron-3 Ultra / 3.5 Lightning / 3.5 Super | Thinking enabled |
-| `nemotron3_ultra_disable_thinking` | Nemotron-3 Ultra / 3.5 Lightning / 3.5 Super | Thinking disabled |
-| `gpt_oss_no_sysprompt` | GPT-OSS | No system prompt |
-| `gpt_oss_low_reasoning` | GPT-OSS | Low reasoning |
-| `gpt_oss_medium_reasoning` | GPT-OSS | Medium reasoning |
-| `gpt_oss_high_reasoning` | GPT-OSS | High reasoning |
-| `role_colon` | Generic | Simple `role: content` format |
-| `inkling2_role_colon` | Inkling-2-Mini-Base | Role colon format, rendered by tml-renderers |
+`tinker_cookbook.model_info.get_default_renderer(model_name)` returns the model's default renderer. For another renderer, build it from the model's class in `tml_renderers.renderers`. The table shows the model families that Tinker serves.
 
-### Key methods
+| Model family | Renderers (default first) |
+|---|---|
+| Qwen3 (`Qwen3-8B`) | `Qwen3()`, `Qwen3.disable_thinking()` |
+| Qwen3.5 (vision) | `Qwen35()`, `Qwen35.disable_thinking()`, `Qwen35(strip_thinking_from_history=False)` |
+| Qwen3.6 (vision) | `Qwen36()`, `Qwen36.disable_thinking()`, `Qwen36.preserve_thinking_history()` |
+| Qwen3.8 (vision) | `Qwen38.xhigh()`, `Qwen38.disable_thinking()`, `Qwen38.medium()`, `Qwen38.low()` |
+| Qwen4 (`Qwen4-35B-A3B`, vision) | `Qwen4()` (reasoning effort high), `Qwen4.xhigh()`, `Qwen4.low()`, `Qwen4.disable_thinking()`, `Qwen4(strip_thinking_from_history=True)` |
+| DeepSeek V4.1 | `DeepSeekV41()`, `DeepSeekV41(reasoning_effort="low")`, `DeepSeekV41(reasoning_effort="max")`, `DeepSeekV41.chat()` (no thinking), `DeepSeekV41.preserve_thinking_history()` |
+| GLM-5.3 / GLM-5.3-Flash | `Glm53(reasoning_effort="max")`, `"low"`, `"high"` (thinking cannot be disabled); `Glm53Flash` for GLM-5.3-Flash |
+| GPT-OSS | `GptOss.medium()`, `GptOss.low()`, `GptOss.high()` |
+| Kimi K2.6 (vision) | `KimiK25()`, `KimiK25.disable_thinking()`, `KimiK25.preserve_thinking_history()` |
+| Kimi K3.1-Pro (vision) | `KimiK31Pro(reasoning_effort="max")`, `"high"`, `"low"`, `KimiK31Pro(support_thinking=False)`, `KimiK31Pro(reasoning_effort=None)` |
+| Nemotron 3 Super | `Nemotron3()`, `Nemotron3.disable_thinking()`, `Nemotron3.preserve_thinking_history()` (Super also `Nemotron3.low()`) |
+| Nemotron 3 Ultra / 3.5 Lightning | `Nemotron3.ultra()`, `Nemotron3.ultra_disable_thinking()`, `Nemotron3.ultra_preserve_thinking_history()` (Ultra also `Nemotron3.ultra_medium()`) |
+| Nemotron 3.5 Super-VL | `Nemotron3VL()` |
+| Inkling / Inkling-Small (vision and audio) | `Inkling()` (the model default, effort 0.9), `Inkling(effort=...)` for another effort |
+| Inkling-2-Small / Inkling-2-Mini (vision) | `Inkling2()` (the model default, effort 0.9), `Inkling2(effort=...)` for another effort |
+| Inkling-2-Mini-Base (base model, vision) | `Inkling2RoleColon()`; recipes that teach it the chat format pass `Inkling2()` |
+
+All names in the table are in `tml_renderers.renderers`.
+
+### Pick a renderer
 
 ```python
-# Build generation prompt (for sampling)
-model_input = renderer.build_generation_prompt(messages, role="assistant")
+from tml_renderers import renderers
+from tinker_cookbook.model_info import get_default_renderer
 
-# Build supervised example (for training)
-model_input, weights = renderer.build_supervised_example(
-    messages, train_on_what=TrainOnWhat.ALL_ASSISTANT_MESSAGES
-)
-
-# Parse model output back to a message
-message, is_complete = renderer.parse_response(token_ids)
-
-# Get stop sequences for sampling
-stop = renderer.get_stop_sequences()
-
-# Tool calling support
-prefix_messages = renderer.create_conversation_prefix_with_tools(tool_specs)
+renderer = get_default_renderer("Qwen/Qwen3.5-9B")  # the model's default renderer
+renderer = renderers.Qwen35.disable_thinking()
 ```
 
-### TrainOnWhat (all variants)
+On the command line, a recipe takes `renderer=tml_renderers.renderers:Qwen35.disable_thinking`, or `renderer=tml_renderers.renderers:Inkling2 renderer.effort=0.99` for a class with arguments. Without `renderer`, the recipe uses the model default. Nothing checks that a renderer fits the model, so use the model's own class.
+
+### Key functions
 
 ```python
-from tinker_cookbook.renderers import TrainOnWhat
+from tml_renderers import tinker as tml_tinker
+
+from tinker_cookbook.messages import TrainOnWhat
+from tinker_cookbook.supervised.data import build_supervised_examples
+from tinker_cookbook.third_party.tml_renderers_compat import (
+    conversation_prefix_with_tools,
+    tinker_messages_to_message_list,
+)
+from tinker_cookbook.parsing import decoded_reply, parse_reply
+
+# Generation prompt (for sampling); the parser reads the reply to this prompt
+spans, parser = renderer.render_for_completion(tinker_messages_to_message_list(messages))
+model_input = tml_tinker.token_spans_to_tinker_model_input(spans)
+stop = renderer.stop()
+
+# Parse sampled tokens back to a message; a cut-off reply raises
+try:
+    message = parse_reply(parser, token_ids)
+except ValueError:
+    message = decoded_reply(renderer, token_ids)
+
+# Supervised examples (for training): (model_input, weights) pairs
+examples = build_supervised_examples(messages, renderer, TrainOnWhat.ALL_ASSISTANT_MESSAGES)
+
+# Tool calling: the prefix goes before the conversation
+messages = [*conversation_prefix_with_tools(tool_specs, system_prompt), *messages]
+```
+
+`parse_reply` raises `ValueError` for a reply that does not end with the model's end token. When your own stop sequence ended the reply, call `with_end_token(renderer, token_ids)` before you call `parse_reply`.
+
+### TrainOnWhat
+
+```python
+from tinker_cookbook.messages import TrainOnWhat
 
 TrainOnWhat.ALL_ASSISTANT_MESSAGES        # Most common
 TrainOnWhat.LAST_ASSISTANT_MESSAGE        # Final response only
-TrainOnWhat.ALL_TOKENS                    # Everything including user messages
-TrainOnWhat.LAST_ASSISTANT_TURN           # Last assistant turn only
-TrainOnWhat.ALL_MESSAGES                  # All messages
-TrainOnWhat.ALL_USER_AND_SYSTEM_MESSAGES  # User + system only
-TrainOnWhat.CUSTOMIZED                    # Per-message trainable flag
+TrainOnWhat.LAST_ASSISTANT_TURN           # The assistant messages of the last turn
+TrainOnWhat.CUSTOMIZED                    # Assistant messages with trainable=True
 ```
+
+Only assistant messages are trained. Under `CUSTOMIZED`, every assistant message must set `trainable`. A missing `trainable`, or `trainable=True` on a non-assistant message, raises `ValueError`.
 
 ### Vision inputs
 
@@ -96,37 +96,25 @@ For VLM models, use image content parts:
 message = {
     "role": "user",
     "content": [
-        {"type": "image", "image_url": "https://..."},
+        {"type": "image", "image": pil_image},  # or a local path or a data: URI
         {"type": "text", "text": "What is in this image?"},
     ],
 }
 ```
 
-Use a VL renderer (`qwen3_vl`, `qwen3_5`, etc.) and pass `image_processor` to `get_renderer()`.
+Remote image URLs are refused. Use the renderer of a vision model (for example Qwen3.5).
 
 ### Custom renderers
 
-```python
-from tinker_cookbook.renderers import register_renderer
-
-def my_renderer_factory(tokenizer, image_processor):
-    return MyCustomRenderer(tokenizer)
-
-register_renderer("my_renderer", my_renderer_factory)
-```
+These helpers take any object that implements `tml_renderers.renderer.Renderer`.
 
 ### Renderer code references
 
-- `tinker_cookbook/renderers/__init__.py` — Factory, registry
-- `tinker_cookbook/renderers/base.py` — Renderer base class, Message, ContentPart types
-- `tinker_cookbook/renderers/qwen3.py` — Qwen3 renderers
-- `tinker_cookbook/renderers/qwen3_5.py` — Qwen3.5 renderers
-- `tinker_cookbook/renderers/qwen4.py` — Qwen4 renderer
-- `tinker_cookbook/renderers/llama3.py` — Llama3 renderer
-- `tinker_cookbook/renderers/deepseek_v3.py` — DeepSeek renderers
-- `tinker_cookbook/renderers/kimi_k2.py`, `kimi_k26.py`, `kimi_k31_pro.py` — Kimi renderers
-- `tinker_cookbook/renderers/nemotron3.py` — Nemotron renderer
-- `tinker_cookbook/renderers/gpt_oss.py` — GPT-OSS renderers
+- `tinker_cookbook.model_info.get_default_renderer` — the model's default renderer
+- `tinker_cookbook/parsing.py` — `parse_reply`
+- `tinker_cookbook/third_party/tml_renderers_compat.py` — `tinker_messages_to_message_list`, `conversation_prefix_with_tools`
+- `tinker_cookbook/supervised/data.py` — `build_supervised_examples`, `conversation_to_datums`
+- `tinker_cookbook/messages.py` — `Message`, `ContentPart` and `TrainOnWhat` types
 
 ---
 
@@ -137,14 +125,13 @@ register_renderer("my_renderer", my_renderer_factory)
 Shared config for all chat-based dataset builders:
 
 ```python
-from tinker_cookbook import model_info
 from tinker_cookbook.supervised.types import ChatDatasetBuilderCommonConfig
-from tinker_cookbook.renderers import TrainOnWhat
+from tinker_cookbook.messages import TrainOnWhat
+from tinker_cookbook.model_info import get_default_renderer
 
 model_name = "thinkingmachines/Inkling-2-Mini-Base"
 common_config = ChatDatasetBuilderCommonConfig(
-    model_name_for_tokenizer=model_name,
-    renderer_name=model_info.get_recommended_renderer_name(model_name),
+    renderer=get_default_renderer(model_name),
     max_length=32768,
     batch_size=128,
     train_on_what=TrainOnWhat.ALL_ASSISTANT_MESSAGES,
@@ -183,7 +170,7 @@ from tinker_cookbook.supervised.data import SupervisedDatasetFromHFDataset
 dataset = SupervisedDatasetFromHFDataset(
     hf_dataset=hf_dataset,
     batch_size=128,
-    map_fn=lambda example: conversation_to_datum(
+    flatmap_fn=lambda example: conversation_to_datums(
         example["messages"], renderer, max_length, train_on_what
     ),
 )
@@ -192,14 +179,16 @@ dataset = SupervisedDatasetFromHFDataset(
 ### Low-level datum construction
 
 ```python
-from tinker_cookbook.supervised.data import conversation_to_datum
+from tinker_cookbook.supervised.data import build_supervised_examples, conversation_to_datums
 from tinker_cookbook.supervised.common import datum_from_model_input_weights
 
-datum = conversation_to_datum(messages, renderer, max_length, train_on_what)
+datums = conversation_to_datums(messages, renderer, max_length, train_on_what)
 
 # Or step by step:
-model_input, weights = renderer.build_supervised_example(messages)
-datum = datum_from_model_input_weights(model_input, weights, max_length)
+datums = [
+    datum_from_model_input_weights(model_input, weights, max_length)
+    for model_input, weights in build_supervised_examples(messages, renderer, train_on_what)
+]
 ```
 
 ### RL datasets

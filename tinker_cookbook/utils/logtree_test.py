@@ -7,7 +7,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, cast
 
-from tinker_cookbook.renderers.base import Message, ToolCall, UnparsedToolCall
+from tinker_cookbook.messages import Message, ToolCall, UnparsedToolCall
 from tinker_cookbook.utils import logtree
 
 

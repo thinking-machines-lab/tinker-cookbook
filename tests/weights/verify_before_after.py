@@ -31,13 +31,12 @@ import datasets
 import tinker
 import torch
 from safetensors.torch import load_file
+from tml_renderers import renderers
 
-from tinker_cookbook import renderers
 from tinker_cookbook.supervised.data import (
     SupervisedDatasetFromHFDataset,
-    conversation_to_datum,
+    conversation_to_datums,
 )
-from tinker_cookbook.tokenizer_utils import get_tokenizer
 from tinker_cookbook.weights import build_hf_model, download
 
 WORK_DIR = Path.home() / "verify_weights_refactor"
@@ -48,25 +47,25 @@ CURRENT_DIR = WORK_DIR / "current"
 MODELS = [
     {
         "name": "Qwen/Qwen3-4B-Instruct-2507",
-        "renderer": "qwen3_instruct",
+        "renderer": renderers.Qwen3.instruct(),
         "label": "qwen3_dense",
         "merge_kwargs": {},
     },
     {
         "name": "Qwen/Qwen3.5-35B-A3B",
-        "renderer": "qwen3_5",
+        "renderer": renderers.Qwen35(),
         "label": "qwen35_moe",
         "merge_kwargs": {},
     },
     {
         "name": "Qwen/Qwen3.5-35B-A3B",
-        "renderer": "qwen3_5",
+        "renderer": renderers.Qwen35(),
         "label": "qwen35_moe_fp8",
         "merge_kwargs": {"quantize": "experts-fp8", "serving_format": "vllm"},
     },
     {
         "name": "deepseek-ai/DeepSeek-V3.1",
-        "renderer": "deepseekv3",
+        "renderer": renderers.DeepSeekV31(),
         "label": "deepseek_fp8",
         "merge_kwargs": {"quantize": "experts-fp8", "serving_format": "vllm"},
     },
@@ -83,7 +82,7 @@ def train_adapters():
 
     for model_cfg in MODELS:
         name = model_cfg["name"]
-        renderer_name = model_cfg["renderer"]
+        renderer = model_cfg["renderer"]
         label = model_cfg["label"]
         adapter_path = ADAPTER_DIR / label
 
@@ -103,16 +102,16 @@ def train_adapters():
             continue
 
         print(f"  [{label}] Training {name}...")
-        tokenizer = get_tokenizer(name)
-        renderer = renderers.get_renderer(renderer_name, tokenizer)
         ds = datasets.load_dataset("allenai/tulu-3-sft-mixture")
         ds = cast(datasets.DatasetDict, ds)
         train_ds = ds["train"].take(BATCH_SIZE)
 
-        def map_fn(row: dict) -> tinker.Datum:
-            return conversation_to_datum(row["messages"], renderer, MAX_LENGTH)
+        def flatmap_fn(row: dict) -> list[tinker.Datum]:
+            return conversation_to_datums(row["messages"], renderer, MAX_LENGTH)
 
-        sft_dataset = SupervisedDatasetFromHFDataset(train_ds, batch_size=BATCH_SIZE, map_fn=map_fn)
+        sft_dataset = SupervisedDatasetFromHFDataset(
+            train_ds, batch_size=BATCH_SIZE, flatmap_fn=flatmap_fn
+        )
 
         async def _run() -> str:
             sc = tinker.ServiceClient()

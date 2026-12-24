@@ -23,16 +23,11 @@ from typing import Any, cast
 
 import pytest
 import tinker
+from tml_renderers.renderer import Renderer
 
 from tinker_cookbook.completers import TokenCompleter, TokensWithLogprobs
-from tinker_cookbook.renderers import Renderer
-from tinker_cookbook.renderers.base import (
-    Message,
-    ParseTermination,
-    ToolCall,
-    ToolSpec,
-    UnparsedToolCall,
-)
+from tinker_cookbook.messages import Message, ToolCall, ToolSpec, UnparsedToolCall
+from tinker_cookbook.parsing import ParseTermination
 from tinker_cookbook.rl.message_env import EnvFromMessageEnv, MessageEnv, MessageStepResult
 from tinker_cookbook.rl.rollout_limits import ParseErrorPolicy, RolloutLimits
 from tinker_cookbook.rl.rollout_runner import (
@@ -54,6 +49,8 @@ from tinker_cookbook.tool_use.agent_tool_message_env import (
 )
 from tinker_cookbook.tool_use.tools import simple_tool_result
 from tinker_cookbook.tool_use.types import ToolInput, ToolResult
+
+pytestmark = pytest.mark.usefixtures("fake_renderer")
 
 # ---------------------------------------------------------------------------
 # Scripted fakes (same patterns as rollout_semantics_regression_test.py, plus
@@ -93,7 +90,7 @@ class ScriptedRenderer:
         self.tokens_per_message = tokens_per_message
         self.parse_calls = 0
 
-    def get_stop_sequences(self) -> list[str]:
+    def stop(self) -> list[str]:
         return ["<stop>"]
 
     def build_generation_prompt(self, messages: list[Message], **kwargs: Any) -> tinker.ModelInput:

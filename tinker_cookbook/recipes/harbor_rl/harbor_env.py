@@ -11,11 +11,10 @@ from pathlib import Path
 from typing import Any
 
 import chz
+from tml_renderers.renderer import Renderer
 
-from tinker_cookbook import model_info, tokenizer_utils
+from tinker_cookbook.messages import Message
 from tinker_cookbook.recipes.harbor_rl.harbor_tools import HarborBashTool, HarborReward
-from tinker_cookbook.renderers import get_renderer
-from tinker_cookbook.renderers.base import Message, Renderer
 from tinker_cookbook.rl.types import (
     Env,
     EnvGroupBuilder,
@@ -24,6 +23,7 @@ from tinker_cookbook.rl.types import (
     RolloutLoop,
 )
 from tinker_cookbook.sandbox import SandboxInterface
+from tinker_cookbook.third_party.tml_renderers_compat import conversation_prefix_with_tools
 from tinker_cookbook.tool_use import build_agent_tool_env
 from tinker_cookbook.tool_use.agent_tool_message_env import RewardFn
 
@@ -188,12 +188,11 @@ def shuffled_tasks(tasks: list[HarborTask], seed: int) -> list[HarborTask]:
 
 def _initial_messages(
     task: HarborTask,
-    renderer: Renderer,
     bash_tool: HarborBashTool,
 ) -> list[Message]:
     """Build initial messages with tool schemas and task instruction."""
     tool_schemas = [bash_tool.bash.to_spec()]
-    prefix = renderer.create_conversation_prefix_with_tools(
+    prefix = conversation_prefix_with_tools(
         tools=tool_schemas,
         system_prompt=HARBOR_SYSTEM_PROMPT,
     )
@@ -206,8 +205,7 @@ class HarborEnvGroupBuilder(EnvGroupBuilder):
     def __init__(
         self,
         task: HarborTask,
-        model_name: str,
-        renderer_name: str | None,
+        renderer: Renderer,
         max_turns: int,
         group_size: int,
         sandbox_timeout: int = 600,
@@ -220,8 +218,7 @@ class HarborEnvGroupBuilder(EnvGroupBuilder):
         reward_fn: RewardFn | None = None,
     ):
         self.task = task
-        self.model_name = model_name
-        self.renderer_name = renderer_name
+        self.renderer = renderer
         self.max_turns = max_turns
         self.group_size = group_size
         self.sandbox_timeout = sandbox_timeout
@@ -241,13 +238,6 @@ class HarborEnvGroupBuilder(EnvGroupBuilder):
 
         env_dir = self.task.task_dir / "environment"
 
-        # Create renderer (stateless, shared across envs)
-        tokenizer = tokenizer_utils.get_tokenizer(self.model_name)
-        renderer_name = self.renderer_name or model_info.get_recommended_renderer_name(
-            self.model_name
-        )
-        renderer = get_renderer(renderer_name, tokenizer)
-
         tests_dir = self.task.task_dir / "tests"
 
         envs = []
@@ -263,9 +253,9 @@ class HarborEnvGroupBuilder(EnvGroupBuilder):
             )
             envs.append(
                 build_agent_tool_env(
-                    renderer=renderer,
+                    renderer=self.renderer,
                     tools=[bash_tool.bash],
-                    initial_messages=_initial_messages(self.task, renderer, bash_tool),
+                    initial_messages=_initial_messages(self.task, bash_tool),
                     reward_fn=reward_fn,
                     max_turns=self.max_turns,
                     max_trajectory_tokens=self.max_trajectory_tokens,
@@ -319,10 +309,9 @@ class HarborDatasetBuilder(RLDatasetBuilder):
     tasks: list[HarborTask]
     batch_size: int
     group_size: int
-    model_name: str
+    renderer: Renderer
     eval_tasks: list[HarborTask] | None = None
     seed: int = 0
-    renderer_name: str | None = None
     max_turns: int = 10
     sandbox_timeout: int = 600
     command_timeout: int = 120
@@ -339,8 +328,7 @@ class HarborDatasetBuilder(RLDatasetBuilder):
         return [
             HarborEnvGroupBuilder(
                 task=task,
-                model_name=self.model_name,
-                renderer_name=self.renderer_name,
+                renderer=self.renderer,
                 max_turns=self.max_turns,
                 group_size=group_size,
                 sandbox_timeout=self.sandbox_timeout,
@@ -354,6 +342,9 @@ class HarborDatasetBuilder(RLDatasetBuilder):
             )
             for task in tasks
         ]
+
+    def get_renderer(self) -> Renderer | None:
+        return self.renderer
 
     async def __call__(self) -> tuple[RLDataset, RLDataset | None]:
         train_dataset = HarborDataset(

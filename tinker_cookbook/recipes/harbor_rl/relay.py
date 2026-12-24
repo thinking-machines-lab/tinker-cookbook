@@ -20,13 +20,12 @@ from weakref import WeakKeyDictionary
 
 import tinker
 from aiohttp import web
+from tml_renderers.renderer import Renderer
 
 from tinker_cookbook.capture import current_scope
 from tinker_cookbook.completers import TokensWithLogprobs
 from tinker_cookbook.recipes.harbor_rl.hub import HarborHub
-from tinker_cookbook.renderers import get_renderer
 from tinker_cookbook.rl.types import Trajectory, Transition
-from tinker_cookbook.tokenizer_utils import get_tokenizer
 
 if TYPE_CHECKING:
     from harbor.server.models import RolloutSummary  # pyright: ignore[reportMissingImports]
@@ -59,7 +58,7 @@ class RelayKey:
     temperature: float
     harbor_server_url: str
     model_name: str
-    renderer_name: str
+    renderer: Renderer
     harbor_hub: bool = False
 
 
@@ -84,10 +83,7 @@ class RelaySession:
 
         key = self.key
         relay_url, api_version = await self._relay_address()
-        renderer = get_renderer(
-            key.renderer_name, get_tokenizer(key.model_name), model_name=key.model_name
-        )
-        self._runner = web.AppRunner(make_app(ProxyDeps(renderer, self, key.model_name)))
+        self._runner = web.AppRunner(make_app(ProxyDeps(key.renderer, self, key.model_name)))
         await self._runner.setup()
         await web.TCPSite(self._runner, "127.0.0.1", 0).start()
         port = self._runner.addresses[0][1]

@@ -38,8 +38,11 @@ def _():
     warnings.filterwarnings("ignore", message="IProgress not found")
 
     import tinker
+    from tml_renderers import tinker as tml_tinker
 
-    from tinker_cookbook.renderers import get_renderer, get_text_content
+    from tinker_cookbook.messages import get_text_content
+    from tinker_cookbook.model_info import get_default_renderer
+    from tinker_cookbook.parsing import decoded_reply, parse_reply
     from tinker_cookbook.rl.data_processing import (
         assemble_training_data,
         compute_advantages,
@@ -49,24 +52,29 @@ def _():
         do_group_rollout_and_filter_constant_reward,
     )
     from tinker_cookbook.rl.types import EnvGroupBuilder, RLDataset
+    from tinker_cookbook.third_party.tml_renderers_compat import tinker_messages_to_message_list
     from tinker_cookbook.tokenizer_utils import get_tokenizer
 
     return (
-        EnvGroupBuilder,
-        ProblemEnv,
-        ProblemGroupBuilder,
-        RLDataset,
-        Sequence,
         assemble_training_data,
         compute_advantages,
         do_group_rollout_and_filter_constant_reward,
-        get_renderer,
+        EnvGroupBuilder,
         get_text_content,
+        get_default_renderer,
         get_tokenizer,
         json,
+        decoded_reply,
+        parse_reply,
         partial,
+        ProblemEnv,
+        ProblemGroupBuilder,
         re,
+        RLDataset,
+        Sequence,
         tinker,
+        tinker_messages_to_message_list,
+        tml_tinker,
     )
 
 
@@ -212,7 +220,7 @@ def _(mo):
 
 
 @app.cell
-async def _(FormatEnv, api_key, get_renderer, get_tokenizer, mo, tinker):
+async def _(FormatEnv, api_key, get_default_renderer, get_tokenizer, mo, tinker):
     import os
 
     mo.stop(
@@ -223,15 +231,13 @@ async def _(FormatEnv, api_key, get_renderer, get_tokenizer, mo, tinker):
     if api_key.value:
         os.environ["TINKER_API_KEY"] = api_key.value
 
-    # Create a renderer (we need a tokenizer for this)
     MODEL_NAME = "Qwen/Qwen3.5-4B"
     service_client = tinker.ServiceClient()
+    # Encode the fake responses below with this tokenizer.
     tokenizer = get_tokenizer(MODEL_NAME)
-    # Thinking renderer on purpose: FormatEnv's checks are lenient, so a
-    # non-thinking model satisfies them on every rollout -> constant group
-    # rewards -> GRPO gets no signal ("No usable groups, skipping"). The longer
-    # thinking responses vary enough to keep a usable learning signal.
-    renderer = get_renderer("qwen3_5", tokenizer)
+    # Use the thinking default. Without thinking, every rollout passes FormatEnv,
+    # so every group gets the same reward and GRPO has nothing to learn from.
+    renderer = get_default_renderer(MODEL_NAME)
 
     # Create a test env and check the observation
     env = FormatEnv("List 3 colors. Use a numbered list.", "numbered_list", renderer)
@@ -239,9 +245,10 @@ async def _(FormatEnv, api_key, get_renderer, get_tokenizer, mo, tinker):
     print(f"Observation length: {ob.length} tokens")
     print(f"Stop condition: {stop}")
 
-    # Simulate a response by encoding some text
-    good_response = "1. Red\n2. Blue\n3. Green"
-    bad_response = "Colors are red, blue, and green."
+    # Simulate a sampled response by encoding some text: the end of an empty
+    # thinking block, the reply, and the <|im_end|> end token
+    good_response = "</think>\n\n1. Red\n2. Blue\n3. Green<|im_end|>"
+    bad_response = "</think>\n\nColors are red, blue, and green.<|im_end|>"
     good_tokens = tokenizer.encode(good_response)
     bad_tokens = tokenizer.encode(bad_response)
 
@@ -490,25 +497,33 @@ async def _(
     EVAL_PROBLEMS,
     FORMAT_CHECKERS,
     MAX_TOKENS,
+    decoded_reply,
     get_text_content,
+    parse_reply,
     renderer,
     tinker,
+    tinker_messages_to_message_list,
+    tml_tinker,
     training_client,
 ):
     eval_client = await training_client.save_weights_and_get_sampling_client()
 
     for prompt_text, format_type in EVAL_PROBLEMS:
         messages = [{"role": "user", "content": prompt_text}]
-        model_input = renderer.build_generation_prompt(messages)
+        _spans, parser = renderer.render_for_completion(tinker_messages_to_message_list(messages))
+        model_input = tml_tinker.token_spans_to_tinker_model_input(_spans)
         result = await eval_client.sample(
             prompt=model_input,
             num_samples=1,
             sampling_params=tinker.SamplingParams(
-                max_tokens=MAX_TOKENS, temperature=0.5, stop=renderer.get_stop_sequences()
+                max_tokens=MAX_TOKENS, temperature=0.5, stop=renderer.stop()
             ),
         )
 
-        parsed_msg, _ = renderer.parse_response(result.sequences[0].tokens)
+        try:
+            parsed_msg = parse_reply(parser, result.sequences[0].tokens)
+        except ValueError:
+            parsed_msg = decoded_reply(renderer, result.sequences[0].tokens)
         content = get_text_content(parsed_msg)
         checker = FORMAT_CHECKERS[format_type]
         passed = checker(content)

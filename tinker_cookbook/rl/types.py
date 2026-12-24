@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, TypeAlias
 
 import chz
 import tinker
+from tml_renderers.renderer import Renderer
 from typing_extensions import TypedDict
 
 from tinker_cookbook.completers import StopCondition, TokenCompleter, TokensWithLogprobs
@@ -217,8 +218,8 @@ class Env(ABC):
 
             async def initial_observation(self):
                 messages = [{"role": "user", "content": self.question}]
-                model_input, _ = self.renderer.build_generation_prompt(messages)
-                return model_input, self.renderer.get_stop_sequences()
+                spans, _ = self.renderer.render_for_completion(tinker_messages_to_message_list(messages))
+                return tml_tinker.token_spans_to_tinker_model_input(spans), self.renderer.stop()
 
             async def step(self, action, *, extra=None):
                 response = self.renderer.tokenizer.decode(action)
@@ -411,7 +412,7 @@ class EnvGroupBuilder(RolloutLoop):
     **Picklability:** Implementations must be pickleable (via standard ``pickle``) to support
     distributed rollout execution where builders are serialized and sent to remote workers.
     Avoid storing live network connections, file handles, or other unpickleable objects as
-    fields. Use ``get_renderer()`` to create Renderers (which are automatically pickle-safe).
+    fields. tml-renderers renderers pickle, so a builder can hold one.
     Store configuration strings (model names, connection params) and construct heavy objects
     in ``make_envs()`` when possible. See ``HarborEnvGroupBuilder`` for a reference
     implementation of the lazy-construction pattern.
@@ -598,26 +599,20 @@ class RLDataset(ABC):
 
 
 @chz.chz
-class RLDatasetBuilder:
+class RLDatasetBuilder(ABC):
     """Abstract builder that constructs training and optional test RL datasets.
 
     Subclasses are ``chz`` dataclasses whose fields capture the configuration
-    needed to build the datasets (e.g., data paths, group sizes, renderer
-    names).  The builder is called once at the start of training.
+    needed to build the datasets (e.g., data paths, group sizes, the
+    renderer).  The builder is called once at the start of training.
 
     Implementations must be decorated with ``@chz.chz`` so they can be
     serialized and configured via the ``chz`` CLI.
     """
 
-    def get_renderer_name(self) -> str | None:
-        """Return the renderer name configured on this builder, if any.
-
-        Defaults to ``self.renderer_name`` when the subclass defines a ``str``
-        attribute with that name, and ``None`` otherwise. Subclasses that store
-        their renderer name under another field may override this method.
-        """
-        renderer_name = getattr(self, "renderer_name", None)
-        return renderer_name if isinstance(renderer_name, str) else None
+    @abstractmethod
+    def get_renderer(self) -> Renderer | None:
+        """The policy renderer that the trainer records with checkpoints, or ``None``."""
 
     @abstractmethod
     async def __call__(self) -> tuple[RLDataset, RLDataset | None]:

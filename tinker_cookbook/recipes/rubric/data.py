@@ -7,10 +7,7 @@ from typing import Any, TypeAlias
 
 import chz
 
-from tinker_cookbook.renderers import (
-    Message,
-    Role,
-)
+from tinker_cookbook.messages import Message, Role
 
 Conversation: TypeAlias = list[Message]
 

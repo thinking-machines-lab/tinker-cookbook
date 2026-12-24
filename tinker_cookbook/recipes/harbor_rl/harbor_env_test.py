@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from tml_renderers import renderers
 
 from tinker_cookbook.recipes.harbor_rl import harbor_env
 from tinker_cookbook.recipes.harbor_rl.harbor_env import (
@@ -33,7 +34,10 @@ HarborGroup = HarborEnvGroupBuilder | HarborRelayGroupBuilder
 
 def _direct_builder(**kwargs: Any) -> RLDatasetBuilder:
     return HarborDatasetBuilder(
-        batch_size=BATCH_SIZE, group_size=GROUP_SIZE, model_name="Qwen/Qwen3.5-4B", **kwargs
+        batch_size=BATCH_SIZE,
+        group_size=GROUP_SIZE,
+        renderer=renderers.Qwen35(),
+        **kwargs,
     )
 
 
@@ -42,6 +46,7 @@ def _relay_builder(**kwargs: Any) -> RLDatasetBuilder:
         batch_size=BATCH_SIZE,
         group_size=GROUP_SIZE,
         model_name="Qwen/Qwen3.5-4B",
+        renderer=renderers.Qwen35(),
         harbor_server_url="http://127.0.0.1:8390",
         **kwargs,
     )

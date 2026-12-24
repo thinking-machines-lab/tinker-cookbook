@@ -371,9 +371,9 @@ async def test_run_eval_without_harbor_runs_each_task_in_its_own_sandbox(
         )
         return Trajectory([turn, graded], final_ob=tinker.ModelInput.empty())
 
-    monkeypatch.setattr(harbor_eval, "get_renderer", Mock())
+    monkeypatch.setattr(harbor_eval, "get_default_renderer", Mock())
     monkeypatch.setattr(harbor_eval, "HarborBashTool", Mock())
-    monkeypatch.setattr(harbor_eval, "_initial_messages", lambda task, renderer, tool: task)
+    monkeypatch.setattr(harbor_eval, "_initial_messages", lambda task, tool: task)
     monkeypatch.setattr(
         harbor_eval,
         "build_agent_tool_env",

@@ -160,7 +160,7 @@ adapter_dir = weights.download(
 
 # Step 2: Merge LoRA into base model
 weights.build_hf_model(
-    base_model="Qwen/Qwen3.5-35B-A3B",
+    base_model="Qwen/Qwen3.6-35B-A3B",
     adapter_path=adapter_dir,
     output_path="./model",
     dtype="bfloat16",
@@ -387,7 +387,7 @@ Built into `rl/train.py` via the test dataset from `RLDatasetBuilder.__call__()`
 from tinker_cookbook.eval.inspect_utils import InspectAPIFromTinkerSampling
 
 evaluator = InspectAPIFromTinkerSampling(
-    task="gsm8k", renderer_name=renderer_name,
+    task="gsm8k", renderer=renderer,
     model_name=model_name, include_reasoning=True,
 )
 ```

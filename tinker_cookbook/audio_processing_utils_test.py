@@ -12,7 +12,7 @@ from tinker_cookbook.audio_processing_utils import (
     audio_file_data_uri,
     audio_part_to_input_audio,
 )
-from tinker_cookbook.renderers import AudioPart
+from tinker_cookbook.messages import AudioPart
 
 
 def test_cookbook_audio_non_wav_requires_complete_metadata() -> None:
@@ -38,7 +38,7 @@ def test_cookbook_audio_metadata_must_be_positive() -> None:
 def test_cookbook_audio_remote_url_is_rejected() -> None:
     part = AudioPart(type="audio", audio="https://example.com/clip.wav")
 
-    with pytest.raises(ValueError, match="does not fetch remote audio URLs"):
+    with pytest.raises(ValueError, match="cannot read a remote audio URL"):
         audio_part_to_input_audio(part)
 
 

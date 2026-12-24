@@ -21,13 +21,13 @@ import datasets
 import pytest
 import tinker
 from safetensors.torch import load_file
+from tml_renderers import renderers
+from tml_renderers.renderer import Renderer
 
-from tinker_cookbook import renderers
 from tinker_cookbook.supervised.data import (
     SupervisedDatasetFromHFDataset,
-    conversation_to_datum,
+    conversation_to_datums,
 )
-from tinker_cookbook.tokenizer_utils import get_tokenizer
 from tinker_cookbook.weights import build_hf_model, build_lora_adapter, download
 
 BATCH_SIZE = 4
@@ -35,31 +35,28 @@ MAX_LENGTH = 512
 LORA_RANK = 8
 
 
-def _make_sft_dataset(model_name: str, renderer_name: str) -> "SupervisedDatasetFromHFDataset":
-    tokenizer = get_tokenizer(model_name)
-    renderer = renderers.get_renderer(renderer_name, tokenizer)
-
+def _make_sft_dataset(renderer: Renderer) -> "SupervisedDatasetFromHFDataset":
     ds = datasets.load_dataset("allenai/tulu-3-sft-mixture")
     ds = cast(datasets.DatasetDict, ds)
     train_ds = ds["train"].take(BATCH_SIZE)
 
-    def map_fn(row: dict) -> tinker.Datum:
-        return conversation_to_datum(row["messages"], renderer, MAX_LENGTH)
+    def flatmap_fn(row: dict) -> list[tinker.Datum]:
+        return conversation_to_datums(row["messages"], renderer, MAX_LENGTH)
 
-    return SupervisedDatasetFromHFDataset(train_ds, batch_size=BATCH_SIZE, map_fn=map_fn)
+    return SupervisedDatasetFromHFDataset(train_ds, batch_size=BATCH_SIZE, flatmap_fn=flatmap_fn)
 
 
 def _train_one_step_and_save(
     *,
     model_name: str,
-    renderer_name: str,
+    renderer: Renderer,
     train_attn: bool = True,
     train_mlp: bool = True,
     train_unembed: bool = True,
     checkpoint_name: str,
 ) -> str:
     """Train 1 step with the given LoRA flags and return the tinker:// path."""
-    sft_dataset = _make_sft_dataset(model_name, renderer_name)
+    sft_dataset = _make_sft_dataset(renderer)
 
     async def _run() -> str:
         sc = tinker.ServiceClient()
@@ -163,7 +160,7 @@ def _assert_full_merge(adapter_dir: Path, model_name: str, output_dir: Path) -> 
 # -------------------------------------------------------------------------
 
 _DENSE_MODEL = "Qwen/Qwen3-8B"
-_DENSE_RENDERER = "qwen3"
+_DENSE_RENDERER = renderers.Qwen3()
 
 
 @pytest.mark.integration
@@ -175,7 +172,7 @@ class TestPartialLoraDense:
         """train_attn=True, train_mlp=False, train_unembed=False."""
         tinker_path = _train_one_step_and_save(
             model_name=_DENSE_MODEL,
-            renderer_name=_DENSE_RENDERER,
+            renderer=_DENSE_RENDERER,
             train_attn=True,
             train_mlp=False,
             train_unembed=False,
@@ -194,7 +191,7 @@ class TestPartialLoraDense:
         """train_attn=False, train_mlp=True, train_unembed=False."""
         tinker_path = _train_one_step_and_save(
             model_name=_DENSE_MODEL,
-            renderer_name=_DENSE_RENDERER,
+            renderer=_DENSE_RENDERER,
             train_attn=False,
             train_mlp=True,
             train_unembed=False,
@@ -215,7 +212,7 @@ class TestPartialLoraDense:
 # -------------------------------------------------------------------------
 
 _QWEN35_MODEL = "Qwen/Qwen3.5-4B"
-_QWEN35_RENDERER = "qwen3_5"
+_QWEN35_RENDERER = renderers.Qwen35()
 
 
 @pytest.mark.integration
@@ -231,7 +228,7 @@ class TestPartialLoraQwen35:
         """train_attn=True, train_mlp=False, train_unembed=False on Qwen3.5."""
         tinker_path = _train_one_step_and_save(
             model_name=_QWEN35_MODEL,
-            renderer_name=_QWEN35_RENDERER,
+            renderer=_QWEN35_RENDERER,
             train_attn=True,
             train_mlp=False,
             train_unembed=False,
@@ -250,7 +247,7 @@ class TestPartialLoraQwen35:
         """train_attn=False, train_mlp=True, train_unembed=False on Qwen3.5."""
         tinker_path = _train_one_step_and_save(
             model_name=_QWEN35_MODEL,
-            renderer_name=_QWEN35_RENDERER,
+            renderer=_QWEN35_RENDERER,
             train_attn=False,
             train_mlp=True,
             train_unembed=False,
@@ -271,7 +268,7 @@ class TestPartialLoraQwen35:
 # -------------------------------------------------------------------------
 
 _MOE_MODEL = "Qwen/Qwen3.6-35B-A3B"
-_MOE_RENDERER = "qwen3_5"
+_MOE_RENDERER = renderers.Qwen36()
 
 
 @pytest.mark.integration
@@ -283,7 +280,7 @@ class TestPartialLoraMoE:
         """train_attn=True, train_mlp=False, train_unembed=False on MoE."""
         tinker_path = _train_one_step_and_save(
             model_name=_MOE_MODEL,
-            renderer_name=_MOE_RENDERER,
+            renderer=_MOE_RENDERER,
             train_attn=True,
             train_mlp=False,
             train_unembed=False,
@@ -302,7 +299,7 @@ class TestPartialLoraMoE:
         """train_attn=False, train_mlp=True, train_unembed=False on MoE."""
         tinker_path = _train_one_step_and_save(
             model_name=_MOE_MODEL,
-            renderer_name=_MOE_RENDERER,
+            renderer=_MOE_RENDERER,
             train_attn=False,
             train_mlp=True,
             train_unembed=False,

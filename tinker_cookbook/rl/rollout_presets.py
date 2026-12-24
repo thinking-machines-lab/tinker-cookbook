@@ -156,8 +156,8 @@ def default_rollout_config_for_model(model_name: str) -> RolloutConfig:
 
     ``thinkingmachines/Inkling`` models (including their ``:peft:``
     long-context variants, but not the base model) default to :func:`agentic` — they are tool-use
-    models and their recommended renderer (``tml_v0``) is built for
-    multi-turn agents.  The base model ``thinkingmachines/Inkling-2-Mini-Base``
+    models and their default renderers (``renderers.Inkling``, ``renderers.Inkling2``) are built
+    for multi-turn agents.  The base model ``thinkingmachines/Inkling-2-Mini-Base``
     and every other model default to :func:`simple`.
 
     Pass an explicit ``rollout_config`` (e.g. ``simple()``) anywhere a

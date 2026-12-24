@@ -1,55 +1,56 @@
 ---
-title: RL renderer resolution
+title: Renderer resolution
 tags: [architecture, rl, renderers]
 ---
 
-# RL renderer resolution
+# Renderer resolution
 
-How the RL training loop ([`tinker_cookbook/rl/train.py`](../../../tinker_cookbook/rl/train.py))
-resolves `renderer_name` across `Config` and
-[`RLDatasetBuilder`](../../../tinker_cookbook/rl/types.py) for run metadata, model-renderer
-compatibility warnings, and checkpoint validation.
+The recipe's `main` picks one `tml_renderers` `Renderer` and passes it to the dataset
+builder, for example as `ChatDatasetBuilderCommonConfig.renderer`. The builder renders the
+data with it, and the training loops in
+[`rl/train.py`](../../../tinker_cookbook/rl/train.py) and
+[`supervised/train.py`](../../../tinker_cookbook/supervised/train.py) record it with
+checkpoints. The trainer `Config` has no renderer field, so the recorded renderer is always
+the one that rendered the data.
 
-## Why `renderer_name` lives on `RLDatasetBuilder`
+## How a recipe picks the renderer
 
-Dataset builders own environment construction and prompt rendering, so most RL recipes and
-external builders carry their renderer configuration as a pickleable string on the
-`RLDatasetBuilder` subclass (typically `renderer_name: str | None`). Keeping that
-configuration on the builder rather than moving it solely onto `rl.train.Config` preserves
-the existing `RLDatasetBuilder` contract and accommodates builders whose rendering setup
-does not map to a single standard field, such as
-[`PairwisePreferenceRLDatasetBuilder`](../../../tinker_cookbook/rl/preference_envs.py)
-(`policy_renderer_name`) or
-[`InterleavedRLDatasetBuilder`](../../../tinker_cookbook/rl/interleaved.py) (which blends
-multiple source builders).
+The first of these that applies:
 
-## How `RLDatasetBuilder.get_renderer_name()` works
+1. `renderer=` on the command line, for example
+   `renderer=tml_renderers.renderers:Qwen35.disable_thinking`.
+2. The recipe's own default, for example `renderers.Qwen35.disable_thinking()`.
+3. `model_info.get_default_renderer(model_name)`.
 
-[`RLDatasetBuilder.get_renderer_name()`](../../../tinker_cookbook/rl/types.py) returns
-`self.renderer_name` when the subclass defines a `str` attribute with that name, and
-`None` otherwise. Using a method rather than adding a `renderer_name` field to the
-`@chz.chz` base class avoids field-ordering and default conflicts on existing subclasses
-and avoids exposing an unused CLI field on builders that do not configure a renderer.
-Subclasses with non-standard or aggregated renderers override `get_renderer_name()`:
+A recipe or eval that loads a checkpoint calls `checkpoint_utils.resolve_renderer`
+([`checkpoint_utils.py`](../../../tinker_cookbook/checkpoint_utils.py)):
 
-- `PairwisePreferenceRLDatasetBuilder` returns `self.policy_renderer_name`.
-- `InterleavedRLDatasetBuilder` returns the shared renderer name when all source builders
-  agree, and `None` otherwise.
+1. `renderer`, when it is not `None`.
+2. The renderer stored with the checkpoint. It raises `ConfigurationError` when that
+   renderer's tokenizer is not the model's tokenizer.
+3. `model_info.get_default_renderer(model_name)`.
 
-## Resolution and conflict checking in `Config.effective_renderer_name()`
+## What the trainer records
 
-The RL training loop resolves `renderer_name = config.effective_renderer_name()` during
-startup validation in `main()` before setting up logging or creating a training client,
-and passes the resolved value to `add_renderer_name_to_user_metadata()`,
-`warn_if_renderer_not_recommended()`, and `check_renderer_name_for_checkpoint_async()`:
+At startup, each trainer calls `add_renderer_to_user_metadata`. It stores
+`renderer.to_config()` as JSON under the `renderer_config` key of the run's
+`user_metadata`. The renderer comes from the builder's `get_renderer()`:
 
-- When `Config.renderer_name` is `None`, the training loop falls back to
-  `config.dataset_builder.get_renderer_name()` so recipes do not have to duplicate the
-  renderer name on both objects.
-- When both `Config.renderer_name` and `dataset_builder.get_renderer_name()` are set to
-  different values, `effective_renderer_name()` raises `ConfigurationError` naming both
-  values, preventing silent drift between the renderer recorded in checkpoint metadata and
-  the renderer the dataset builder actually uses.
-- When neither specifies a renderer, `effective_renderer_name()` returns `None` and the
-  metadata, warning, and checkpoint-check consumers remain no-ops rather than guessing a
-  default that could conflict with a custom renderer.
+| Builder | `get_renderer()` returns |
+|---|---|
+| `ChatDatasetBuilder` | `common_config.renderer` |
+| `PairwisePreferenceRLDatasetBuilder` | `policy_renderer` |
+| `InterleavedRLDatasetBuilder` | the renderer that all sources share, else `None` |
+| A builder with no renderer | `None`, and the trainer stores nothing |
+
+`get_renderer()` is abstract on `SupervisedDatasetBuilder` and `RLDatasetBuilder`. A custom
+builder must override it. It returns `None` when the builder has no single renderer.
+
+On a resume, and with `load_checkpoint_path`, the trainer calls
+`check_renderer_for_checkpoint` (or its async form). It logs a warning when the stored
+renderer is not equal to the builder's renderer. It does not raise.
+
+A checkpoint from before renderer configs stores only a renderer name. `resolve_renderer`
+raises `ConfigurationError`, and `get_renderer_from_checkpoint` returns `None`. To load
+such a checkpoint, pass `renderer=`. If you do not know which renderer the checkpoint used,
+pass `model_info.get_default_renderer(model_name)`.

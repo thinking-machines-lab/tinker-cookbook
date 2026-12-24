@@ -32,14 +32,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from tml_renderers.renderer import Renderer
+
 from tinker_cookbook.completers import TinkerMessageCompleter
 from tinker_cookbook.eval.benchmarks._common import (
     make_example_id,
 )
 from tinker_cookbook.eval.benchmarks._types import BenchmarkBuilder, BenchmarkConfig
-from tinker_cookbook.renderers import Message
-from tinker_cookbook.renderers.base import (
-    Renderer,
+from tinker_cookbook.messages import (
+    Message,
     ToolCall,
     ToolSpec,
     format_content_as_string,
@@ -47,6 +48,7 @@ from tinker_cookbook.renderers.base import (
 )
 from tinker_cookbook.rl.message_env import EnvFromMessageEnv, MessageEnv, MessageStepResult
 from tinker_cookbook.rl.types import Env
+from tinker_cookbook.third_party.tml_renderers_compat import conversation_prefix_with_tools
 from tinker_cookbook.tool_use.tools import simple_tool_result
 from tinker_cookbook.tool_use.types import ToolInput, ToolResult
 
@@ -754,7 +756,7 @@ class _Tau2BenchEnvFactory(Env):
         )
 
         # Build initial messages with tool specs in renderer's native format
-        initial_messages = self.renderer.create_conversation_prefix_with_tools(
+        initial_messages = conversation_prefix_with_tools(
             tools=tool_specs,
             system_prompt=self.system_prompt,
         )

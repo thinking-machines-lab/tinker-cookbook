@@ -5,7 +5,7 @@ import asyncio
 import inspect
 from concurrent.futures import Future
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 import pytest
 import tinker
@@ -17,8 +17,15 @@ from tinker.types import (
     SampledSequence,
     SampleResponse,
 )
+from tml_renderers import renderers
 
-from tinker_cookbook.completers import TinkerTokenCompleter, TokenCompleter, TokensWithLogprobs
+from tinker_cookbook.completers import (
+    TinkerMessageCompleter,
+    TinkerTokenCompleter,
+    TokenCompleter,
+    TokensWithLogprobs,
+)
+from tinker_cookbook.messages import Message, get_text_content
 from tinker_cookbook.rl.data_processing import assemble_training_data
 from tinker_cookbook.rl.metric_util import compute_trajectory_metrics
 from tinker_cookbook.rl.train import rollout_usage
@@ -293,3 +300,45 @@ class TestTokensWithLogprobsFromSampleResponse:
             PromptProvenanceSpan(sequence_id="seq-turn-2", offset=6, length=2),
             SampledProvenanceSpan(sequence_id="seq-turn-2", offset=0, length=3),
         ]
+
+
+class _ReplyClient:
+    """Stub sampling client that returns one fixed reply."""
+
+    def __init__(self, tokens: list[int], stop_reason: str) -> None:
+        self.reply = _FakeSequence(
+            tokens=tokens, logprobs=[0.0] * len(tokens), stop_reason=stop_reason
+        )
+
+    def sample(
+        self, prompt: tinker.ModelInput, num_samples: int, sampling_params: tinker.SamplingParams
+    ) -> AwaitableConcurrentFuture[_FakeSampleResult]:
+        future: Future[_FakeSampleResult] = Future()
+        future.set_result(_FakeSampleResult(sequences=[self.reply]))
+        return AwaitableConcurrentFuture(future)
+
+
+# A finished reply parses into its text part; a cut-off reply is the decoded tokens.
+@pytest.mark.parametrize(
+    ("stop_reason", "content"), [("stop", "[4"), ("length", "ok\n</think>\n\n[4")]
+)
+def test_message_completer_reads_a_reply_ended_by_its_own_stop(stop_reason: str, content: str):
+    renderer = renderers.Qwen35()
+    user: Message = {"role": "user", "content": "Your move?"}
+    # The caller's stop ends the reply before the renderer's end token.
+    tokenizer = renderer.tokenizer
+    reply = [
+        *tokenizer.encode_ordinary("ok\n"),
+        tokenizer.encode_special("</think>"),
+        *tokenizer.encode_ordinary("\n\n[4"),
+    ]
+    completer = TinkerMessageCompleter(
+        cast(tinker.SamplingClient, _ReplyClient(reply, stop_reason)),
+        renderer,
+        max_tokens=8,
+        stop_condition=["]"],
+    )
+
+    message = asyncio.run(completer([user]))
+
+    assert get_text_content(message) == content

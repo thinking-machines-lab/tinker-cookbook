@@ -11,13 +11,13 @@ from tinker_cookbook.renderers import (
     ThinkingPart,
     ToolCall,
 )
+from tinker_cookbook.renderers._legacy import get_tokenizer
 from tinker_cookbook.renderers.base import ensure_list
 from tinker_cookbook.renderers.deepseek_v3 import (
     DeepSeekV3DisableThinkingRenderer,
     DeepSeekV3ThinkingRenderer,
 )
 from tinker_cookbook.renderers.testing_utils import skip_deepseek_tokenizer_bug
-from tinker_cookbook.tokenizer_utils import get_tokenizer
 
 pytestmark = skip_deepseek_tokenizer_bug
 

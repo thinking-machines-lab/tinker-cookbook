@@ -5,12 +5,16 @@ from typing import Any
 
 import pytest
 
+from tinker_cookbook.messages import Message, UnparsedToolCall
+from tinker_cookbook.parsing import ParseTermination
 from tinker_cookbook.rl.rollout_limits import (
     DEFAULT_LIMIT_STOP_REASONS,
     DEFAULT_RETRY_MESSAGE_TEMPLATE,
     ParseErrorPolicy,
+    ParseFailureKind,
     RolloutLimits,
     TerminationRewardPolicy,
+    classify_parse_failure,
 )
 
 _INT_FIELDS = [
@@ -171,3 +175,31 @@ class TestTerminationRewardPolicy:
         )
         restored = pickle.loads(pickle.dumps(policy))
         assert restored == policy
+
+
+_CLEAN: Message = {"role": "assistant", "content": "ok"}
+_BROKEN_CALL: Message = {
+    "role": "assistant",
+    "content": "ok",
+    "unparsed_tool_calls": [UnparsedToolCall(raw_text="{", error="bad json")],
+}
+
+
+@pytest.mark.parametrize(
+    ("message", "termination", "kind"),
+    [
+        (_CLEAN, ParseTermination.STOP_SEQUENCE, None),
+        (_BROKEN_CALL, ParseTermination.STOP_SEQUENCE, ParseFailureKind.CONTENT),
+        (_CLEAN, ParseTermination.MALFORMED, ParseFailureKind.STRUCTURAL),
+        (_BROKEN_CALL, ParseTermination.MALFORMED, ParseFailureKind.STRUCTURAL),
+    ],
+    ids=["clean", "content", "structural", "structural_wins"],
+)
+def test_classify_parse_failure(
+    message: Message, termination: ParseTermination, kind: ParseFailureKind | None
+):
+    result = classify_parse_failure(message, termination)
+
+    assert (result[0] if result else None) == kind
+    if kind == ParseFailureKind.CONTENT:
+        assert result == (ParseFailureKind.CONTENT, "bad json")

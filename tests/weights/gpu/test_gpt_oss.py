@@ -10,6 +10,7 @@ import json
 
 import pytest
 import torch
+from tml_renderers import renderers
 
 from tests.weights.gpu.conftest import (
     LORA_RANK,
@@ -21,7 +22,7 @@ from tests.weights.gpu.conftest import (
 from tinker_cookbook.weights import build_hf_model, build_lora_adapter
 
 MODEL = "openai/gpt-oss-20b"
-RENDERER = "gpt_oss_no_sysprompt"
+RENDERER = renderers.GptOss.medium()
 
 
 @pytest.fixture(scope="module")

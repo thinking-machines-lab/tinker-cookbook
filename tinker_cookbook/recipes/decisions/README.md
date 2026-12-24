@@ -14,19 +14,19 @@ A decision model may be a good fit if:
 import asyncio
 
 import tinker
-from tinker_cookbook import model_info, renderers
-from tinker_cookbook.recipes.decisions import Decision, DecisionRenderer, sample_decision
-from tinker_cookbook.tokenizer_utils import get_tokenizer
+from tinker_cookbook.recipes.decisions import (
+    Decision,
+    DecisionRenderer,
+    decision_chat_renderer,
+    sample_decision,
+)
 
 MODEL = "thinkingmachines/Inkling-Small"
 
 
 async def main() -> None:
     sampling_client = await tinker.ServiceClient().create_sampling_client(base_model=MODEL)
-    renderer = renderers.get_renderer(
-        model_info.get_recommended_renderer_name(MODEL), get_tokenizer(MODEL)
-    )
-    decision_renderer = DecisionRenderer(renderer)
+    decision_renderer = DecisionRenderer(decision_chat_renderer(MODEL))
 
     decision = Decision(
         "A user asked: How do I build a decision model with Tinker Cookbook?\n\n"
@@ -144,10 +144,9 @@ class YesNoChoiceRenderer(ChoiceRenderer):
 
     def render_choices(self, labels: Sequence[str]) -> ChoiceRendering:
         reply_tokens = {
-            label: self.tokenizer.encode(REPLIES[label], add_special_tokens=False)
-            for label in labels
+            label: self.tokenizer.encode_ordinary(REPLIES[label]) for label in labels
         }
-        format_tokens = self.tokenizer.encode(ANSWER_FORMAT, add_special_tokens=False)
+        format_tokens = self.tokenizer.encode_ordinary(ANSWER_FORMAT)
         return ChoiceRendering(
             # the format to show the model
             answer_tokens=format_tokens,

@@ -7,10 +7,10 @@ from typing import Any, cast
 import pytest
 
 from tinker_cookbook.renderers import Message, TextPart, ThinkingPart, ToolCall, get_renderer
+from tinker_cookbook.renderers._legacy import SupportsTmlTokenizer, get_tokenizer
 from tinker_cookbook.renderers.base import ParseTermination
 from tinker_cookbook.renderers.qwen4 import Qwen4Renderer
 from tinker_cookbook.third_party.tml_renderers_compat import tinker_messages_to_message_list
-from tinker_cookbook.tokenizer_utils import SupportsTmlTokenizer, get_tokenizer
 
 MODEL = "Qwen/Qwen4-35B-A3B"
 

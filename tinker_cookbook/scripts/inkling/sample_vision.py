@@ -17,17 +17,19 @@ import asyncio
 import base64
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from importlib import import_module
 from pathlib import Path
 from typing import Literal, TypedDict, cast
 
 import chz
 import tinker
 from PIL import Image
+from tml_renderers import chat
+from tml_renderers import tinker as tml_tinker
 
 from tinker_cookbook import model_info
-from tinker_cookbook.renderers import Message, get_renderer, get_text_content
-from tinker_cookbook.tokenizer_utils import get_tokenizer
+from tinker_cookbook.messages import get_text_content
+from tinker_cookbook.model_info import get_default_renderer
+from tinker_cookbook.parsing import ParseTermination, decoded_reply, finished_parts, parse_reply
 
 _DATASET_ID = "dpdl-benchmark/caltech101"
 _SAMPLE_LABEL = "stop_sign"
@@ -97,56 +99,46 @@ def _data_uri(image: ImageInput) -> str:
     return f"data:{mime};base64," + base64.b64encode(image.path.read_bytes()).decode("ascii")
 
 
-def _build_openai_messages(image: ImageInput, prompt: str) -> list[Message]:
-    chat = import_module("tml_renderers.chat")
-    # tml-renderers 0.2.1 and earlier have no from_openai_chat_dicts. There, pass
-    # openai_messages_to_tinker(<these dicts>) to the renderer instead.
-    return cast(
-        list[Message],
-        chat.OpenAIMessage.from_openai_chat_dicts(
-            [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": prompt},
-                        {
-                            "type": "image_url",
-                            "image_url": {
-                                "url": _data_uri(image),
-                            },
+def _build_openai_messages(image: ImageInput, prompt: str) -> list[chat.OpenAIMessage]:
+    return chat.OpenAIMessage.from_openai_chat_dicts(
+        [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": _data_uri(image),
                         },
-                    ],
-                }
-            ]
-        ),
+                    },
+                ],
+            }
+        ]
     )
 
 
-def _build_chat_messages(image: ImageInput, prompt: str) -> list[Message]:
-    chat = import_module("tml_renderers.chat")
+def _build_chat_messages(image: ImageInput, prompt: str) -> chat.MessageList:
     user = chat.Author(chat.AuthorKind.User)
-    return cast(
-        list[Message],
-        chat.MessageList(
-            [
-                chat.Message(content=chat.Text(prompt), author=user),
-                chat.Message(
-                    content=chat.ImagePointer(
-                        location=_data_uri(image),
-                        format=(
-                            chat.ImageFormat.Png if image.format == "PNG" else chat.ImageFormat.Jpeg
-                        ),
-                        width=image.width,
-                        height=image.height,
+    return chat.MessageList(
+        [
+            chat.Message(content=chat.Text(prompt), author=user),
+            chat.Message(
+                content=chat.ImagePointer(
+                    location=_data_uri(image),
+                    format=(
+                        chat.ImageFormat.Png if image.format == "PNG" else chat.ImageFormat.Jpeg
                     ),
-                    author=user,
+                    width=image.width,
+                    height=image.height,
                 ),
-            ]
-        ),
+                author=user,
+            ),
+        ]
     )
 
 
-MessageBuilder = Callable[[ImageInput, str], list[Message]]
+MessageBuilder = Callable[[ImageInput, str], list[chat.OpenAIMessage] | chat.MessageList]
 _MESSAGE_BUILDERS: dict[MessageFormat, MessageBuilder] = {
     "openai": _build_openai_messages,
     "chat": _build_chat_messages,
@@ -180,11 +172,9 @@ async def async_main(cfg: Config) -> None:
     image = _resolve_image_input(cfg.image_path)
     messages = _MESSAGE_BUILDERS[cfg.message_format](image, cfg.prompt)
 
-    renderer = get_renderer(
-        model_info.get_recommended_renderer_name(cfg.model_name),
-        get_tokenizer(cfg.model_name),
-    )
-    prompt = renderer.build_generation_prompt(messages)
+    renderer = get_default_renderer(cfg.model_name)
+    spans, parser = renderer.render_for_completion(messages)
+    prompt = tml_tinker.token_spans_to_tinker_model_input(spans)
 
     service_client = tinker.ServiceClient(base_url=cfg.base_url)
     sampling_client = await service_client.create_sampling_client(base_model=cfg.model_name)
@@ -194,10 +184,18 @@ async def async_main(cfg: Config) -> None:
         sampling_params=tinker.SamplingParams(
             max_tokens=cfg.max_tokens,
             temperature=cfg.temperature,
-            stop=renderer.get_stop_sequences(),
+            stop=renderer.stop(),
         ),
     )
-    message, termination = renderer.parse_response(response.sequences[0].tokens)
+    tokens = response.sequences[0].tokens
+    try:
+        message, termination = parse_reply(parser, tokens), ParseTermination.STOP_SEQUENCE
+    except ValueError as e:
+        partial = finished_parts(renderer, tokens, e)
+        if partial is not None:
+            message, termination = partial, ParseTermination.STOP_SEQUENCE
+        else:
+            message, termination = decoded_reply(renderer, tokens), ParseTermination.MALFORMED
 
     if image.is_reference:
         print(f"Reference:  {_REFERENCE_ANSWER}")

@@ -7,8 +7,9 @@ from typing import Any, Literal, cast
 
 import chz
 from datasets import Dataset, concatenate_datasets, load_dataset
+from tml_renderers.renderer import Renderer
 
-from tinker_cookbook import model_info, tokenizer_utils
+from tinker_cookbook.messages import Message
 from tinker_cookbook.recipes.code_rl.code_grading import taco_to_lcb_format
 from tinker_cookbook.recipes.code_rl.deepcoder_tool import (
     DeepcoderReward,
@@ -16,11 +17,10 @@ from tinker_cookbook.recipes.code_rl.deepcoder_tool import (
     DeepcoderTool,
 )
 from tinker_cookbook.recipes.code_rl.lcb_utils import fetch_live_code_bench_system_prompt
-from tinker_cookbook.renderers import get_renderer
-from tinker_cookbook.renderers.base import Message, Renderer
 from tinker_cookbook.rl.rollout_strategy import FailFast, RetryOnFailure, RolloutStrategy
 from tinker_cookbook.rl.types import Env, EnvGroupBuilder, RLDataset, RLDatasetBuilder
 from tinker_cookbook.sandbox import SandboxBackend
+from tinker_cookbook.third_party.tml_renderers_compat import conversation_prefix_with_tools
 from tinker_cookbook.tool_use import build_agent_tool_env
 
 logger = logging.getLogger(__name__)
@@ -154,17 +154,15 @@ def load_deepcoder_tasks(
 
 def _initial_messages(
     task: DeepcoderTask,
-    renderer: Renderer,
     code_tool: DeepcoderTool,
 ) -> list[Message]:
     """Build initial messages with tool schemas and task problem.
 
     Note: task.problem already contains the full LCB system prompt (via _build_question),
-    including starter code if present. The renderer adds tool-specific formatting
-    automatically via create_conversation_prefix_with_tools().
+    including starter code if present.
     """
     tool_schemas = [code_tool.check_solution.to_spec()]
-    prefix = renderer.create_conversation_prefix_with_tools(tools=tool_schemas)
+    prefix = conversation_prefix_with_tools(tools=tool_schemas)
     return prefix + [{"role": "user", "content": task.problem}]
 
 
@@ -173,8 +171,7 @@ class DeepcoderEnvGroupBuilder(EnvGroupBuilder):
     """EnvGroupBuilder that creates code environments with shared sandbox backend."""
 
     task: DeepcoderTask
-    model_name: str
-    renderer_name: str | None
+    renderer: Renderer
     max_turns: int
     group_size: int
     sandbox_backend: SandboxBackend | None
@@ -193,21 +190,14 @@ class DeepcoderEnvGroupBuilder(EnvGroupBuilder):
         return RetryOnFailure(max_retries=self.rollout_max_retries)
 
     async def make_envs(self) -> Sequence[Env]:
-        # Renderer is stateless, share across all envs in group
-        tokenizer = tokenizer_utils.get_tokenizer(self.model_name)
-        renderer_name = self.renderer_name or model_info.get_recommended_renderer_name(
-            self.model_name
-        )
-        renderer = get_renderer(renderer_name, tokenizer)
-
         envs = []
         for _ in range(self.group_size):
             tool = DeepcoderTool(self.task, self.sandbox_backend, self.timeout)
             envs.append(
                 build_agent_tool_env(
-                    renderer=renderer,
+                    renderer=self.renderer,
                     tools=[tool.check_solution],
-                    initial_messages=_initial_messages(self.task, renderer, tool),
+                    initial_messages=_initial_messages(self.task, tool),
                     reward_fn=DeepcoderReward(
                         task=self.task,
                         sandbox_backend=self.sandbox_backend,
@@ -250,10 +240,9 @@ class DeepcoderDataset(RLDataset):
 class DeepcoderDatasetBuilder(RLDatasetBuilder):
     """Build an RL dataset over DeepCoder tasks."""
 
-    model_name_for_tokenizer: str
     batch_size: int
     group_size: int
-    renderer_name: str | None = None
+    renderer: Renderer
     max_turns: int = 2
     format_coef: float = 0.1
     timeout: int = 6
@@ -263,14 +252,16 @@ class DeepcoderDatasetBuilder(RLDatasetBuilder):
     context_overflow_reward: float = -0.1
     rollout_max_retries: int | None = None
 
+    def get_renderer(self) -> Renderer | None:
+        return self.renderer
+
     async def __call__(self) -> tuple[RLDataset, RLDataset | None]:
         # Load train tasks
         train_tasks = load_deepcoder_tasks("train", seed=self.seed)
         train_builders = [
             DeepcoderEnvGroupBuilder(
                 task=task,
-                model_name=self.model_name_for_tokenizer,
-                renderer_name=self.renderer_name,
+                renderer=self.renderer,
                 max_turns=self.max_turns,
                 group_size=self.group_size,
                 sandbox_backend=self.sandbox_backend,
@@ -292,8 +283,7 @@ class DeepcoderDatasetBuilder(RLDatasetBuilder):
         test_builders = [
             DeepcoderEnvGroupBuilder(
                 task=task,
-                model_name=self.model_name_for_tokenizer,
-                renderer_name=self.renderer_name,
+                renderer=self.renderer,
                 max_turns=self.max_turns,
                 group_size=1,  # Single sample per task for evaluation
                 sandbox_backend=self.sandbox_backend,

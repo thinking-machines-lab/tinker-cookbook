@@ -33,11 +33,12 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import tinker
+from tml_renderers.renderer import Renderer
 
 from tinker_cookbook.completers import TokenCompleter, TokensWithLogprobs
 from tinker_cookbook.exceptions import AllTrajectoriesFailedError
-from tinker_cookbook.renderers import Renderer
-from tinker_cookbook.renderers.base import Message, ParseTermination, ToolCall, ToolSpec
+from tinker_cookbook.messages import Message, ToolCall, ToolSpec
+from tinker_cookbook.parsing import ParseTermination
 from tinker_cookbook.rl.rollout_strategy import RetryOnFailure
 from tinker_cookbook.rl.rollouts import (
     _do_group_rollout_and_filter_constant_reward_impl,
@@ -47,6 +48,8 @@ from tinker_cookbook.rl.types import Env, EnvGroupBuilder, StepResult, Trajector
 from tinker_cookbook.tool_use.agent_tool_message_env import build_agent_tool_env
 from tinker_cookbook.tool_use.tools import simple_tool_result
 from tinker_cookbook.tool_use.types import ToolInput, ToolResult
+
+pytestmark = pytest.mark.usefixtures("fake_renderer")
 
 # ---------------------------------------------------------------------------
 # Scripted fakes
@@ -83,7 +86,7 @@ class ScriptedRenderer:
         self.tokens_per_message = tokens_per_message
         self.parse_calls = 0
 
-    def get_stop_sequences(self) -> list[str]:
+    def stop(self) -> list[str]:
         return ["<stop>"]
 
     def build_generation_prompt(self, messages: list[Message], **kwargs: Any) -> tinker.ModelInput:

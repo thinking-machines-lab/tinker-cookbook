@@ -34,11 +34,10 @@ from typing import Annotated, Literal, cast
 
 import chz
 import tinker
+from tml_renderers.renderer import Renderer
 
-from tinker_cookbook import model_info
 from tinker_cookbook.completers import StopCondition
-from tinker_cookbook.renderers import get_renderer
-from tinker_cookbook.renderers.base import Message, Renderer, ToolCall, get_text_content
+from tinker_cookbook.messages import Message, ToolCall, get_text_content
 from tinker_cookbook.rl.message_env import EnvFromMessageEnv
 from tinker_cookbook.rl.types import (
     Action,
@@ -50,7 +49,7 @@ from tinker_cookbook.rl.types import (
     RLDatasetBuilder,
     StepResult,
 )
-from tinker_cookbook.tokenizer_utils import get_tokenizer
+from tinker_cookbook.third_party.tml_renderers_compat import conversation_prefix_with_tools
 from tinker_cookbook.tool_use import (
     AgentToolMessageEnv,
     ToolResult,
@@ -119,9 +118,6 @@ _HIDDEN_NUM_PAGES_SEED = 0
 _EXAMPLE_WORD = "light"
 _REJECTED_CALL_MESSAGE = "Only one tool call per response is allowed; this call was not executed."
 _REJECTED_CALL_CONTENT = error_tool_result(_REJECTED_CALL_MESSAGE).messages[0]["content"]
-# Occasional turns fail to extend when the renderer re-renders a sampled turn slightly
-# differently; only warn when most turns of a reasonably long episode fail.
-_MIN_TURNS_FOR_EXTENSION_WARNING = 5
 
 
 def count_word(text: str, word: str) -> int:
@@ -416,22 +412,12 @@ class CountingReward:
         }
 
 
-@functools.cache
-def _warn_turns_not_extending() -> None:
-    logger.warning(
-        "Most turns of an episode did not extend the previous observation and action, so "
-        "those turns train as separate sequences with the full context so far. The renderer "
-        "likely rewrites history, e.g. strips earlier reasoning; for Qwen3.5 and Qwen3.6, "
-        "use renderer_name=qwen3_5_disable_thinking, or qwen3_5_preserve_thinking to keep "
-        "reasoning."
-    )
-
-
 class ExtensionCheckedEnv(EnvFromMessageEnv):
     """Logs how often a turn's next observation extends the previous observation and action.
 
-    Consecutive turns merge into one training sequence only when this holds, so a low
-    rate means each turn trains separately.
+    Consecutive turns merge into one training sequence only when this holds.
+    EnvFromMessageEnv extends the prompt with bridge_to_next_turn while the env keeps its
+    history. A rate below 1.0 means the env rewrote its history.
     """
 
     _last_observation: list[int]
@@ -458,8 +444,6 @@ class ExtensionCheckedEnv(EnvFromMessageEnv):
         elif self._turns_checked:
             rate = self._turns_extended / self._turns_checked
             result = dataclasses.replace(result, metrics={**result.metrics, "extension_rate": rate})
-            if self._turns_checked >= _MIN_TURNS_FOR_EXTENSION_WARNING and rate < 0.5:
-                _warn_turns_not_extending()
         return result
 
 
@@ -472,7 +456,7 @@ def build_env(
 ) -> EnvFromMessageEnv:
     state = EpisodeState()
     reader = PageReader(problem.pages, state)
-    initial_messages = renderer.create_conversation_prefix_with_tools(
+    initial_messages = conversation_prefix_with_tools(
         tools=[reader.read_page.to_spec()], system_prompt=SYSTEM_PROMPT
     ) + [{"role": "user", "content": problem.prompt}]
     message_env = OneToolCallPerTurnEnv(
@@ -495,18 +479,16 @@ def build_env(
 class CountingEnvGroupBuilder(EnvGroupBuilder):
     problem: CountingProblem
     task: CountingTaskConfig
-    model_name_for_tokenizer: str
-    renderer_name: str
+    renderer: Renderer
     group_size: int
     max_trajectory_tokens: int | None
     max_generation_tokens: int | None
 
     async def make_envs(self) -> Sequence[Env]:
-        renderer = get_renderer(self.renderer_name, get_tokenizer(self.model_name_for_tokenizer))
         return [
             build_env(
                 self.problem,
-                renderer,
+                self.renderer,
                 self.task,
                 max_trajectory_tokens=self.max_trajectory_tokens,
                 max_generation_tokens=self.max_generation_tokens,
@@ -550,23 +532,21 @@ class CountingDataset(RLDataset):
 class CountingDatasetBuilder(RLDatasetBuilder):
     batch_size: int
     group_size: int
-    model_name_for_tokenizer: str
-    renderer_name: str | None = None
+    renderer: Renderer
     task: CountingTaskConfig = chz.field(default_factory=CountingTaskConfig)
     n_batches: int = 1000
     seed: int = 0
     max_trajectory_tokens: int | None = DEFAULT_MAX_TRAJECTORY_TOKENS
     max_generation_tokens: int | None = None
 
+    def get_renderer(self) -> Renderer | None:
+        return self.renderer
+
     async def __call__(self) -> tuple[RLDataset, RLDataset | None]:
-        renderer_name = self.renderer_name or model_info.get_recommended_renderer_name(
-            self.model_name_for_tokenizer
-        )
         make_group_builder = functools.partial(
             CountingEnvGroupBuilder,
             task=self.task,
-            model_name_for_tokenizer=self.model_name_for_tokenizer,
-            renderer_name=renderer_name,
+            renderer=self.renderer,
             group_size=self.group_size,
             max_trajectory_tokens=self.max_trajectory_tokens,
             max_generation_tokens=self.max_generation_tokens,

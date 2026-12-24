@@ -12,7 +12,7 @@ import tinker
 import torch
 import torch.nn.functional as F
 
-from tinker_cookbook import checkpoint_utils, model_info
+from tinker_cookbook import checkpoint_utils
 from tinker_cookbook.eval.evaluators import Evaluator, EvaluatorBuilder
 from tinker_cookbook.supervised.nll_evaluator import SamplerNLLEvaluator
 from tinker_cookbook.supervised.train import run_evals
@@ -42,8 +42,6 @@ class Config:
             optionally test) datasets of chosen/rejected pairs.
         load_checkpoint_path (str | None): Path to a checkpoint to initialize
             weights from.  ``None`` starts from the base model.
-        renderer_name (str | None): Renderer to use for tokenization.  Must
-            match the model family (e.g. ``"llama3"``, ``"qwen3"``).
         learning_rate (float): Peak learning rate.  Recommended starting point
             for DPO is ~1e-5.
         lr_schedule (LRSchedule): Learning-rate schedule type (e.g. ``"linear"``).
@@ -84,7 +82,6 @@ class Config:
         config = Config(
             log_path=cli_utils.runs_path("dpo-run"),
             model_name="Qwen/Qwen3.5-9B",
-            renderer_name="qwen3_5_disable_thinking",
             dataset_builder=my_dpo_dataset_builder,
             dpo_beta=0.1,
             learning_rate=1e-5,
@@ -98,7 +95,6 @@ class Config:
     recipe_name: str
     dataset_builder: ChatDatasetBuilder
     load_checkpoint_path: str | None = None
-    renderer_name: str | None = None
     # dataset_builder optionally returns an evaluator (test set)
 
     # Training parameters
@@ -183,8 +179,8 @@ def create_dpo_clients(
     if resume_info:
         # Resuming interrupted DPO training - load weights + optimizer state
         assert resume_info.state_path is not None
-        checkpoint_utils.check_renderer_name_for_checkpoint(
-            service_client, resume_info.state_path, config.renderer_name
+        checkpoint_utils.check_renderer_for_checkpoint(
+            service_client, resume_info.state_path, config.dataset_builder.get_renderer()
         )
         training_client = service_client.create_training_client_from_state_with_optimizer(
             resume_info.state_path, user_metadata=user_metadata
@@ -193,8 +189,8 @@ def create_dpo_clients(
         return training_client, create_initial_reference_client(config, service_client)
     elif config.load_checkpoint_path:
         # Starting fresh DPO from checkpoint - load weights only (fresh optimizer)
-        checkpoint_utils.check_renderer_name_for_checkpoint(
-            service_client, config.load_checkpoint_path, config.renderer_name
+        checkpoint_utils.check_renderer_for_checkpoint(
+            service_client, config.load_checkpoint_path, config.dataset_builder.get_renderer()
         )
         training_client = service_client.create_training_client_from_state(
             config.load_checkpoint_path, user_metadata=user_metadata
@@ -548,8 +544,9 @@ def main(config: Config):
     user_metadata: dict[str, str] = {}
     if wandb_link := ml_logger.get_logger_url():
         user_metadata["wandb_link"] = wandb_link
-    checkpoint_utils.add_renderer_name_to_user_metadata(user_metadata, config.renderer_name)
-    model_info.warn_if_renderer_not_recommended(config.model_name, config.renderer_name)
+    checkpoint_utils.add_renderer_to_user_metadata(
+        user_metadata, config.dataset_builder.get_renderer()
+    )
     training_client, reference_client = create_dpo_clients(
         config, service_client, resume_info, user_metadata
     )

@@ -59,12 +59,9 @@ class ModelSweepConfig:
     learning_rates: list[float]
     lora_ranks: list[int]
     note: str = ""  # e.g. "MoE", "Dense", etc.
-    renderer_name: str | None = None  # Override default renderer
 
 
-def _cfg(
-    model: str, tier: str, note: str = "", renderer_name: str | None = None
-) -> ModelSweepConfig:
+def _cfg(model: str, tier: str, note: str = "") -> ModelSweepConfig:
     rank_map = {
         "large": RANKS_LARGE,
         "medium": RANKS_MEDIUM,
@@ -77,15 +74,11 @@ def _cfg(
         learning_rates=LR_ALL,
         lora_ranks=rank_map[tier],
         note=note,
-        renderer_name=renderer_name,
     )
 
 
 # Models already swept (included for completeness, skipped by default).
 ALREADY_DONE: dict[str, ModelSweepConfig] = {
-    "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16": _cfg(
-        "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16", "medium", "MoE, already swept"
-    ),
     "nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16": _cfg(
         "nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16", "large", "MoE, already swept"
     ),
@@ -95,11 +88,12 @@ ALREADY_DONE: dict[str, ModelSweepConfig] = {
 NEW_MODELS: list[ModelSweepConfig] = [
     # --- Large ---
     _cfg("Qwen/Qwen3.5-397B-A17B", "large", "MoE Hybrid+Vision"),
-    _cfg("deepseek-ai/DeepSeek-V3.1", "large", "MoE Hybrid"),
+    _cfg("deepseek-ai/DeepSeek-V4.1-Flash-1017:peft:262144", "large", "MoE Hybrid"),
     _cfg("moonshotai/Kimi-K2.6", "large", "MoE Reasoning+Vision"),
     # --- Medium ---
     _cfg("Qwen/Qwen3.6-35B-A3B", "medium", "MoE Hybrid+Vision"),
-    _cfg("Qwen/Qwen3.6-27B", "medium", "Dense Hybrid+Vision"),
+    _cfg("Qwen/Qwen3.8-27B", "medium", "Dense Hybrid+Vision"),
+    _cfg("nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16", "medium", "MoE Hybrid"),
     _cfg("openai/gpt-oss-120b", "medium", "MoE Reasoning"),
     # --- Small ---
     _cfg("Qwen/Qwen3.5-9B", "small", "Dense Hybrid+Vision"),
@@ -143,8 +137,6 @@ def build_sweep_command(
     ]
     if skip_existing:
         cmd.append("skip_existing=True")
-    if cfg.renderer_name is not None:
-        cmd.append(f"base.renderer_name={cfg.renderer_name}")
     return cmd
 
 

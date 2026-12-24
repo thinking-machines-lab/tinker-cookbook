@@ -6,10 +6,13 @@ from typing import Any
 
 import chz
 import tinker
+from tml_renderers import renderers
+from tml_renderers import tinker as tml_tinker
+from tml_renderers.renderer import Renderer
 from tqdm.asyncio import tqdm_asyncio
 
-from tinker_cookbook import cli_utils, renderers
-from tinker_cookbook.tokenizer_utils import get_tokenizer
+from tinker_cookbook import cli_utils
+from tinker_cookbook.third_party.tml_renderers_compat import tinker_messages_to_message_list
 from tinker_cookbook.utils.git_rev import recipe_user_metadata
 
 LANGUAGE_CLASSIFICATION_PROMPT = """You are a precise language classifier.
@@ -100,13 +103,12 @@ def setup_clients():
     sampling_client = service_client.create_sampling_client(
         base_model="Qwen/Qwen3.6-35B-A3B"
     ).result()
-    tokenizer = get_tokenizer("Qwen/Qwen3.6-35B-A3B")
-    renderer = renderers.get_renderer("qwen3_5_disable_thinking", tokenizer)
+    renderer = renderers.Qwen36.disable_thinking()
 
-    return sampling_client, tokenizer, renderer
+    return sampling_client, renderer
 
 
-async def create_data_async(config: Config, sampling_client: Any, tokenizer: Any, renderer: Any):
+async def create_data_async(config: Config, sampling_client: Any, renderer: Renderer):
     # read sentences from multilingual.txt file
     with open("tinker_cookbook/example_data/multilingual.txt") as f:
         sentences = f.readlines()
@@ -118,14 +120,15 @@ async def create_data_async(config: Config, sampling_client: Any, tokenizer: Any
         sentence: str,
     ) -> tuple[str, str | None]:
         prompt = LANGUAGE_CLASSIFICATION_PROMPT.format(text=sentence)
-        tokenized_prompt = renderer.build_generation_prompt([{"role": "user", "content": prompt}])
-        params = tinker.SamplingParams(
-            max_tokens=1000, temperature=0.15, stop=renderer.get_stop_sequences()
+        spans, _ = renderer.render_for_completion(
+            tinker_messages_to_message_list([{"role": "user", "content": prompt}])
         )
+        tokenized_prompt = tml_tinker.token_spans_to_tinker_model_input(spans)
+        params = tinker.SamplingParams(max_tokens=1000, temperature=0.15, stop=renderer.stop())
         result = await sampling_client.sample(
             prompt=tokenized_prompt, sampling_params=params, num_samples=1
         )
-        response = tokenizer.decode(result.sequences[0].tokens)
+        response = renderer.tokenizer.decode(result.sequences[0].tokens)
         # parse the final answer from the response using regex for example: Final Answer: xx where xx is two character label for each language and nothing else. xx is one of the following: en, fr, es, hi, ja, ko, ru, ot.
         # the final answer is the xx part
         search_response = re.search(r"Final Answer: (\w+)", response)
@@ -176,11 +179,11 @@ def main(config: Config):
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
     # Setup clients synchronously
-    sampling_client, tokenizer, renderer = setup_clients()
+    sampling_client, renderer = setup_clients()
 
     print("Sampling data")
     # Run async data creation
-    asyncio.run(create_data_async(config, sampling_client, tokenizer, renderer))
+    asyncio.run(create_data_async(config, sampling_client, renderer))
     print(f"Saved data to {config.output_file}")
 
 

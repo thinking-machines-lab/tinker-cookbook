@@ -19,11 +19,11 @@ from __future__ import annotations
 import logging
 
 import tinker
+from tml_renderers.renderer import Renderer
 
 from tinker_cookbook.eval.benchmarks import run_benchmark
 from tinker_cookbook.eval.benchmarks._types import BenchmarkConfig
 from tinker_cookbook.eval.evaluators import SamplingClientEvaluator
-from tinker_cookbook.renderers.base import Renderer
 
 logger = logging.getLogger(__name__)
 

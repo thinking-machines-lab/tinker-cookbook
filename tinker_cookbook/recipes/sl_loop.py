@@ -10,8 +10,12 @@ from collections import deque
 import chz
 import datasets
 import tinker
+from tml_renderers import renderers
+from tml_renderers.renderer import Renderer
 
-from tinker_cookbook import checkpoint_utils, cli_utils, model_info, renderers
+from tinker_cookbook import checkpoint_utils, cli_utils
+from tinker_cookbook.messages import TrainOnWhat
+from tinker_cookbook.model_info import get_default_renderer
 from tinker_cookbook.supervised.common import compute_bpb, compute_mean_nll
 from tinker_cookbook.supervised.data import conversation_to_datums
 from tinker_cookbook.tokenizer_utils import get_tokenizer
@@ -33,7 +37,7 @@ class Config:
     batch_size: int = 128
     learning_rate: float = 1e-4
     max_length: int = 32768
-    train_on_what: renderers.TrainOnWhat = renderers.TrainOnWhat.ALL_ASSISTANT_MESSAGES
+    train_on_what: TrainOnWhat = TrainOnWhat.ALL_ASSISTANT_MESSAGES
     lora_rank: int = 32
     save_every: int = 20  # 0 = disabled
     ttl_seconds: int | None = 604800  # 7 days
@@ -43,6 +47,13 @@ class Config:
     # Display name for the Tinker session; defaults to wandb_name when set, otherwise a
     # default name based on the recipe is used.
     session_name: str | None = None
+
+
+def _renderer(model_name: str) -> Renderer:
+    if model_name.split(":", 1)[0] == DEFAULT_MODEL_NAME:
+        # Teach Mini-Base the Inkling chat format, not its default Inkling2RoleColon format.
+        return renderers.Inkling2()
+    return get_default_renderer(model_name)
 
 
 def main(config: Config):
@@ -57,14 +68,8 @@ def main(config: Config):
 
     # Get tokenizer and renderer
     tokenizer = get_tokenizer(config.model_name)
-    # The recipe teaches Mini-Base the Inkling chat format; its registry renderer is role colon.
-    renderer_name = (
-        "tml_v0"
-        if config.model_name.split(":", 1)[0] == DEFAULT_MODEL_NAME
-        else model_info.get_recommended_renderer_name(config.model_name)
-    )
-    renderer = renderers.get_renderer(renderer_name, tokenizer)
-    logger.info(f"Using renderer: {renderer_name}")
+    renderer = _renderer(config.model_name)
+    logger.info(f"Using renderer: {renderer!r}")
 
     # Load No Robots dataset
     logger.info("Loading dataset...")

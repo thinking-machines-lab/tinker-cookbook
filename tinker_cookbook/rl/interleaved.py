@@ -26,6 +26,7 @@ import random
 from collections.abc import Sequence
 
 import chz
+from tml_renderers.renderer import Renderer
 
 from tinker_cookbook.rl.dataset_utils import cycle_permutation
 from tinker_cookbook.rl.types import RLDataset, RLDatasetBuilder, RolloutLoop
@@ -345,10 +346,10 @@ class InterleavedRLDatasetBuilder(RLDatasetBuilder):
     total_batches: int | None = None
     seed: int = 0
 
-    def get_renderer_name(self) -> str | None:
-        names = {source.get_renderer_name() for source in self.sources}
-        if len(names) == 1:
-            return next(iter(names))
+    def get_renderer(self) -> Renderer | None:
+        renderers = {source.get_renderer() for source in self.sources}
+        if len(renderers) == 1:
+            return next(iter(renderers))
         return None
 
     async def __call__(self) -> tuple[RLDataset, RLDataset | None]:

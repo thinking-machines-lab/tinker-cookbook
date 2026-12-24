@@ -46,9 +46,12 @@ def _modal_output(url: str, model: str, prompt: str) -> str:
 @app.local_entrypoint()
 async def compare(tinker_path: str, url: str, prompts: str = "") -> None:
     import tinker
+    from tml_renderers import tinker as tml_tinker
 
-    from tinker_cookbook import model_info, renderers
-    from tinker_cookbook.tokenizer_utils import get_tokenizer
+    from tinker_cookbook.messages import get_text_content
+    from tinker_cookbook.model_info import get_default_renderer
+    from tinker_cookbook.parsing import decoded_reply, finished_parts, parse_reply
+    from tinker_cookbook.third_party.tml_renderers_compat import tinker_messages_to_message_list
 
     model, finetune = os.environ["MODEL"], os.environ["FINETUNE"]
     if prompts:
@@ -57,20 +60,26 @@ async def compare(tinker_path: str, url: str, prompts: str = "") -> None:
     else:
         questions = DEFAULT_PROMPTS
 
-    tok = get_tokenizer(model)
-    rend = renderers.get_renderer(model_info.get_recommended_renderer_name(model), tok)
+    rend = get_default_renderer(model)
     sc = tinker.ServiceClient().create_sampling_client(model_path=tinker_path).result()
 
     disagree = 0
     for q in questions:
-        mi = rend.build_generation_prompt([{"role": "user", "content": q}])
+        spans, parser = rend.render_for_completion(
+            tinker_messages_to_message_list([{"role": "user", "content": q}])
+        )
+        mi = tml_tinker.token_spans_to_tinker_model_input(spans)
         sampled = await sc.sample(
             mi,
             num_samples=1,
             sampling_params=tinker.SamplingParams(temperature=0.0, max_tokens=MAX_TOKENS),
         )
-        parsed = rend.parse_response(sampled.sequences[0].tokens)[0]
-        tinker_out = renderers.get_text_content(parsed)
+        tokens = sampled.sequences[0].tokens
+        try:
+            parsed = parse_reply(parser, tokens)
+        except ValueError as e:
+            parsed = finished_parts(rend, tokens, e) or decoded_reply(rend, tokens)
+        tinker_out = get_text_content(parsed)
         modal_out = _modal_output(url, finetune, q)
         same = tinker_out.strip() == modal_out.strip()
         disagree += not same

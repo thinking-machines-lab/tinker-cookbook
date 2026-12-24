@@ -18,7 +18,7 @@ python -m tinker_cookbook.recipes.forecasting.train
 # Or train with GLM-5.3 instead
 python -m tinker_cookbook.recipes.forecasting.train \
     model_name=zai-org/GLM-5.3:peft:262144 \
-    renderer_name=glm5_3_high_reasoning
+    renderer=tml_renderers.renderers:Glm53.high
 ```
 
 ## Prompt
@@ -126,8 +126,8 @@ We further refine our data via:
 
 Either:
 
-- Qwen3.8-27B (the default), with the Tinker [`qwen3_8_low_reasoning`](../../renderers/qwen3_8.py) renderer
-- GLM-5.3, with the Tinker [`glm5_3_high_reasoning`](../../renderers/glm5_3.py) renderer
+- Qwen3.8-27B (the default), with the `renderers.Qwen38.low()` renderer
+- GLM-5.3, with the `renderers.Glm53.high()` renderer
 
 These reasoning effort settings were the best we found in our sweeps. Note that
 Qwen at low effort generates about 600 tokens per forecast, which is actually

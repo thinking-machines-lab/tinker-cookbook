@@ -8,6 +8,7 @@ from tinker_cookbook.recipes.decisions.decision import (
     DecisionRenderer,
     DecisionRendering,
     PrefixedChoiceRenderer,
+    decision_chat_renderer,
     sample_decision,
 )
 from tinker_cookbook.recipes.decisions.train import (
@@ -25,6 +26,7 @@ __all__ = [
     "DecisionRendering",
     "PrefixedChoiceRenderer",
     "ProbabilityLossFn",
+    "decision_chat_renderer",
     "decision_choice_datums",
     "decision_dist_datums",
     "probability_loss",

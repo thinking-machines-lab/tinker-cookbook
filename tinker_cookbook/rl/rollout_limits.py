@@ -6,8 +6,8 @@ consume before it is stopped.  Every limit defaults to ``None`` (unlimited),
 so a default-constructed ``RolloutLimits()`` changes nothing.
 
 :class:`ParseErrorPolicy` configures how a rollout responds to parse failures
-in the model's output, keyed off the renderer's structural-vs-content split
-(:class:`~tinker_cookbook.renderers.base.ParseFailureKind`).  With no policy
+in the model's output, keyed off the structural-vs-content split of
+:func:`classify_parse_failure` (:class:`ParseFailureKind`).  With no policy
 configured, the default one-shot semantics (the first parse failure is
 penalized once and, by default, ends the episode) apply unchanged.
 
@@ -48,10 +48,13 @@ The runner checks limits in a fixed order each turn:
    budget stops partway through the batch.
 """
 
+from enum import StrEnum
 from typing import Any
 
 import chz
 
+from tinker_cookbook.messages import Message
+from tinker_cookbook.parsing import ParseTermination
 from tinker_cookbook.rl.types import StopReason
 
 
@@ -76,6 +79,78 @@ def _contains_details_placeholder(obj: Any, name: str) -> None:
         raise ValueError(f"{name} must contain the '{{details}}' placeholder, got {value!r}")
 
 
+class ParseFailureKind(StrEnum):
+    """What kind of parse failure a sampled response exhibits.
+
+    A parsed reply carries two failure signals:
+
+    - :class:`~tinker_cookbook.parsing.ParseTermination` (``MALFORMED``) reports
+      *structural* failures: the reply did not end with the model's end token, so the
+      conversation cannot be continued from it.  Callers should treat the episode as
+      unrecoverable.
+    - ``message["unparsed_tool_calls"]`` reports *content* failures: the reply ended
+      cleanly but a tool call inside it could not be read.  The conversation is still
+      coherent, so callers may retry (for example, add a corrective message and sample
+      again).
+
+    :func:`classify_parse_failure` folds both signals into this enum.
+
+    ``finished_parts`` sets ``unparsed_tool_calls`` when the reply ends with its end token and
+    the parser stops at a content error after the readable parts. A reply that only
+    ``decoded_reply`` can read is ``MALFORMED``.
+    """
+
+    STRUCTURAL = "structural"
+    """Broken framing: the response did not terminate cleanly.  Not
+    recoverable within the episode — the stream state is corrupted."""
+
+    CONTENT = "content"
+    """Clean framing with unparsable content (for example invalid tool-call JSON).
+    Recoverable: the conversation is still coherent and the model can be asked to
+    try again."""
+
+
+PARSE_FAILURE_DETAIL_MAX_CHARS = 16384
+"""Cap on the human-readable detail string returned by
+:func:`classify_parse_failure` (raw model output can be arbitrarily long)."""
+
+
+def classify_parse_failure(
+    message: Message, termination: ParseTermination
+) -> tuple[ParseFailureKind, str] | None:
+    """Classify the parse failure (if any) in a parsed reply.
+
+    Args:
+        message (Message): The reply from ``parse_reply``, ``finished_parts`` or
+            ``decoded_reply``.
+        termination (ParseTermination): ``MALFORMED`` when only ``decoded_reply`` could read
+            the reply, else ``STOP_SEQUENCE``.
+
+    Returns:
+        tuple[ParseFailureKind, str] | None: ``None`` when the response parsed
+            cleanly with no tool-call errors.  Otherwise a ``(kind, detail)``
+            pair where ``detail`` is a human-readable description (truncated
+            to :data:`PARSE_FAILURE_DETAIL_MAX_CHARS`).  A structural failure
+            wins over any content failures in the same response (broken
+            framing makes the content signal unreliable anyway).  Note that a
+            message mixing successfully parsed and unparsed tool calls still
+            classifies as a CONTENT failure — whether to act on it (versus
+            proceeding with the valid calls) is the caller's policy.
+    """
+    if not termination.is_stop_sequence:
+        return (
+            ParseFailureKind.STRUCTURAL,
+            "response did not terminate cleanly "
+            f"(termination={termination.value}): expected the renderer's end token, "
+            "so the message framing is broken",
+        )
+    unparsed = message.get("unparsed_tool_calls") or []
+    if unparsed:
+        detail = "\n".join(tc.error for tc in unparsed)
+        return (ParseFailureKind.CONTENT, detail[:PARSE_FAILURE_DETAIL_MAX_CHARS])
+    return None
+
+
 DEFAULT_RETRY_MESSAGE_TEMPLATE = "The previous message had a formatting issue.\nError: {details}"
 """Default corrective message injected after a recoverable (content) parse
 failure.  ``{details}`` is replaced with the parse-error detail string."""
@@ -85,8 +160,8 @@ failure.  ``{details}`` is replaced with the parse-error detail string."""
 class ParseErrorPolicy:
     """How a rollout responds to parse failures in the model's output.
 
-    Built on the renderer contract's structural-vs-content split
-    (:func:`~tinker_cookbook.renderers.base.classify_parse_failure`):
+    Built on the structural-vs-content split of
+    :func:`classify_parse_failure`:
 
     - **Structural** failures (broken framing: the response never produced
       its stop signal) end the episode immediately with
@@ -95,7 +170,7 @@ class ParseErrorPolicy:
       the conversation state is corrupted and re-rendering it for another
       sampling call would put the model on a garbage observation.
     - **Content** failures (clean framing, unparsable tool calls — invalid
-      JSON, unterminated tool blocks) are recoverable.  Up to
+      tool-call JSON) are recoverable.  Up to
       ``max_consecutive`` consecutive content failures are retried: a
       corrective user message (``retry_message_template`` formatted with the
       error details) is injected and the rollout continues; the injected

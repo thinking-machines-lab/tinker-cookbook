@@ -2,8 +2,11 @@ import asyncio
 from datetime import datetime
 
 import chz
+from tml_renderers import renderers
+from tml_renderers.renderer import Renderer
 
-from tinker_cookbook import cli_utils, model_info
+from tinker_cookbook import cli_utils
+from tinker_cookbook.model_info import get_default_renderer
 from tinker_cookbook.recipes.multiplayer_rl.guess_number.env import GuessNumberDatasetBuilder
 from tinker_cookbook.rl import train
 
@@ -11,7 +14,7 @@ from tinker_cookbook.rl import train
 @chz.chz
 class CLIConfig:
     model_name: str = "Qwen/Qwen3.5-4B"
-    renderer_name: str | None = "qwen3_5_disable_thinking"
+    renderer: Renderer | None = renderers.Qwen35.disable_thinking()
     group_size: int = 8
     batch_size: int = 32
     learning_rate: float = 3e-5
@@ -32,9 +35,7 @@ class CLIConfig:
 
 def build_config(cli_config: CLIConfig) -> train.Config:
     model_name = cli_config.model_name
-    renderer_name = cli_config.renderer_name or model_info.get_recommended_renderer_name(
-        cli_config.model_name
-    )
+    renderer = cli_config.renderer or get_default_renderer(cli_config.model_name)
 
     date_and_time = datetime.now().strftime("%Y-%m-%d-%H-%M")
     run_name = f"{model_name}-{cli_config.group_size}group-{cli_config.batch_size}batch-{cli_config.learning_rate}lr-{date_and_time}"
@@ -51,15 +52,13 @@ def build_config(cli_config: CLIConfig) -> train.Config:
 
     dataset_builder = GuessNumberDatasetBuilder(
         batch_size=cli_config.batch_size,
-        model_name=model_name,
-        renderer_name=renderer_name,
+        renderer=renderer,
         train_group_size=cli_config.group_size,
     )
 
     return train.Config(
         model_name=model_name,
         recipe_name="recipe_multiplayer_guess_number",
-        renderer_name=renderer_name,
         log_path=log_path,
         dataset_builder=dataset_builder,
         learning_rate=cli_config.learning_rate,

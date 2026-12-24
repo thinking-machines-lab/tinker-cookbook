@@ -27,7 +27,7 @@ import torch
 from tinker.types import LossFnType, SamplingClientKind
 from tqdm import tqdm
 
-from tinker_cookbook import checkpoint_utils, model_info
+from tinker_cookbook import checkpoint_utils
 from tinker_cookbook.display import colorize_example
 from tinker_cookbook.eval.evaluators import SamplingClientEvaluator, SamplingClientEvaluatorBuilder
 from tinker_cookbook.exceptions import ConfigurationError
@@ -57,7 +57,6 @@ from tinker_cookbook.rl.rollout_settings import with_default_rollout_settings
 from tinker_cookbook.rl.rollout_strategy import (
     FailFast,
     RolloutStrategy,
-    rollout_strategy_from_config,
 )
 from tinker_cookbook.rl.rollouts import (
     RolloutErrorCounter,
@@ -76,7 +75,6 @@ from tinker_cookbook.rl.types import (
 from tinker_cookbook.tokenizer_utils import Tokenizer, get_tokenizer
 from tinker_cookbook.utils import logtree, ml_log, trace
 from tinker_cookbook.utils.cost_estimation import CostTracker, TokenUsage, fetch_model_pricing
-from tinker_cookbook.utils.deprecation import warn_deprecated
 from tinker_cookbook.utils.git_rev import recipe_user_metadata
 from tinker_cookbook.utils.misc_utils import all_same, iteration_dir, safezip, split_list
 from tinker_cookbook.utils.session_naming import resolve_session_display_name
@@ -537,9 +535,6 @@ class AsyncConfig:
             ``sampling_steps_ahead``, which means the same thing. Despite its
             name, it doesn't cap staleness: stale rollouts are not
             discarded.
-        loss_fn (LossFnType | None): Deprecated; set ``Config.loss_fn``
-            instead. When set, it overrides ``Config.loss_fn``. Will be removed
-            in 0.9.0.
         inflight_weight_updates (bool): Sample rollouts from inflight
             sampling clients, so rollouts in progress pick up the weights each
             training step publishes as the update propagates. Defaults to
@@ -551,8 +546,6 @@ class AsyncConfig:
     groups_per_batch: int
     sampling_steps_ahead: int | None = None
     max_steps_off_policy: int | None = None
-    # Deprecated: set Config.loss_fn instead. When set, overrides Config.loss_fn.
-    loss_fn: LossFnType | None = None
     inflight_weight_updates: bool = True
 
     @chz.validate
@@ -628,10 +621,6 @@ class Config:
     evaluator_builders: list[SamplingClientEvaluatorBuilder] = chz.field(default_factory=list)
     # Start training from weights at this checkpoint (fresh optimizer state).
     load_checkpoint_path: str | None = None
-    # Renderer used by the training dataset/environment. When None, falls back
-    # to dataset_builder.get_renderer_name(). Raises ConfigurationError if both
-    # are set and disagree.
-    renderer_name: str | None = None
     # Optional W&B project and run name.
     wandb_project: str | None = None
     wandb_name: str | None = None
@@ -688,17 +677,6 @@ class Config:
     # None (default): follow the model's default strategy (skip for
     # thinkingmachines/Inkling models except the base model, fail for everything else).
     catch_group_errors: bool | None = None
-    # Deprecated; will be removed in 0.9.0. Return a strategy from
-    # EnvGroupBuilder.rollout_strategy() and set catch_group_errors instead.
-    # Applies to builders that set no strategy of their own.
-    # False: crash on any error (FailFast).
-    # True: retry failed trajectories with default budget (RetryOnFailure(max_retries=3)).
-    # RolloutStrategy instance: custom strategy (e.g. RetryOnFailure(max_retries=5)).
-    rollout_error_tolerance: bool | RolloutStrategy | None = None
-    # Deprecated; will be removed in 0.9.0. Return a policy from
-    # EnvGroupBuilder.termination_policy() instead. Applies to builders that
-    # set no policy of their own.
-    termination: TerminationRewardPolicy | None = None
     # Emit async trace events for debugging/profiling.
     enable_trace: bool = False
     # Save a Gantt chart HTML every N iterations (0 = disabled). Requires plotly.
@@ -737,10 +715,7 @@ class Config:
     max_steps: int | None = None
 
     def training_loss_fn(self) -> LossFnType:
-        """The loss this run trains with: ``loss_fn``, unless the deprecated
-        ``async_config.loss_fn`` is set, which overrides it."""
-        if self.async_config is not None and self.async_config.loss_fn is not None:
-            return self.async_config.loss_fn
+        """The loss this run trains with."""
         return self.loss_fn
 
     def records_stability_info(self) -> bool:
@@ -790,103 +765,23 @@ class Config:
             return self.catch_group_errors
         return _default_rollout_strategy(self).catches_group_errors
 
-    def effective_termination(self) -> TerminationRewardPolicy | None:
-        """The termination policy for env group builders that set none.
 
-        .. deprecated::
-            Will be removed in 0.9.0.  Termination policies belong to each
-            :class:`~tinker_cookbook.rl.types.EnvGroupBuilder`
-            (``termination_policy()``); for the model default, use
-            :func:`~tinker_cookbook.rl.rollout_presets.default_rollout_config_for_model`.
-        """
-        warn_deprecated(
-            "Config.effective_termination",
-            removal_version="0.9.0",
-            message="Use default_rollout_config_for_model(model_name).termination.",
-        )
-        return _default_termination(self)
-
-    def effective_renderer_name(self) -> str | None:
-        """The renderer name for this run's metadata, warnings, and checkpoint checks.
-
-        Returns ``renderer_name`` or :meth:`RLDatasetBuilder.get_renderer_name`
-        when either is set, or ``None`` when neither specifies one. Raises
-        :class:`~tinker_cookbook.exceptions.ConfigurationError` if both are set
-        to different values.
-        """
-        builder_renderer_name = self.dataset_builder.get_renderer_name()
-        if (
-            self.renderer_name is not None
-            and builder_renderer_name is not None
-            and self.renderer_name != builder_renderer_name
-        ):
-            raise ConfigurationError(
-                f"Config.renderer_name={self.renderer_name!r} conflicts with "
-                f"dataset_builder.get_renderer_name()={builder_renderer_name!r}; "
-                "set them to the same renderer name or leave Config.renderer_name=None "
-                "to inherit from dataset_builder."
-            )
-        return self.renderer_name if self.renderer_name is not None else builder_renderer_name
-
-    def effective_rollout_strategy(self) -> RolloutStrategy:
-        """The rollout strategy for env group builders that set none.
-
-        .. deprecated::
-            Will be removed in 0.9.0.  Rollout strategies belong to each
-            :class:`~tinker_cookbook.rl.types.EnvGroupBuilder`
-            (``rollout_strategy()``); for the model default, use
-            :func:`~tinker_cookbook.rl.rollout_presets.default_rollout_strategy_for_model`.
-        """
-        warn_deprecated(
-            "Config.effective_rollout_strategy",
-            removal_version="0.9.0",
-            message="Use default_rollout_strategy_for_model(model_name).",
-        )
-        return _default_rollout_strategy(self)
-
-
-# TODO(remove in 0.9.0): drop Config.rollout_error_tolerance and
-# Config.termination. The two helpers below then return the model defaults.
 def _default_rollout_strategy(config: Config) -> RolloutStrategy:
     """The rollout strategy for env group builders that set none.
 
-    The model default (``MinViableGroup`` for ``thinkingmachines/Inkling``
-    models except the base model, ``FailFast`` otherwise), unless the deprecated
-    ``Config.rollout_error_tolerance`` is set.
+    Returns the model default (``MinViableGroup`` for ``thinkingmachines/Inkling``
+    models except the base model, ``FailFast`` otherwise).
     """
-    if config.rollout_error_tolerance is not None:
-        return rollout_strategy_from_config(config.rollout_error_tolerance)
     return default_rollout_strategy_for_model(config.model_name)
 
 
 def _default_termination(config: Config) -> TerminationRewardPolicy | None:
     """The termination policy for env group builders that set none.
 
-    The model default (the agentic grade-then-clamp policy for
-    ``thinkingmachines/Inkling`` models except the base model, none otherwise), unless the
-    deprecated ``Config.termination`` is set.
+    Returns the model default (the agentic grade-then-clamp policy for
+    ``thinkingmachines/Inkling`` models except the base model, none otherwise).
     """
-    if config.termination is not None:
-        return config.termination
     return default_rollout_config_for_model(config.model_name).termination
-
-
-def _warn_deprecated_rollout_overrides(config: Config) -> None:
-    if config.rollout_error_tolerance is not None:
-        warn_deprecated(
-            "Config.rollout_error_tolerance",
-            removal_version="0.9.0",
-            message=(
-                "Configure rollout_strategy() on your EnvGroupBuilder instead, and set "
-                "Config.catch_group_errors to skip groups that fail."
-            ),
-        )
-    if config.termination is not None:
-        warn_deprecated(
-            "Config.termination",
-            removal_version="0.9.0",
-            message="Configure termination_policy() on your EnvGroupBuilder instead.",
-        )
 
 
 def _resolve_end_batch(max_steps: int | None, num_batches: int, num_epochs: int = 1) -> int:
@@ -2885,8 +2780,7 @@ async def main(
         ConfigurationError: If ``kl_penalty_coef > 0`` but
             ``kl_reference_config`` is not set, if the loss is
             ``stable_reinforce`` with ``kl_penalty_coef > 0`` and
-            ``kl_discount_factor > 0``, or if ``renderer_name`` disagrees with
-            ``dataset_builder.get_renderer_name()``.
+            ``kl_discount_factor > 0``.
 
     Example::
 
@@ -2898,7 +2792,6 @@ async def main(
             learning_rate=1e-5,
             dataset_builder=my_dataset_builder,
             model_name="Qwen/Qwen3.5-9B",
-            renderer_name="qwen3_5_disable_thinking",
             max_tokens=2048,
             log_path=cli_utils.runs_path("my-rl-run"),
         )
@@ -2917,14 +2810,7 @@ async def main(
             "(the default); set kl_discount_factor=0 or choose another "
             "loss_fn."
         )
-    renderer_name = config.effective_renderer_name()
-    _warn_deprecated_rollout_overrides(config)
-    if config.async_config is not None and config.async_config.loss_fn is not None:
-        warn_deprecated(
-            "AsyncConfig.loss_fn",
-            removal_version="0.9.0",
-            message="Set Config.loss_fn instead.",
-        )
+    renderer = config.dataset_builder.get_renderer()
     if rollout_executor is not None:
         set_rollout_executor(rollout_executor)
     ml_logger = ml_log.setup_logging(
@@ -2999,13 +2885,12 @@ async def main(
         user_metadata: dict[str, str] = {}
         if wandb_link := ml_logger.get_logger_url():
             user_metadata["wandb_link"] = wandb_link
-        checkpoint_utils.add_renderer_name_to_user_metadata(user_metadata, renderer_name)
-        model_info.warn_if_renderer_not_recommended(config.model_name, renderer_name)
+        checkpoint_utils.add_renderer_to_user_metadata(user_metadata, renderer)
 
         if resume_info:
             # Resuming interrupted training - load optimizer state for proper continuation
-            await checkpoint_utils.check_renderer_name_for_checkpoint_async(
-                service_client, resume_info.state_path, renderer_name
+            await checkpoint_utils.check_renderer_for_checkpoint_async(
+                service_client, resume_info.state_path, renderer
             )
             training_client = await service_client.create_training_client_from_state_with_optimizer(
                 resume_info.state_path, user_metadata=user_metadata
@@ -3013,8 +2898,8 @@ async def main(
             logger.info(f"Resumed training from {resume_info.state_path}")
         elif config.load_checkpoint_path:
             # Starting fresh from a checkpoint - load weights only (fresh optimizer)
-            await checkpoint_utils.check_renderer_name_for_checkpoint_async(
-                service_client, config.load_checkpoint_path, renderer_name
+            await checkpoint_utils.check_renderer_for_checkpoint_async(
+                service_client, config.load_checkpoint_path, renderer
             )
             training_client = await service_client.create_training_client_from_state(
                 config.load_checkpoint_path, user_metadata=user_metadata

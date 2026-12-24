@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from tml_renderers import renderers
+from tml_renderers import tinker as tml_tinker
 
-from tinker_cookbook.renderers.base import ParseTermination, ToolCall
+from tinker_cookbook.messages import Message, ToolCall, TrainOnWhat, get_text_content
+from tinker_cookbook.parsing import ParseTermination
+from tinker_cookbook.supervised.data import build_supervised_examples
 from tinker_cookbook.third_party.litellm.provider import (
     _extract_sampling_params,
     _prepare_messages_with_tools,
@@ -16,6 +21,12 @@ from tinker_cookbook.third_party.litellm.provider import (
     _sampling_result_to_chat_completion_dict,
     _SamplingResult,
 )
+from tinker_cookbook.third_party.tml_renderers_compat import tinker_messages_to_message_list
+
+RENDERER = renderers.Qwen35.disable_thinking()
+SEARCH_TOOLS = [
+    {"type": "function", "function": {"name": "search", "description": "Search", "parameters": {}}}
+]
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -32,6 +43,30 @@ class FakeSampledSequence:
 @dataclass
 class FakeSampleResponse:
     sequences: list[FakeSampledSequence]
+
+
+def _sampled_reply(text: str) -> list[int]:
+    """The tokens RENDERER samples for an assistant reply ``text``: its trained SFT target."""
+    convo: list[Message] = [
+        {"role": "user", "content": "Hi"},
+        {"role": "assistant", "content": text},
+    ]
+    [(model_input, weights)] = build_supervised_examples(
+        convo,
+        RENDERER,
+        TrainOnWhat.LAST_ASSISTANT_MESSAGE,
+    )
+    return [t for t, w in zip(model_input.to_ints(), weights.tolist()) if w > 0]
+
+
+def _sampling_client(reply: list[int]) -> MagicMock:
+    client = MagicMock()
+    client.sample = AsyncMock(
+        return_value=FakeSampleResponse(
+            sequences=[FakeSampledSequence(tokens=reply, logprobs=[0.0] * len(reply))]
+        )
+    )
+    return client
 
 
 def _make_sampling_result(
@@ -101,48 +136,23 @@ class TestExtractSamplingParams:
 
 class TestPrepareMessagesWithTools:
     def test_extracts_system_message(self) -> None:
-        renderer = MagicMock()
-        renderer.create_conversation_prefix_with_tools.return_value = [
-            {"role": "system", "content": "You have tools: [search]. Also: Be helpful."}
-        ]
-
         messages = [
             {"role": "system", "content": "Be helpful."},
             {"role": "user", "content": "Hi"},
         ]
-        tools = [
-            {
-                "type": "function",
-                "function": {"name": "search", "description": "Search", "parameters": {}},
-            }
-        ]
 
-        result = _prepare_messages_with_tools(renderer, messages, tools)  # type: ignore[arg-type]
+        result = _prepare_messages_with_tools(messages, SEARCH_TOOLS)  # type: ignore[arg-type]
 
-        renderer.create_conversation_prefix_with_tools.assert_called_once()
-        args = renderer.create_conversation_prefix_with_tools.call_args
-        assert args[0][1] == "Be helpful."  # system_prompt extracted
-        # User message comes after the prefix
-        assert result[-1]["role"] == "user"
+        assert [m["role"] for m in result] == ["tool_declare", "system", "user"]
+        assert result[1]["content"] == "Be helpful."
+        assert json.loads(str(result[0]["content"]))[0]["function"]["name"] == "search"
 
     def test_no_system_message(self) -> None:
-        renderer = MagicMock()
-        renderer.create_conversation_prefix_with_tools.return_value = [
-            {"role": "system", "content": "Tools: [search]"}
-        ]
-
         messages = [{"role": "user", "content": "Hi"}]
-        tools = [
-            {
-                "type": "function",
-                "function": {"name": "search", "description": "Search", "parameters": {}},
-            }
-        ]
 
-        _prepare_messages_with_tools(renderer, messages, tools)  # type: ignore[arg-type]
+        result = _prepare_messages_with_tools(messages, SEARCH_TOOLS)  # type: ignore[arg-type]
 
-        args = renderer.create_conversation_prefix_with_tools.call_args
-        assert args[0][1] == ""  # no system prompt
+        assert [m["role"] for m in result] == ["tool_declare", "user"]
 
 
 # ---------------------------------------------------------------------------
@@ -166,15 +176,6 @@ class TestSamplingResultToDict:
 
     def test_parse_failure_gives_length_finish(self) -> None:
         result = _make_sampling_result(termination=ParseTermination.MALFORMED)
-        d = _sampling_result_to_chat_completion_dict(result)
-        assert d["choices"][0]["finish_reason"] == "length"
-
-    def test_eos_termination_gives_length_finish(self) -> None:
-        """Pre-PR strictness: only stop-sequence termination is reported as
-        ``finish_reason=stop``. EOS-only termination (RoleColon base-model
-        case) maps to ``length`` so this provider is unchanged by the #685
-        renderer fix. See provider.py:175."""
-        result = _make_sampling_result(termination=ParseTermination.EOS)
         d = _sampling_result_to_chat_completion_dict(result)
         assert d["choices"][0]["finish_reason"] == "length"
 
@@ -219,102 +220,79 @@ class TestSamplingResultToDict:
 class TestSampleChatCompletion:
     @pytest.mark.asyncio
     async def test_basic_flow(self) -> None:
-        fake_response = FakeSampleResponse(
-            sequences=[FakeSampledSequence(tokens=[10, 20, 30], logprobs=[0.1, 0.2, 0.3])]
-        )
-        sampling_client = MagicMock()
-        sampling_client.sample = AsyncMock(return_value=fake_response)
-
-        renderer = MagicMock()
-        renderer.build_generation_prompt.return_value = MagicMock()
-        renderer.build_generation_prompt.return_value.to_ints.return_value = [1, 2, 3]
-        renderer.get_stop_sequences.return_value = ["<|endoftext|>"]
-        renderer.parse_response.return_value = (
-            {"role": "assistant", "content": "response"},
-            ParseTermination.STOP_SEQUENCE,
-        )
+        reply = _sampled_reply("response")
+        sampling_client = _sampling_client(reply)
 
         result = await _sample_chat_completion(
             sampling_client=sampling_client,
-            renderer=renderer,
+            renderer=RENDERER,
             messages=[{"role": "user", "content": "Hi"}],
             temperature=0.5,
             max_tokens=64,
         )
 
-        assert result.prompt_token_ids == [1, 2, 3]
-        assert result.completion_token_ids == [10, 20, 30]
-        assert result.termination.is_clean
-        assert result.parsed_message["content"] == "response"
-
-        # Verify sampling params were passed correctly
+        spans, _ = RENDERER.render_for_completion(
+            tinker_messages_to_message_list([{"role": "user", "content": "Hi"}])
+        )
+        prompt = tml_tinker.token_spans_to_tinker_model_input(spans)
+        assert result.prompt_token_ids == prompt.to_ints()
+        assert result.completion_token_ids == reply
+        assert result.termination.is_stop_sequence
+        assert get_text_content(result.parsed_message) == "response"
         call_kwargs = sampling_client.sample.call_args.kwargs
         assert call_kwargs["sampling_params"].temperature == 0.5
         assert call_kwargs["sampling_params"].max_tokens == 64
+        assert call_kwargs["sampling_params"].stop == RENDERER.stop()
 
     @pytest.mark.asyncio
     async def test_with_tools(self) -> None:
-        fake_response = FakeSampleResponse(
-            sequences=[FakeSampledSequence(tokens=[10], logprobs=[0.1])]
-        )
-        sampling_client = MagicMock()
-        sampling_client.sample = AsyncMock(return_value=fake_response)
-
-        renderer = MagicMock()
-        renderer.build_generation_prompt.return_value = MagicMock()
-        renderer.build_generation_prompt.return_value.to_ints.return_value = [1]
-        renderer.get_stop_sequences.return_value = []
-        renderer.create_conversation_prefix_with_tools.return_value = [
-            {"role": "system", "content": "Tools: [search]"}
-        ]
-        renderer.parse_response.return_value = (
-            {"role": "assistant", "content": "done"},
-            ParseTermination.STOP_SEQUENCE,
-        )
-
-        tools = [
-            {
-                "type": "function",
-                "function": {"name": "search", "description": "Search", "parameters": {}},
-            }
-        ]
         result = await _sample_chat_completion(
-            sampling_client=sampling_client,
-            renderer=renderer,
+            sampling_client=_sampling_client(_sampled_reply("done")),
+            renderer=RENDERER,
             messages=[{"role": "user", "content": "Hi"}],
-            tools=tools,
+            tools=SEARCH_TOOLS,
         )
 
-        renderer.create_conversation_prefix_with_tools.assert_called_once()
-        assert result.termination.is_clean
+        spans, _ = RENDERER.render_for_completion(
+            tinker_messages_to_message_list([{"role": "user", "content": "Hi"}])
+        )
+        prompt_without_tools = tml_tinker.token_spans_to_tinker_model_input(spans)
+        assert result.prompt_token_ids != prompt_without_tools.to_ints()
+        assert result.termination.is_stop_sequence
 
     @pytest.mark.asyncio
     async def test_custom_stop_sequences(self) -> None:
-        fake_response = FakeSampleResponse(
-            sequences=[FakeSampledSequence(tokens=[10], logprobs=None)]
-        )
-        sampling_client = MagicMock()
-        sampling_client.sample = AsyncMock(return_value=fake_response)
+        # The caller's stop ends the reply, so no end token was sampled.
+        reply = _sampled_reply("ok")[:-1]
+        sampling_client = _sampling_client(reply)
 
-        renderer = MagicMock()
-        renderer.build_generation_prompt.return_value = MagicMock()
-        renderer.build_generation_prompt.return_value.to_ints.return_value = [1]
-        renderer.parse_response.return_value = (
-            {"role": "assistant", "content": "ok"},
-            ParseTermination.STOP_SEQUENCE,
-        )
-
-        await _sample_chat_completion(
+        result = await _sample_chat_completion(
             sampling_client=sampling_client,
-            renderer=renderer,
+            renderer=RENDERER,
             messages=[{"role": "user", "content": "Hi"}],
             stop=["STOP"],
         )
 
         call_kwargs = sampling_client.sample.call_args.kwargs
         assert call_kwargs["sampling_params"].stop == ["STOP"]
-        # get_stop_sequences should NOT be called when stop is explicit
-        renderer.get_stop_sequences.assert_not_called()
+        assert result.completion_token_ids == reply
+        assert result.termination.is_stop_sequence
+        assert get_text_content(result.parsed_message) == "ok"
+
+    @pytest.mark.asyncio
+    async def test_cut_off_reply_finishes_with_length(self) -> None:
+        # No end token: the reply hit max_tokens.
+        reply = _sampled_reply("The answer is 4")[:-1]
+
+        result = await _sample_chat_completion(
+            sampling_client=_sampling_client(reply),
+            renderer=RENDERER,
+            messages=[{"role": "user", "content": "Hi"}],
+        )
+
+        choice = _sampling_result_to_chat_completion_dict(result)["choices"][0]
+        assert choice["finish_reason"] == "length"
+        assert choice["message"]["content"] == "The answer is 4"
 
 
 # ---------------------------------------------------------------------------
@@ -363,15 +341,7 @@ class TestTinkerLiteLLMProvider:
         mock_client = MagicMock()
         mock_client.get_base_model.return_value = "Qwen/Qwen3-8B"
 
-        with (
-            patch("tinker_cookbook.third_party.litellm.provider.get_tokenizer") as mock_get_tok,
-            patch(
-                "tinker_cookbook.third_party.litellm.provider.get_recommended_renderer_name",
-                return_value="qwen3",
-            ),
-            patch("tinker_cookbook.third_party.litellm.provider.renderers.get_renderer"),
-        ):
-            mock_get_tok.return_value = MagicMock()
+        with patch("tinker_cookbook.third_party.litellm.provider.get_default_renderer"):
             provider.set_client(mock_client)
 
         assert "Qwen/Qwen3-8B" in provider._clients
@@ -391,7 +361,6 @@ class TestTinkerLiteLLMProvider:
         provider._clients["Qwen/Qwen3-8B"] = _ClientBundle(
             sampling_client=old_client,
             renderer=MagicMock(),
-            tokenizer=MagicMock(),
             base_model="Qwen/Qwen3-8B",
         )
 
@@ -429,25 +398,10 @@ class TestTinkerLiteLLMProvider:
 
         provider = TinkerLiteLLMProvider()
 
-        fake_response = FakeSampleResponse(
-            sequences=[FakeSampledSequence(tokens=[10, 20], logprobs=[0.1, 0.2])]
-        )
-        mock_sampling_client = MagicMock()
-        mock_sampling_client.sample = AsyncMock(return_value=fake_response)
-
-        mock_renderer = MagicMock()
-        mock_renderer.build_generation_prompt.return_value = MagicMock()
-        mock_renderer.build_generation_prompt.return_value.to_ints.return_value = [1, 2, 3]
-        mock_renderer.get_stop_sequences.return_value = ["<|end|>"]
-        mock_renderer.parse_response.return_value = (
-            {"role": "assistant", "content": "Hello!"},
-            ParseTermination.STOP_SEQUENCE,
-        )
-
+        reply = _sampled_reply("Hello!")
         provider._clients["Qwen/Qwen3-8B"] = _ClientBundle(
-            sampling_client=mock_sampling_client,
-            renderer=mock_renderer,
-            tokenizer=MagicMock(),
+            sampling_client=_sampling_client(reply),
+            renderer=RENDERER,
             base_model="Qwen/Qwen3-8B",
         )
 
@@ -471,5 +425,9 @@ class TestTinkerLiteLLMProvider:
         # Verify the response was populated
         fields = result.choices[0].message.provider_specific_fields
         assert fields is not None
-        assert fields["prompt_token_ids"] == [1, 2, 3]
-        assert fields["completion_token_ids"] == [10, 20]
+        spans, _ = RENDERER.render_for_completion(
+            tinker_messages_to_message_list([{"role": "user", "content": "Hi"}])
+        )
+        prompt = tml_tinker.token_spans_to_tinker_model_input(spans)
+        assert fields["prompt_token_ids"] == prompt.to_ints()
+        assert fields["completion_token_ids"] == reply

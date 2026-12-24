@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from tinker_cookbook.renderers.base import Message, ToolCall, ToolSpec
+from tinker_cookbook.messages import Message, ToolCall, ToolSpec
 from tinker_cookbook.tool_use.agent_tool_message_env import AgentToolMessageEnv
 from tinker_cookbook.tool_use.tools import simple_tool_result
 from tinker_cookbook.tool_use.types import ToolInput, ToolResult

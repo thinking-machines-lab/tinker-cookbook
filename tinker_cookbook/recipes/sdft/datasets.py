@@ -15,9 +15,10 @@ from pathlib import Path
 import chz
 import tinker
 from datasets import load_dataset, load_from_disk
+from tml_renderers.renderer import Renderer
 
-from tinker_cookbook import renderers
 from tinker_cookbook.distillation.datasets import PromptOnlyEnv
+from tinker_cookbook.messages import Content, ContentPart, Message
 from tinker_cookbook.rl.problem_env import ProblemGroupBuilder
 from tinker_cookbook.rl.types import EnvGroupBuilder, RLDatasetBuilder
 from tinker_cookbook.supervised.data import SupervisedDatasetFromHFDataset, conversation_to_datums
@@ -25,7 +26,6 @@ from tinker_cookbook.supervised.types import (
     ChatDatasetBuilder,
     SupervisedDataset,
 )
-from tinker_cookbook.tokenizer_utils import get_tokenizer
 
 logger = logging.getLogger(__name__)
 
@@ -42,7 +42,7 @@ class SDFTDataset:
         golden_answers: list[str],
         batch_size: int,
         group_size: int,
-        renderer: renderers.Renderer,
+        renderer: Renderer,
         dataset_name: str = "sdft",
     ):
         assert len(questions) == len(golden_answers), (
@@ -150,14 +150,15 @@ class SciKnowEvalSDFTBuilder(RLDatasetBuilder):
 
     groups_per_batch: int
     group_size: int = 1
-    model_name_for_tokenizer: str = "Qwen/Qwen3.6-35B-A3B"
-    renderer_name: str = "qwen3_5"
+    renderer: Renderer
     domain: str = "Chemistry"
     train_fraction: float = 0.9
 
+    def get_renderer(self) -> Renderer | None:
+        return self.renderer
+
     async def __call__(self) -> tuple[SDFTDataset, SDFTDataset | None]:  # type: ignore[override]
-        tokenizer = get_tokenizer(self.model_name_for_tokenizer)
-        renderer = renderers.get_renderer(self.renderer_name, tokenizer=tokenizer)
+        renderer = self.renderer
 
         train_q, train_a, test_q, test_a = load_sciknoweval(
             domain=self.domain,
@@ -243,13 +244,14 @@ class ToolAlpacaSDFTBuilder(RLDatasetBuilder):
 
     groups_per_batch: int
     group_size: int = 1
-    model_name_for_tokenizer: str = "Qwen/Qwen3.6-35B-A3B"
-    renderer_name: str = "qwen3_5"
+    renderer: Renderer
     data_path: str | None = None
 
+    def get_renderer(self) -> Renderer | None:
+        return self.renderer
+
     async def __call__(self) -> tuple[SDFTDataset, SDFTDataset | None]:  # type: ignore[override]
-        tokenizer = get_tokenizer(self.model_name_for_tokenizer)
-        renderer = renderers.get_renderer(self.renderer_name, tokenizer=tokenizer)
+        renderer = self.renderer
 
         train_q, train_a, test_q, test_a = load_toolalpaca(data_path=self.data_path)
 
@@ -283,17 +285,12 @@ class ToolAlpacaSDFTBuilder(RLDatasetBuilder):
 # ---------------------------------------------------------------------------
 
 
-def _convert_golden_answer_to_thinking_format(output_text: str, for_sft: bool = False) -> str:
-    """Convert paper's <reasoning>/<answer> format to thinking model format.
-
-    Args:
-        output_text: Original format '<reasoning>\\n...\\n</reasoning>\\n<answer>\\nX\\n</answer>'
-        for_sft: If True, wrap reasoning in <think>...</think> tags (for SFT assistant content).
-            If False, return plain reasoning + answer (for SDFT teacher demo in user message).
+def _split_golden_answer(output_text: str) -> tuple[str, str]:
+    """Split the paper's '<reasoning>\\n...\\n</reasoning>\\n<answer>\\nX\\n</answer>' format.
 
     Returns:
-        For SFT:  '<think>\\n{reasoning}\\n</think>\\n\\nThe answer is X.'
-        For SDFT: '{reasoning}\\n\\nThe answer is X.'
+        (reasoning, answer_letter). reasoning is the whole text when <reasoning> is missing.
+        answer_letter is "" when <answer> is missing.
     """
     import re
 
@@ -310,13 +307,22 @@ def _convert_golden_answer_to_thinking_format(output_text: str, for_sft: bool = 
     if answer_match:
         answer_letter = answer_match.group(1)
 
-    if for_sft:
-        answer_part = f"The answer is {answer_letter}." if answer_letter else ""
-        return f"<think>\n{reasoning}\n</think>\n\n{answer_part}"
-    else:
-        if answer_letter:
-            return f"{reasoning}\n\nThe answer is {answer_letter}."
-        return reasoning
+    return reasoning, answer_letter
+
+
+def _convert_golden_answer_to_thinking_format(output_text: str) -> str:
+    """Convert a golden answer to an SDFT teacher demo: '{reasoning}\\n\\nThe answer is X.'"""
+    reasoning, answer_letter = _split_golden_answer(output_text)
+    if answer_letter:
+        return f"{reasoning}\n\nThe answer is {answer_letter}."
+    return reasoning
+
+
+def _golden_answer_to_sft_content(output_text: str) -> list[ContentPart]:
+    """Convert a golden answer to SFT assistant content: the reasoning as a thinking part."""
+    reasoning, answer_letter = _split_golden_answer(output_text)
+    answer = f"The answer is {answer_letter}." if answer_letter else ""
+    return [{"type": "thinking", "thinking": reasoning}, {"type": "text", "text": answer}]
 
 
 # System prompt for science tasks with thinking models.
@@ -329,7 +335,6 @@ SCIENCE_SYSTEM_PROMPT_THINKING = (
 def load_science_from_arrow(
     data_dir: str,
     thinking_format: bool = False,
-    for_sft: bool = False,
 ) -> tuple[list[str], list[str], list, list[str]]:
     """Load science data from the SDFT paper's Arrow format.
 
@@ -365,7 +370,7 @@ def load_science_from_arrow(
 
         output_text = str(row["output_text"])  # type: ignore[index]
         if thinking_format:
-            output_text = _convert_golden_answer_to_thinking_format(output_text, for_sft=for_sft)
+            output_text = _convert_golden_answer_to_thinking_format(output_text)
         golden_answers.append(output_text)
 
     # Eval data has 'prompt' (message list) and 'answer' (letter)
@@ -438,9 +443,7 @@ class ScienceArrowSFTBuilder(ChatDatasetBuilder):
 
     def __call__(self) -> tuple[SupervisedDataset, SupervisedDataset | None]:
         expanded_dir = str(Path(self.data_dir).expanduser())
-        questions, golden_answers, _, _ = load_science_from_arrow(
-            expanded_dir, thinking_format=self.thinking_format, for_sft=True
-        )
+        questions, golden_answers, _, _ = load_science_from_arrow(expanded_dir)
 
         import datasets as hf_datasets
 
@@ -454,23 +457,26 @@ class ScienceArrowSFTBuilder(ChatDatasetBuilder):
                 "For the answer, only output the letter corresponding to the correct option "
                 "(A, B, C, or D), and nothing else."
             )
+        # Messages are built per row: Arrow cannot store a content field that mixes strings
+        # (system, user) and part lists (assistant).
         train_hf = hf_datasets.Dataset.from_dict(
-            {
-                "messages": [
-                    [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": q},
-                        {"role": "assistant", "content": a},
-                    ]
-                    for q, a in zip(questions, golden_answers)
-                ]
-            }
+            {"question": questions, "golden_answer": golden_answers}
         )
 
         renderer = self.renderer
 
         def flatmap_fn(row: dict) -> list[tinker.Datum]:
-            return conversation_to_datums(row["messages"], renderer, self.common_config.max_length)
+            answer: Content = (
+                _golden_answer_to_sft_content(row["golden_answer"])
+                if self.thinking_format
+                else row["golden_answer"]
+            )
+            conversation: list[Message] = [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": row["question"]},
+                {"role": "assistant", "content": answer},
+            ]
+            return conversation_to_datums(conversation, renderer, self.common_config.max_length)
 
         train_dataset = SupervisedDatasetFromHFDataset(
             train_hf, batch_size=self.common_config.batch_size, flatmap_fn=flatmap_fn

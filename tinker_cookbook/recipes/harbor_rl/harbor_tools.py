@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated
 
-from tinker_cookbook.renderers.base import Message
+from tinker_cookbook.messages import Message
 from tinker_cookbook.sandbox import SandboxInterface
 from tinker_cookbook.tool_use import ToolResult, simple_tool_result, tool
 

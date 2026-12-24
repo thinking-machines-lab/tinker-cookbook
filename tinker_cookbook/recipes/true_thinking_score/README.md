@@ -10,7 +10,7 @@ finding is that most CoT steps are *decorative* — they look like reasoning
 but barely influence the answer. Only ~2% of steps are truly causal.
 
 This recipe implements TTS computation using the Tinker API and validates
-the finding across 3 models (Qwen3.5-4B, Qwen3.6-27B, DeepSeek-V3.1)
+the finding across 3 models (Qwen3.5-4B, Qwen3.8-27B, DeepSeek-V4.1-Flash)
 on MATH-500 problems.
 
 ---
@@ -95,8 +95,8 @@ We replicate TTS computation using Tinker's `compute_logprobs` API:
 **Approximations vs. the paper:**
 
 - **Models:** The paper uses DeepSeek-R1-Distill (7B, 8B) and Nemotron-1.5B.
-  We use Qwen3.5-4B, Qwen3.6-27B, and DeepSeek-V3.1 (671B-A37B).
-  All produce `<think>...</think>` delimited CoT. Our DeepSeek-V3.1 is a
+  We use Qwen3.5-4B, Qwen3.8-27B, and DeepSeek-V4.1-Flash (552B-A16B).
+  All produce `<think>...</think>` delimited CoT. Our DeepSeek-V4.1-Flash is a
   much larger non-distilled model than the paper's distilled 7B variant.
 - **Dataset:** The paper tests on AMC, AIME, MATH, and CommonsenseQA. We
   test on MATH-500 (a held-out subset of MATH).
@@ -151,19 +151,18 @@ python -m tinker_cookbook.recipes.true_thinking_score.analyze \
     n_problems=5
 ```
 
-**DeepSeek-V3.1 (requires thinking renderer override):**
+**DeepSeek-V4.1-Flash (thinking mode is the default renderer):**
 
 ```bash
 python -m tinker_cookbook.recipes.true_thinking_score.analyze \
-    model_name=deepseek-ai/DeepSeek-V3.1 renderer_name=deepseekv3_thinking \
-    n_problems=50
+    model_name=deepseek-ai/DeepSeek-V4.1-Flash:peft:262144 n_problems=50
 ```
 
 **GSM8K, larger model:**
 
 ```bash
 python -m tinker_cookbook.recipes.true_thinking_score.analyze \
-    dataset=gsm8k model_name=Qwen/Qwen3.6-27B n_problems=50
+    dataset=gsm8k model_name=Qwen/Qwen3.8-27B n_problems=50
 ```
 
 Results are saved to `~/tinker-runs/tts/<run-name>/`:
@@ -209,7 +208,7 @@ pytest tinker_cookbook/recipes/true_thinking_score/tts_test.py -v
 | Parameter | Default | Description |
 |---|---|---|
 | `model_name` | `Qwen/Qwen3.5-4B` | Thinking model to analyze |
-| `renderer_name` | `None` (auto) | Override renderer (e.g. `deepseekv3_thinking` for DeepSeek) |
+| `renderer` | `None` (model default) | Override renderer (e.g. `renderer=tml_renderers.renderers:Qwen38.low` for less Qwen3.8 reasoning) |
 | `dataset` | `math` | Dataset: `math` (MATH-500) or `gsm8k` |
 | `n_problems` | `50` | Number of problems to analyze |
 | `concurrency` | `64` | Max parallel problems (steps within a problem are sequential) |
@@ -222,51 +221,52 @@ pytest tinker_cookbook/recipes/true_thinking_score/tts_test.py -v
 
 **50 MATH-500 problems per model, concurrency=64:**
 
-| Metric | Paper (R1-Distill-7B) | Qwen3.5-4B | Qwen3.6-27B | DeepSeek-V3.1 (671B) |
+| Metric | Paper (R1-Distill-7B) | Qwen3.5-4B | Qwen3.8-27B | DeepSeek-V4.1-Flash |
 |---|---|---|---|---|
-| Steps/problem | — | 31.7 | 27.1 | **11.3** |
-| Mean TTS | ~0.03 | 0.054 | 0.086 | **0.144** |
-| TTS >= 0.7 | 2.3% | 2.0% | 3.0% | **5.0%** |
-| TTS >= 0.3 | 6.4% | 5.7% | 11.1% | **19.1%** |
-| Decorative (<=0.005) | — | 59.3% | 55.1% | **35.1%** |
-| SV steps | — | 115 | 137 | 113 |
-| SV decorative | 12-21% | 56.5% | 54.7% | **36.3%** |
-| Accuracy | — | 58% | 60% | **70%** |
+| Steps/problem | — | 31.7 | 5.5 | **4.5** |
+| Mean TTS | ~0.03 | 0.054 | 0.183 | **0.264** |
+| TTS >= 0.7 | 2.3% | 2.0% | 9.4% | **15.2%** |
+| TTS >= 0.3 | 6.4% | 5.7% | 22.7% | **36.2%** |
+| Decorative (<=0.005) | — | 59.3% | 35.7% | **31.7%** |
+| SV steps | — | 115 | 52 | 48 |
+| SV decorative | 12-21% | 56.5% | **25.0%** | 33.3% |
+| Accuracy | — | 58% | 62% | **74%** |
 
 ### Findings
 
-1. **The paper's core claim is validated across 3 models:** The high-TTS
-   fraction is in the low single digits for both Qwen3.5-4B (2.0%) and
-   Qwen3.6-27B (3.0%) — both within ~1 point of the paper's 2.3%.
-   DeepSeek-V3.1 is higher at 5.0%, likely because its concise reasoning
-   style (11 steps vs 27-32) packs more causal content per step.
+1. **The paper's core claim holds for the long-CoT model:** Qwen3.5-4B has
+   2.0% high-TTS steps, within ~1 point of the paper's 2.3%. Qwen3.8-27B
+   (9.4%) and DeepSeek-V4.1-Flash (15.2%) are higher, likely because their
+   concise reasoning (5.5 and 4.5 steps vs 31.7) packs more causal content
+   per step.
 
-2. **Scaling reduces decorative reasoning:** DeepSeek-V3.1 (671B) has far
-   fewer decorative steps (35.1%) than Qwen models (55-59%). Among Qwen
-   models, the larger 27B also has fewer decorative steps (55.1%) than 4B
-   (59.3%).
+2. **Scaling reduces decorative reasoning:** Qwen3.8-27B (35.7%) and
+   DeepSeek-V4.1-Flash (31.7%) have far fewer decorative steps than
+   Qwen3.5-4B (59.3%).
 
-3. **Larger models are more concise:** DeepSeek-V3.1 solves problems in
-   11.3 steps on average vs 27-32 for Qwen models. Each step carries more
-   causal weight — the model "wastes" fewer steps exploring dead ends.
+3. **Larger models are more concise:** DeepSeek-V4.1-Flash solves problems in
+   4.5 steps on average and Qwen3.8-27B in 5.5, vs 31.7 for Qwen3.5-4B.
+   Qwen3.5-4B also reaches the 4096-token limit on most problems, so its
+   chain of thought is often cut off before it finishes.
 
-4. **Self-verification is often fake:** 36-57% of "Wait, let me re-check"
-   steps are decorative across all models. DeepSeek-V3.1 is the most honest
-   at 36%. This is higher than the paper's 12-21%, likely because of **step
+4. **Self-verification is often fake:** 25-57% of "Wait, let me re-check"
+   steps are decorative across all models. Qwen3.8-27B is the most honest
+   at 25%. This is higher than the paper's 12-21%, likely because of **step
    granularity**: the paper segments by sentences, bundling self-verification
    cues ("Wait") with the recomputation that follows into one step. Our
    discourse-marker segmentation splits these apart, creating short SV
    fragments (e.g. just `"Wait, let me re-check."`) that are individually
    decorative even if the surrounding recomputation is not.
 
-5. **TTS rises near the answer:** The final steps before the answer
-   consistently have the highest TTS, suggesting the model "commits" to an
-   answer path late in the chain. Early reasoning steps explore without
-   making progress.
+5. **TTS rises near the answer only for long chains of thought:** In
+   Qwen3.5-4B, the final step has a mean TTS of 0.21 vs 0.05 for earlier
+   steps, suggesting the model "commits" to an answer path late in the chain.
+   The concise models do not show this: the final step is 0.13 vs 0.19 for
+   Qwen3.8-27B, and 0.27 vs 0.24 for DeepSeek-V4.1-Flash.
 
 6. **Wrong answers have lower TTS:** Problems where the model gets the wrong
-   answer tend to have near-zero TTS across all steps — the model never
-   locks onto a viable solution path.
+   answer have near-zero TTS across all steps (mean 0.005-0.013 across the three models)
+   — the model never locks onto a viable solution path.
 
 ---
 
