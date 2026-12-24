@@ -183,8 +183,8 @@ async def incorporate_kl_penalty(
     ``kl_discount_factor > 0``, the KL penalty is transformed into discounted
     future sums before being added to advantages.
 
-    The KL direction is ``logp_sampled - logp_base``, so ``avg_kl`` represents
-    ``-KL[current || base]`` in expectation.
+    The KL direction is ``logp_sampled - logp_base``, so ``avg_kl`` estimates
+    ``KL[sampling || base]`` in expectation.
 
     Args:
         data_D (list[tinker.Datum]): List of datums whose ``advantages`` in
