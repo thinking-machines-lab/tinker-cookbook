@@ -184,6 +184,10 @@ class RLTestSetEvaluator(SamplingClientEvaluator):
     Args:
         dataset (RLDataset): The test/validation RL dataset.
         max_tokens (int): Maximum number of tokens per completion.
+        temperature (float): Sampling temperature for eval rollouts. Eval
+            rollouts do not feed back into the training loss or optional KL
+            penalty, so this can differ from the train-time rollout
+            temperature; set it to match your intended serving decoder.
         name (str): Prefix added to all returned metric keys (default
             ``"test"``).
         num_groups_to_log (int): Number of leading groups for which full
@@ -200,9 +204,11 @@ class RLTestSetEvaluator(SamplingClientEvaluator):
         num_groups_to_log: int = 4,
         *,
         catch_group_errors: bool = False,
+        temperature: float = 1.0,
     ):
         self.rollout_loops_P: Sequence[RolloutLoop] = dataset_to_rollout_loops(dataset)
         self.max_tokens = max_tokens
+        self.temperature = temperature
         self.name = name
         self.num_groups_to_log = num_groups_to_log
         self.catch_group_errors = catch_group_errors
@@ -282,7 +288,9 @@ class RLTestSetEvaluator(SamplingClientEvaluator):
                 sampling_client, rollout_summary_export=rollout_summary_export, store=store
             )
 
-        policy = TinkerTokenCompleter(sampling_client, max_tokens=self.max_tokens)
+        policy = TinkerTokenCompleter(
+            sampling_client, max_tokens=self.max_tokens, temperature=self.temperature
+        )
         return await self.eval_token_completer(
             policy,
             rollout_summary_export=rollout_summary_export,
@@ -303,7 +311,7 @@ class RLTestSetEvaluator(SamplingClientEvaluator):
                     sampling_client,
                     builder,
                     max_tokens=self.max_tokens,
-                    temperature=1.0,
+                    temperature=self.temperature,
                     do_remove_constant_reward_groups=False,
                     enable_logging=i < self.num_groups_to_log,
                     catch_group_errors=self.catch_group_errors,
