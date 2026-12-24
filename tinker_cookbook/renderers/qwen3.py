@@ -289,14 +289,14 @@ class Qwen3Renderer(Renderer):
             output_content = self._wrap_qwen_tool_response(output_content)
 
         # Handle tool_calls field
-        if "tool_calls" in message:
+        if tool_calls := message.get("tool_calls"):
             # The template separates the calls from the text before them, and from each
             # other, but writes nothing before the first when there is no text:
             # `{%- if (loop.first and content) or (not loop.first) %}{{- \'\\n\' }}`.
             calls = "\n".join(
                 [
                     f"<tool_call>\n{json.dumps(_tool_call_payload(tool_call))}\n</tool_call>"
-                    for tool_call in message["tool_calls"]
+                    for tool_call in tool_calls
                 ]
             )
             output_content += ("\n" if has_text else "") + calls
@@ -795,7 +795,7 @@ class Qwen3VLRenderer(Qwen3Renderer):
         if message["role"] == "tool":
             output_chunks = self._wrap_qwen_tool_response_chunks(output_chunks)
 
-        if "tool_calls" in message:
+        if message.get("tool_calls"):
             output_chunks += self._format_tool_calls_chunks(message)
         next_is_tool = (
             grouping and ctx.next_message is not None and ctx.next_message["role"] == "tool"
