@@ -1,7 +1,7 @@
 """IFEval benchmark -- instruction-following verification.
 
 Dataset: ``google/IFEval`` on HuggingFace (541 examples, split="train").
-Metric: Strict accuracy (fraction of prompts where ALL constraints are satisfied).
+Metrics: Strict and loose prompt accuracy, plus mean instruction fraction.
 Pattern: Single-turn ``MessageEnv`` + programmatic grading (multi-verifier).
 """
 
@@ -59,16 +59,35 @@ class IFEvalMessageEnv(MessageEnv):
         return self._messages
 
     async def step(self, message: Message) -> MessageStepResult:
-        from tinker_cookbook.eval.benchmarks._ifeval_verify import verify_all_instructions
+        from tinker_cookbook.eval.benchmarks._ifeval_verify import (
+            verify_all_instructions,
+            verify_instruction,
+        )
 
         response = get_text_content(message)
         fraction, _ = verify_all_instructions(response, self.instruction_ids, self.kwargs_list)
         correct = fraction == 1.0
+        lines = response.split("\n")
+        variants = (
+            response,
+            "\n".join(lines[1:]).strip(),
+            "\n".join(lines[:-1]).strip(),
+            "\n".join(lines[1:-1]).strip(),
+        )
+        loose_responses = dict.fromkeys((*variants, *(text.replace("*", "") for text in variants)))
+        loose_correct = all(
+            any(text.strip() and verify_instruction(iid, text, kwargs) for text in loose_responses)
+            for iid, kwargs in zip(self.instruction_ids, self.kwargs_list, strict=True)
+        )
         return MessageStepResult(
             reward=1.0 if correct else 0.0,
             episode_done=True,
             next_messages=[],
-            metrics={"correct": float(correct), "fraction": fraction},
+            metrics={
+                "correct": float(correct),
+                "fraction": fraction,
+                "loose_correct": float(loose_correct),
+            },
             logs={
                 "example_id": self.example_id,
                 "input": str(self._messages[-1]["content"])[:200] if self._messages else "",
@@ -122,18 +141,28 @@ class IFEvalBenchmarkBuilder(BenchmarkBuilder):
         strict_correct = sum(1 for r in rewards if r > 0)
         strict_acc = strict_correct / len(rewards) if rewards else 0.0
 
-        total_fraction = sum(m.get("fraction", 0.0) for m in metrics_list)
-        loose_acc = total_fraction / len(metrics_list) if metrics_list else 0.0
+        metrics = {
+            "ifeval/strict_accuracy": strict_acc,
+            "ifeval/mean_instruction_fraction": (
+                sum(m.get("fraction", 0.0) for m in metrics_list) / len(metrics_list)
+                if metrics_list
+                else 0.0
+            ),
+        }
+        # Older cached successful rollouts contain only strict scores and instruction fractions.
+        if not any("fraction" in m and "loose_correct" not in m for m in metrics_list):
+            metrics["ifeval/loose_accuracy"] = (
+                sum(m.get("loose_correct", 0.0) for m in metrics_list) / len(metrics_list)
+                if metrics_list
+                else 0.0
+            )
 
         return BenchmarkResult(
             name=self.name,
             score=strict_acc,
             num_examples=len(rewards),
             num_correct=strict_correct,
-            metrics={
-                "ifeval/strict_accuracy": strict_acc,
-                "ifeval/loose_accuracy": loose_acc,
-            },
+            metrics=metrics,
         )
 
 
