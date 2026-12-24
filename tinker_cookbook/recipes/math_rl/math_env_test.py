@@ -129,6 +129,16 @@ class TestGradeAnswer:
         # \frac{3}{4} vs 0.75 is caught by the sympy fallback
         assert grade_answer("\\frac{3}{4}", "0.75") is True
 
+    def test_mixed_number_keeps_fraction_separate(self):
+        assert grade_answer("2 3/4", "11/4")
+        assert not grade_answer("2 3/4", "23/4")
+        assert not grade_answer("23/4", "2 3/4")
+
+    @pytest.mark.parametrize("answer", ["-1 1/2", r"-1\frac{1}{2}"])
+    def test_mixed_number_sign_applies_to_the_fraction(self, answer: str):
+        assert grade_answer(answer, "-1.5")
+        assert not grade_answer(answer, "-0.5")
+
     def test_integer_mismatch_strict(self):
         # If ground truth is an integer, given answer must also be an integer
         assert grade_answer("5.0", "5") is True
