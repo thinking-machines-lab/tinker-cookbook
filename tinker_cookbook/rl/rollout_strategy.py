@@ -118,18 +118,14 @@ async def _cancel_pending_on_error(
 
 @dataclass(frozen=True)
 class FailFast(RolloutStrategy):
-    """Default strategy: any trajectory error crashes the group.
-
-    Produces identical behaviour to the original ``asyncio.gather(...)``
-    path — no error tolerance, no overhead.
-    """
+    """Default strategy: a trajectory error cancels the rest of the group."""
 
     async def execute(
         self,
         env_group_builder: EnvGroupBuilder,
         policy: TokenCompleter,
     ) -> RolloutResult:
-        """Run all rollouts concurrently, raising immediately on any failure.
+        """Run all rollouts concurrently, cleaning up siblings on failure.
 
         Args:
             env_group_builder (EnvGroupBuilder): Builder used to create the
@@ -140,16 +136,15 @@ class FailFast(RolloutStrategy):
             RolloutResult: Result with all trajectories and an empty error list.
 
         Raises:
-            Exception: Any exception raised by a single rollout propagates
-                immediately, cancelling the remaining rollouts.
+            Exception: The first rollout exception propagates after the
+                remaining rollouts have been cancelled and awaited.
         """
         from tinker_cookbook.rl.rollouts import do_single_rollout
 
         envs = await env_group_builder.make_envs()
-        trajectories: list[Trajectory] = list(
-            await asyncio.gather(*[do_single_rollout(policy, env) for env in envs])
-        )
-        return RolloutResult(trajectories=trajectories, envs=envs, errors=[])
+        tasks = [asyncio.create_task(do_single_rollout(policy, env)) for env in envs]
+        trajectories = await _cancel_pending_on_error(set(tasks), asyncio.gather(*tasks))
+        return RolloutResult(trajectories=list(trajectories), envs=envs, errors=[])
 
 
 @dataclass(frozen=True)

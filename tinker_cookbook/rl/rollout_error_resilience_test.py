@@ -218,6 +218,35 @@ class TestFailFastStrategy:
         assert len(tg.trajectories_G) == 3
         assert tg.rollout_errors == []
 
+    def test_failure_waits_for_sibling_rollout_cleanup(self):
+        async def run():
+            sibling_started = asyncio.Event()
+            sibling_cleaned_up = asyncio.Event()
+
+            class SlowEnv(_FakeEnv):
+                async def step(self, action, *, extra=None) -> StepResult:
+                    sibling_started.set()
+                    try:
+                        return await asyncio.Future[StepResult]()
+                    finally:
+                        await asyncio.sleep(0)
+                        sibling_cleaned_up.set()
+
+            class FailingEnv(_FakeEnv):
+                async def step(self, action, *, extra=None):
+                    await sibling_started.wait()
+                    raise RuntimeError("environment failed")
+
+            class Builder(_FakeEnvGroupBuilder):
+                async def make_envs(self):
+                    return [SlowEnv(), FailingEnv()]
+
+            with pytest.raises(RuntimeError, match="environment failed"):
+                await do_group_rollout(Builder(), _FakePolicy())
+            assert sibling_cleaned_up.is_set()
+
+        asyncio.run(run())
+
     def test_cancelled_error_propagates(self):
         builder = _FakeEnvGroupBuilder(n_envs=2)
         policy = _FakePolicy(fail_indices={0}, error=asyncio.CancelledError())
