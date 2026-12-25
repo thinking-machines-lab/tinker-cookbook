@@ -9,22 +9,16 @@ from __future__ import annotations
 
 import asyncio
 import pickle
-import warnings
 from collections.abc import Sequence
 from typing import Any, cast
 
 import pytest
 import tinker
+from tml_renderers.renderer import Renderer
 
 from tinker_cookbook.completers import TokenCompleter, TokensWithLogprobs
-from tinker_cookbook.renderers import Renderer
-from tinker_cookbook.renderers.base import (
-    Message,
-    ParseTermination,
-    ToolCall,
-    ToolSpec,
-    UnparsedToolCall,
-)
+from tinker_cookbook.messages import Message, ToolCall, ToolSpec, UnparsedToolCall
+from tinker_cookbook.parsing import ParseTermination
 from tinker_cookbook.rl.rollout_limits import (
     ParseErrorPolicy,
     RolloutLimits,
@@ -42,7 +36,6 @@ from tinker_cookbook.rl.rollout_settings import with_rollout_settings
 from tinker_cookbook.rl.rollout_strategy import (
     FailFast,
     MinViableGroup,
-    RetryOnFailure,
     RolloutResult,
     RolloutStrategy,
 )
@@ -54,6 +47,8 @@ from tinker_cookbook.tool_use.agent_tool_message_env import (
 )
 from tinker_cookbook.tool_use.tools import simple_tool_result
 from tinker_cookbook.tool_use.types import ToolInput, ToolResult
+
+pytestmark = pytest.mark.usefixtures("fake_renderer")
 
 # ---------------------------------------------------------------------------
 # Preset construction
@@ -155,7 +150,7 @@ class _ScriptedRenderer:
         self._parse_results = list(parse_results)
         self.tokens_per_message = tokens_per_message
 
-    def get_stop_sequences(self) -> list[str]:
+    def stop(self) -> list[str]:
         return ["<stop>"]
 
     def build_generation_prompt(self, messages: list[Message], **kwargs: Any) -> tinker.ModelInput:
@@ -410,8 +405,6 @@ class TestTrainerDefaultResolution:
         @dataclass
         class _Cfg:
             model_name: str
-            termination: Any = None
-            rollout_error_tolerance: Any = None
             catch_group_errors: bool | None = None
 
         return train, cast(Any, _Cfg(model_name=model_name, **overrides))
@@ -433,46 +426,6 @@ class TestTrainerDefaultResolution:
         assert train.Config.effective_catch_group_errors(cfg) is False
         train, cfg = self._config("Qwen/Qwen3.5-4B", catch_group_errors=True)
         assert train.Config.effective_catch_group_errors(cfg) is True
-
-    def test_deprecated_config_overrides_win_over_model_default(self):
-        explicit = TerminationRewardPolicy(zero_reward_on_limit=False)
-        train, cfg = self._config(
-            "thinkingmachines/Inkling",
-            termination=explicit,
-            rollout_error_tolerance=False,
-        )
-        assert train._default_termination(cfg) is explicit
-        assert isinstance(train._default_rollout_strategy(cfg), FailFast)
-        assert train.Config.effective_catch_group_errors(cfg) is False
-        with pytest.warns(DeprecationWarning) as caught:
-            train._warn_deprecated_rollout_overrides(cfg)
-        assert [str(w.message).split("'")[1] for w in caught] == [
-            "Config.rollout_error_tolerance",
-            "Config.termination",
-        ]
-
-    def test_deprecated_rollout_error_tolerance_still_turns_on_group_error_catching(self):
-        """On a model whose default is FailFast, an error-tolerant
-        rollout_error_tolerance keeps skipping failed groups, as it did before
-        catch_group_errors existed."""
-        for tolerance in (True, RetryOnFailure(max_retries=1), MinViableGroup()):
-            train, cfg = self._config("Qwen/Qwen3.5-4B", rollout_error_tolerance=tolerance)
-            assert train.Config.effective_catch_group_errors(cfg) is True
-        train, cfg = self._config("Qwen/Qwen3.5-4B", rollout_error_tolerance=False)
-        assert train.Config.effective_catch_group_errors(cfg) is False
-
-    def test_default_config_emits_no_deprecation_warning(self):
-        train, cfg = self._config("thinkingmachines/Inkling")
-        with warnings.catch_warnings():
-            warnings.simplefilter("error")
-            train._warn_deprecated_rollout_overrides(cfg)
-
-    def test_deprecated_effective_accessors_warn_and_still_resolve(self):
-        train, cfg = self._config("thinkingmachines/Inkling")
-        with pytest.warns(DeprecationWarning, match="Config.effective_termination"):
-            assert train.Config.effective_termination(cfg) == agentic().termination
-        with pytest.warns(DeprecationWarning, match="Config.effective_rollout_strategy"):
-            assert isinstance(train.Config.effective_rollout_strategy(cfg), MinViableGroup)
 
 
 class TestModelNameDefault:

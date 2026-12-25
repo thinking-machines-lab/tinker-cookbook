@@ -6,10 +6,10 @@ from types import SimpleNamespace
 from typing import cast
 
 import pytest
+from tml_renderers.renderer import Renderer
 
-from tinker_cookbook import renderers
 from tinker_cookbook.eval.benchmarks._types import BenchmarkResult
-from tinker_cookbook.renderers import Message
+from tinker_cookbook.messages import Message
 from tinker_cookbook.rl.types import Trajectory, TrajectoryGroup
 
 from .data import ForecastExample
@@ -119,7 +119,7 @@ def test_training_dataset_repeats_complete_epochs() -> None:
         examples,
         batch_size=2,
         group_size=1,
-        renderer=cast(renderers.Renderer, None),
+        renderer=cast(Renderer, None),
         epochs=3,
     )
 
@@ -153,7 +153,7 @@ def test_group_metrics_include_truncated_rollouts() -> None:
     truncated = cast(Trajectory, SimpleNamespace(transitions=[SimpleNamespace(logs={})]))
     builder = ForecastGroupBuilder(
         example=_example(),
-        renderer=cast(renderers.Renderer, None),
+        renderer=cast(Renderer, None),
         group_size=2,
     )
 
@@ -203,9 +203,7 @@ def _fake_group(forecasts: list[str], outcome: int) -> Trajectory:
 
 def test_forecast_evaluator_adds_auc_by_tag(monkeypatch: pytest.MonkeyPatch) -> None:
     examples = [_example(outcome=1), _example(outcome=0), _example(outcome=1), _example(outcome=0)]
-    dataset = ForecastRLDataset(
-        examples, batch_size=4, group_size=1, renderer=cast(renderers.Renderer, None)
-    )
+    dataset = ForecastRLDataset(examples, batch_size=4, group_size=1, renderer=cast(Renderer, None))
     evaluator = ForecastEvaluator(dataset, max_tokens=8)
 
     def fake_base(self, results, export, *, store=None):

@@ -32,13 +32,13 @@ from typing import TYPE_CHECKING, Literal, TypedDict
 
 import chz
 import tinker
+from tml_renderers import renderers
+from tml_renderers.renderer import Parser, Renderer
 
 from tinker_cookbook.audio_processing_utils import audio_file_data_uri
 from tinker_cookbook.completers import StopCondition
-from tinker_cookbook.recipes.audio.data import audio_renderer
+from tinker_cookbook.recipes.audio.data import render_audio_prompt
 from tinker_cookbook.recipes.audio.grading import clip_wer, parse_response_text
-from tinker_cookbook.renderers import Renderer
-from tinker_cookbook.renderers.tml_v0 import TmlV0Renderer
 from tinker_cookbook.rl.types import (
     Action,
     ActionExtra,
@@ -159,22 +159,24 @@ class ExpressoEnv(Env):
     def __init__(
         self,
         clip: Clip,
-        renderer: Renderer,
+        renderer: renderers.Inkling,
         prompt: tinker.ModelInput,
+        parser: Parser,
         emotion_coef: float,
         wer_coef: float,
     ):
         self.clip = clip
         self.renderer = renderer
         self.prompt = prompt
+        self.parser = parser
         self.emotion_coef = emotion_coef
         self.wer_coef = wer_coef
 
     async def initial_observation(self) -> tuple[Observation, StopCondition]:
-        return self.prompt, self.renderer.get_stop_sequences()
+        return self.prompt, self.renderer.stop()
 
     async def step(self, action: Action, *, extra: ActionExtra | None = None) -> StepResult:
-        response, termination = parse_response_text(self.renderer, action)
+        response, termination = parse_response_text(self.renderer, self.parser, action)
         scored = score_response(self.clip, response)
         # The format *metric* additionally requires a clean stop-sequence stop;
         # the task rewards only care whether the response parsed.
@@ -226,7 +228,7 @@ class ExpressoGroupBuilder(EnvGroupBuilder):
     """Builds ``num_envs`` rollouts of the same clip (the GRPO group)."""
 
     clip: Clip
-    renderer: TmlV0Renderer
+    renderer: renderers.Inkling
     num_envs: int
     emotion_coef: float
     wer_coef: float
@@ -234,12 +236,13 @@ class ExpressoGroupBuilder(EnvGroupBuilder):
     async def make_envs(self) -> Sequence[Env]:
         # Render once per group: DMel-encoding the audio is the expensive part,
         # and all envs in the group share the same prompt.
-        prompt = self.renderer.build_generation_prompt(prompt_messages(self.clip))
+        prompt, parser = render_audio_prompt(self.renderer, prompt_messages(self.clip))
         return [
             ExpressoEnv(
                 clip=self.clip,
                 renderer=self.renderer,
                 prompt=prompt,
+                parser=parser,
                 emotion_coef=self.emotion_coef,
                 wer_coef=self.wer_coef,
             )
@@ -259,7 +262,7 @@ class ExpressoRLDataset(RLDataset):
         clips: Sequence[Clip],
         batch_size: int,
         group_size: int,
-        renderer: TmlV0Renderer,
+        renderer: renderers.Inkling,
         emotion_coef: float,
         wer_coef: float,
     ):
@@ -289,7 +292,7 @@ class ExpressoRLDataset(RLDataset):
 
 @chz.chz
 class ExpressoRLDatasetBuilder(RLDatasetBuilder):
-    model_name: str
+    renderer: renderers.Inkling
     data_dir: str
     batch_size: int  # clip groups per training batch
     group_size: int  # rollouts per clip
@@ -301,8 +304,10 @@ class ExpressoRLDatasetBuilder(RLDatasetBuilder):
     # so warm-started RL trains on data disjoint from the SFT stage.
     split: Split = "rl_train"
 
+    def get_renderer(self) -> Renderer | None:
+        return self.renderer
+
     async def __call__(self) -> tuple[ExpressoRLDataset, None]:
-        renderer = audio_renderer(self.model_name)
         clips = load_clips(self.data_dir, self.split, self.n_train, self.seed)
         # Test metrics come from the ExpressoEvaluator (corpus WER, saved
         # rollouts), not from a test RLDataset.
@@ -310,7 +315,7 @@ class ExpressoRLDatasetBuilder(RLDatasetBuilder):
             clips=clips,
             batch_size=self.batch_size,
             group_size=self.group_size,
-            renderer=renderer,
+            renderer=self.renderer,
             emotion_coef=self.emotion_coef,
             wer_coef=self.wer_coef,
         ), None

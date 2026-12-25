@@ -32,6 +32,7 @@ from datetime import datetime
 from pathlib import Path
 
 import chz
+from tml_renderers.renderer import Renderer
 
 from tinker_cookbook import checkpoint_utils, cli_utils
 from tinker_cookbook.distillation import sdft
@@ -46,7 +47,7 @@ class CLIConfig:
     # Model
     model_name: str = "Qwen/Qwen3.6-35B-A3B"
     lora_rank: int = 64
-    renderer_name: str | None = None
+    renderer: Renderer | None = None
     load_checkpoint_path: str | None = None
 
     # Dataset
@@ -96,10 +97,9 @@ async def cli_main(cli_config: CLIConfig) -> None:
         ToolAlpacaSDFTBuilder,
     )
 
-    # Resolve renderer name
-    renderer_name = await checkpoint_utils.resolve_renderer_name_from_checkpoint_or_default_async(
+    renderer = await checkpoint_utils.resolve_renderer_async(
         model_name=cli_config.model_name,
-        explicit_renderer_name=cli_config.renderer_name,
+        renderer=cli_config.renderer,
         load_checkpoint_path=cli_config.load_checkpoint_path,
         base_url=cli_config.base_url,
     )
@@ -123,16 +123,14 @@ async def cli_main(cli_config: CLIConfig) -> None:
         builder = SciKnowEvalSDFTBuilder(
             groups_per_batch=cli_config.groups_per_batch,
             group_size=cli_config.group_size,
-            model_name_for_tokenizer=cli_config.model_name,
-            renderer_name=renderer_name,
+            renderer=renderer,
             domain=cli_config.sciknoweval_domain,
         )
     elif cli_config.dataset == "toolalpaca":
         builder = ToolAlpacaSDFTBuilder(
             groups_per_batch=cli_config.groups_per_batch,
             group_size=cli_config.group_size,
-            model_name_for_tokenizer=cli_config.model_name,
-            renderer_name=renderer_name,
+            renderer=renderer,
             data_path=cli_config.toolalpaca_data_path,
         )
     else:
@@ -144,7 +142,7 @@ async def cli_main(cli_config: CLIConfig) -> None:
     config = sdft.Config(
         model_name=cli_config.model_name,
         recipe_name="recipe_sdft",
-        renderer_name=renderer_name,
+        renderer=renderer,
         lora_rank=cli_config.lora_rank,
         base_url=cli_config.base_url,
         learning_rate=cli_config.learning_rate,

@@ -22,8 +22,9 @@ All from `tinker_cookbook.recipes.preference.datasets`.
 
 ```python
 import chz
+from tml_renderers.renderer import Renderer
 
-from tinker_cookbook import checkpoint_utils, cli_utils, model_info
+from tinker_cookbook import checkpoint_utils, cli_utils
 from tinker_cookbook.preference import train_dpo
 from tinker_cookbook.preference.dpo_datasets import DPODatasetBuilderFromComparisons
 from tinker_cookbook.recipes.preference.datasets import (
@@ -38,7 +39,7 @@ class CLIConfig:
     model_name: str = "thinkingmachines/Inkling-2-Mini-Base"
     dataset: str = "hhh"  # hhh, helpsteer3, or ultrafeedback
     load_checkpoint_path: str | None = None
-    renderer_name: str | None = None
+    renderer: Renderer | None = None
     learning_rate: float = 1e-5
     lr_schedule: LRSchedule = "linear"
     dpo_beta: float = 0.1
@@ -58,14 +59,13 @@ COMPARISON_BUILDERS = {
 
 
 def cli_main(cli_config: CLIConfig):
-    renderer_name = checkpoint_utils.resolve_renderer_name_from_checkpoint_or_default(
+    renderer = checkpoint_utils.resolve_renderer(
         model_name=cli_config.model_name,
-        explicit_renderer_name=cli_config.renderer_name,
+        renderer=cli_config.renderer,
         load_checkpoint_path=cli_config.load_checkpoint_path,
     )
     common_config = ChatDatasetBuilderCommonConfig(
-        model_name_for_tokenizer=cli_config.model_name,
-        renderer_name=renderer_name,
+        renderer=renderer,
         max_length=cli_config.max_length,
         batch_size=cli_config.batch_size,
     )
@@ -79,7 +79,6 @@ def cli_main(cli_config: CLIConfig):
     config = train_dpo.Config(
         log_path=log_path,
         model_name=cli_config.model_name,
-        renderer_name=renderer_name,
         dataset_builder=dataset,
         learning_rate=cli_config.learning_rate,
         lr_schedule=cli_config.lr_schedule,
@@ -100,7 +99,7 @@ if __name__ == "__main__":
 
 ```python
 from tinker_cookbook.preference.dpo_datasets import ComparisonBuilder
-from tinker_cookbook.renderers.base import Message
+from tinker_cookbook.messages import Message
 
 class MyComparisonBuilder(ComparisonBuilder):
     async def __call__(self) -> list[tuple[list[Message], list[Message]]]:
@@ -144,13 +143,16 @@ import asyncio
 from pathlib import Path
 
 import chz
+from tml_renderers import renderers
+from tinker_cookbook.model_info import get_default_renderer
+from tml_renderers.renderer import Renderer
 
-from tinker_cookbook import checkpoint_utils, cli_utils, model_info
+from tinker_cookbook import checkpoint_utils, cli_utils
 from tinker_cookbook.preference.preference_datasets import ChatDatasetBuilderFromComparisons
 from tinker_cookbook.preference.types import PreferenceModelBuilderFromChatRenderer
 from tinker_cookbook.recipes.chat_sl.chat_datasets import NoRobotsBuilder
 from tinker_cookbook.recipes.preference.datasets import HHHComparisonBuilder
-from tinker_cookbook.renderers import TrainOnWhat
+from tinker_cookbook.messages import TrainOnWhat
 from tinker_cookbook.rl import preference_envs, train
 from tinker_cookbook.supervised import train as supervised_train
 from tinker_cookbook.supervised.types import ChatDatasetBuilderCommonConfig
@@ -159,7 +161,7 @@ from tinker_cookbook.supervised.types import ChatDatasetBuilderCommonConfig
 @chz.chz
 class CLIConfig:
     base_model: str = "thinkingmachines/Inkling-2-Mini-Base"
-    renderer_name: str | None = None  # policy renderer; tml_v0 for Mini-Base
+    renderer: Renderer | None = None  # policy renderer
     lora_rank: int = 64
     batch_size: int = 256
     max_length: int = 16384
@@ -171,23 +173,23 @@ class CLIConfig:
     max_steps: int | None = None
 
 
-def policy_renderer_name(cli: CLIConfig) -> str:
-    if cli.renderer_name is not None:
-        return cli.renderer_name
+def policy_renderer(cli: CLIConfig) -> Renderer:
+    if cli.renderer is not None:
+        return cli.renderer
+    # Teach the Mini-Base policy the Inkling chat format, not its default Inkling2RoleColon format.
     if cli.base_model.split(":", 1)[0] == "thinkingmachines/Inkling-2-Mini-Base":
-        return "tml_v0"
-    return model_info.get_recommended_renderer_name(cli.base_model)
+        return renderers.Inkling2()
+    return get_default_renderer(cli.base_model)
 
 
 def sft_stage(cli: CLIConfig, log_path: str):
-    renderer_name = policy_renderer_name(cli)
     common = ChatDatasetBuilderCommonConfig(
-        model_name_for_tokenizer=cli.base_model, renderer_name=renderer_name,
+        renderer=policy_renderer(cli),
         max_length=cli.max_length, batch_size=cli.batch_size,
         train_on_what=TrainOnWhat.ALL_ASSISTANT_MESSAGES,
     )
     config = supervised_train.Config(
-        log_path=log_path, model_name=cli.base_model, renderer_name=renderer_name,
+        log_path=log_path, model_name=cli.base_model,
         dataset_builder=NoRobotsBuilder(common_config=common),
         learning_rate=cli.sft_learning_rate, lr_schedule="linear",
         num_epochs=1, lora_rank=cli.lora_rank, max_steps=cli.max_steps,
@@ -197,14 +199,13 @@ def sft_stage(cli: CLIConfig, log_path: str):
 
 def train_rm(cli: CLIConfig, log_path: str):
     # The RM trains on the first weight-1 token as the "A"/"B" label.
-    # tml_v0 puts <|message_model|> there; the registry renderer puts the label.
-    renderer_name = model_info.get_recommended_renderer_name(cli.base_model)
+    # renderers.Inkling2 puts <|message_model|> there; the default renderer puts the label.
     common = ChatDatasetBuilderCommonConfig(
-        model_name_for_tokenizer=cli.base_model, renderer_name=renderer_name,
+        renderer=get_default_renderer(cli.base_model),
         max_length=cli.max_length, batch_size=cli.batch_size,
     )
     config = supervised_train.Config(
-        log_path=log_path, model_name=cli.base_model, renderer_name=renderer_name,
+        log_path=log_path, model_name=cli.base_model,
         dataset_builder=ChatDatasetBuilderFromComparisons(
             common_config=common, comparison_builder=HHHComparisonBuilder()
         ),
@@ -219,17 +220,15 @@ async def train_rl(cli: CLIConfig, log_path: str, sft_log: str, rm_log: str):
     rm_ckpt = checkpoint_utils.get_last_checkpoint(rm_log)
     assert sft_ckpt and rm_ckpt, "SFT and RM checkpoints required"
 
-    renderer_name = policy_renderer_name(cli)
     preference_model = PreferenceModelBuilderFromChatRenderer(
-        renderer_name=model_info.get_recommended_renderer_name(cli.base_model),
-        model_name=cli.base_model,
+        renderer=get_default_renderer(cli.base_model),
         rm_weights_path=rm_ckpt.sampler_path,
     )
     config = train.Config(
-        model_name=cli.base_model, renderer_name=renderer_name,
+        model_name=cli.base_model,
         dataset_builder=preference_envs.PairwisePreferenceRLDatasetBuilder(
             comparison_builder=HHHComparisonBuilder(),
-            policy_renderer_name=renderer_name, policy_model_name=cli.base_model,
+            policy_renderer=policy_renderer(cli),
             preference_model_builder=preference_model,
             batch_size=cli.batch_size, group_size=cli.rl_group_size,
             tournament_pattern=preference_envs.TournamentPattern.ALL_PAIRS_BOTH_WAYS,

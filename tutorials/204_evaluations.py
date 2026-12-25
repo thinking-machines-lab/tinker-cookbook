@@ -42,21 +42,29 @@ def _():
     import tinker
     import torch
     from tinker import TensorData
+    from tml_renderers import renderers
+    from tml_renderers import tinker as tml_tinker
 
     from tinker_cookbook.eval.evaluators import (
         SamplingClientEvaluator,
         TrainingClientEvaluator,
     )
-    from tinker_cookbook.renderers import get_renderer, get_text_content
+    from tinker_cookbook.messages import get_text_content
+    from tinker_cookbook.parsing import decoded_reply, parse_reply
+    from tinker_cookbook.third_party.tml_renderers_compat import tinker_messages_to_message_list
 
     return (
+        get_text_content,
+        renderers,
+        decoded_reply,
+        parse_reply,
         SamplingClientEvaluator,
         TensorData,
-        TrainingClientEvaluator,
-        get_renderer,
-        get_text_content,
         tinker,
+        tinker_messages_to_message_list,
+        tml_tinker,
         torch,
+        TrainingClientEvaluator,
     )
 
 
@@ -100,7 +108,7 @@ def _(mo):
 
 
 @app.cell
-async def _(TensorData, api_key, get_renderer, mo, tinker, torch):
+async def _(TensorData, api_key, mo, renderers, tinker, torch):
     import os
 
     mo.stop(
@@ -118,7 +126,7 @@ async def _(TensorData, api_key, get_renderer, mo, tinker, torch):
         base_model=MODEL_NAME, rank=16
     )
     tokenizer = training_client.get_tokenizer()
-    renderer = get_renderer("qwen3_5_disable_thinking", tokenizer)
+    renderer = renderers.Qwen35.disable_thinking()
 
     # Prepare held-out SFT data for the NLL evaluator
     eval_examples = [
@@ -206,7 +214,15 @@ def _(mo):
 
 
 @app.cell
-def _(SamplingClientEvaluator, get_text_content, tinker):
+def _(
+    SamplingClientEvaluator,
+    decoded_reply,
+    get_text_content,
+    parse_reply,
+    tinker,
+    tinker_messages_to_message_list,
+    tml_tinker,
+):
     class AccuracyEvaluator(SamplingClientEvaluator):
         """Sample answers and check if they contain the expected string."""
 
@@ -220,8 +236,11 @@ def _(SamplingClientEvaluator, get_text_content, tinker):
 
             for question, expected_answer in self.qa_pairs:
                 messages = [{"role": "user", "content": question}]
-                prompt = self.renderer.build_generation_prompt(messages)
-                stop = self.renderer.get_stop_sequences()
+                _spans, parser = self.renderer.render_for_completion(
+                    tinker_messages_to_message_list(messages)
+                )
+                prompt = tml_tinker.token_spans_to_tinker_model_input(_spans)
+                stop = self.renderer.stop()
 
                 result = await sampling_client.sample(
                     prompt=prompt,
@@ -232,7 +251,10 @@ def _(SamplingClientEvaluator, get_text_content, tinker):
                 )
 
                 tokens = result.sequences[0].tokens
-                parsed, _ = self.renderer.parse_response(tokens)
+                try:
+                    parsed = parse_reply(parser, tokens)
+                except ValueError:
+                    parsed = decoded_reply(self.renderer, tokens)
                 response_text = get_text_content(parsed).lower()
 
                 if expected_answer.lower() in response_text:

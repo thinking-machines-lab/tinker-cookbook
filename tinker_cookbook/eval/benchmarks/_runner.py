@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from tinker_cookbook.stores.storage import Storage
 
 import tinker
+from tml_renderers.renderer import Renderer
 
 from tinker_cookbook.completers import TinkerTokenCompleter
 from tinker_cookbook.eval.benchmarks._types import (
@@ -47,7 +48,6 @@ from tinker_cookbook.eval.benchmarks._types import (
     TurnRole,
 )
 from tinker_cookbook.exceptions import BenchmarkNotFoundError, EvalTimeoutError
-from tinker_cookbook.renderers.base import Renderer
 from tinker_cookbook.rl.rollouts import do_single_rollout
 from tinker_cookbook.rl.types import Env, Trajectory
 
@@ -440,7 +440,7 @@ async def run_benchmark(
             global :data:`REGISTRY`.
         sampling_client: Tinker sampling client for model generation.
         renderer: Renderer for tokenization and prompt building. Must match
-            the model family (e.g. ``"qwen3_5"`` for Qwen3.5 models).
+            the model family (e.g. ``renderers.Qwen35()`` for Qwen3.5 models).
         config: Runtime configuration controlling concurrency, timeouts,
             generation parameters, and optional customization hooks
             (``system_prompt``, ``grade_fn``). See :class:`BenchmarkConfig`.

@@ -5,6 +5,7 @@ Basic CLI for training with Direct Preference Optimization (DPO). It only suppor
 from datetime import datetime
 
 import chz
+from tml_renderers.renderer import Renderer
 
 from tinker_cookbook import checkpoint_utils, cli_utils
 from tinker_cookbook.preference import train_dpo
@@ -25,7 +26,7 @@ class CLIConfig:
     model_name: str = "thinkingmachines/Inkling-2-Mini-Base"
     dataset: str = "hhh"  # or path like tinker_cookbook.preference.preference_datasets:HHHBuilder
     load_checkpoint_path: str | None = None
-    renderer_name: str | None = None
+    renderer: Renderer | None = None
 
     # Training parameters
     learning_rate: float = 1e-5
@@ -56,14 +57,13 @@ class CLIConfig:
 def get_dataset_builder(
     dataset: str,
     model_name: str,
-    renderer_name: str,
+    renderer: Renderer,
     max_length: int | None,
     batch_size: int,
 ) -> ChatDatasetBuilder:
     """Get the appropriate dataset builder for DPO training."""
     common_config = ChatDatasetBuilderCommonConfig(
-        model_name_for_tokenizer=model_name,
-        renderer_name=renderer_name,
+        renderer=renderer,
         max_length=max_length,
         batch_size=batch_size,
     )
@@ -87,9 +87,9 @@ def get_dataset_builder(
 def cli_main(cli_config: CLIConfig):
     """Main CLI function that builds the full config and calls the training function."""
     # Build full config
-    renderer_name = checkpoint_utils.resolve_renderer_name_from_checkpoint_or_default(
+    renderer = checkpoint_utils.resolve_renderer(
         model_name=cli_config.model_name,
-        explicit_renderer_name=cli_config.renderer_name,
+        renderer=cli_config.renderer,
         load_checkpoint_path=cli_config.load_checkpoint_path,
         base_url=cli_config.base_url,
     )
@@ -111,11 +111,10 @@ def cli_main(cli_config: CLIConfig):
         log_path=log_path,
         model_name=cli_config.model_name,
         recipe_name="recipe_preference_dpo",
-        renderer_name=renderer_name,
         dataset_builder=get_dataset_builder(
             cli_config.dataset,
             cli_config.model_name,
-            renderer_name,
+            renderer,
             cli_config.max_length,
             cli_config.batch_size,
         ),

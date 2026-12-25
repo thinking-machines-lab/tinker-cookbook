@@ -23,16 +23,19 @@ import chz
 import datasets
 import numpy as np
 import tinker
+from tml_renderers import renderers
+from tml_renderers.renderer import Parser, Renderer
 
 from tinker_cookbook.completers import StopCondition
 from tinker_cookbook.eval.evaluators import SamplingClientEvaluator
+from tinker_cookbook.parsing import ParseTermination
 from tinker_cookbook.recipes.audio.data import (
     AudioASRDataset,
     Clip,
-    audio_renderer,
     cache_wav,
     clip_datum,
     prompt_messages,
+    render_audio_prompt,
 )
 from tinker_cookbook.recipes.audio.grading import (
     clip_wer,
@@ -40,8 +43,6 @@ from tinker_cookbook.recipes.audio.grading import (
     normalize_text,
     parse_response_text,
 )
-from tinker_cookbook.renderers import ParseTermination
-from tinker_cookbook.renderers.tml_v0 import TmlV0Renderer
 from tinker_cookbook.rl.types import (
     Action,
     ActionExtra,
@@ -91,7 +92,7 @@ def load_clips(
 
 @chz.chz
 class AudioASRDatasetBuilder(SupervisedDatasetBuilder):
-    model_name: str
+    renderer: renderers.Inkling
     batch_size: int
     n_train: int
     n_eval: int
@@ -100,13 +101,15 @@ class AudioASRDatasetBuilder(SupervisedDatasetBuilder):
     shuffle_buffer_size: int
     audio_cache_dir: str
 
+    def get_renderer(self) -> Renderer | None:
+        return self.renderer
+
     def __call__(self) -> tuple[SupervisedDataset, SupervisedDataset | None]:
-        renderer = audio_renderer(self.model_name)
         train_clips = load_clips(
             self.audio_cache_dir, "train.500", self.n_train, self.seed, self.shuffle_buffer_size
         )
         train_ds = AudioASRDataset(
-            [clip_datum(renderer, c, self.max_length) for c in train_clips], self.batch_size
+            [clip_datum(self.renderer, c, self.max_length) for c in train_clips], self.batch_size
         )
         if not self.n_eval:
             return train_ds, None
@@ -115,7 +118,7 @@ class AudioASRDatasetBuilder(SupervisedDatasetBuilder):
             self.audio_cache_dir, "validation", self.n_eval, self.seed, self.shuffle_buffer_size
         )
         eval_ds = AudioASRDataset(
-            [clip_datum(renderer, c, self.max_length) for c in eval_clips], self.batch_size
+            [clip_datum(self.renderer, c, self.max_length) for c in eval_clips], self.batch_size
         )
         return train_ds, eval_ds
 
@@ -126,7 +129,7 @@ class WEREvaluator(SamplingClientEvaluator):
 
     def __init__(self, config: WEREvaluatorBuilder):
         self.config = config
-        self.renderer = audio_renderer(config.model_name)
+        self.renderer = config.renderer
         self.eval_clips = list(
             load_clips(
                 config.audio_cache_dir,
@@ -138,7 +141,7 @@ class WEREvaluator(SamplingClientEvaluator):
         )
         # Pre-render eval prompts once; DMel encoding is CPU work.
         self.eval_prompts = [
-            self.renderer.build_generation_prompt(prompt_messages(c)) for c in self.eval_clips
+            render_audio_prompt(self.renderer, prompt_messages(c)) for c in self.eval_clips
         ]
         self._n_calls = 0
 
@@ -146,18 +149,20 @@ class WEREvaluator(SamplingClientEvaluator):
         params = tinker.SamplingParams(
             max_tokens=self.config.max_tokens,
             temperature=self.config.temperature,
-            stop=self.renderer.get_stop_sequences(),
+            stop=self.renderer.stop(),
         )
         semaphore = asyncio.Semaphore(self.config.max_parallel_tasks)
 
-        async def transcribe(prompt: tinker.ModelInput) -> tuple[str, ParseTermination]:
+        async def transcribe(
+            prompt: tinker.ModelInput, parser: Parser
+        ) -> tuple[str, ParseTermination]:
             async with semaphore:
                 resp = await sampling_client.sample(
                     prompt=prompt, num_samples=1, sampling_params=params
                 )
-            return parse_response_text(self.renderer, list(resp.sequences[0].tokens))
+            return parse_response_text(self.renderer, parser, list(resp.sequences[0].tokens))
 
-        outs = await asyncio.gather(*[transcribe(p) for p in self.eval_prompts])
+        outs = await asyncio.gather(*[transcribe(p, parser) for p, parser in self.eval_prompts])
         refs = [c["text"] for c in self.eval_clips]
         hyps = [o[0] for o in outs]
         rollouts: list[dict[str, str | float]] = [
@@ -184,7 +189,7 @@ class WEREvaluator(SamplingClientEvaluator):
 
 @chz.chz
 class WEREvaluatorBuilder:
-    model_name: str
+    renderer: renderers.Inkling
     log_path: str
     n_eval: int
     seed: int
@@ -201,20 +206,22 @@ class WEREvaluatorBuilder:
 class AudioASREnv(Env):
     """Single-turn env: hear a clip, emit a transcript, get -WER as reward."""
 
-    def __init__(self, clip: Clip, renderer: TmlV0Renderer):
+    def __init__(self, clip: Clip, renderer: renderers.Inkling):
         self.clip = clip
         self.renderer = renderer
+        self._parser: Parser | None = None
 
     @property
     def stop_condition(self) -> StopCondition:
-        return self.renderer.get_stop_sequences()
+        return self.renderer.stop()
 
     async def initial_observation(self) -> tuple[Observation, StopCondition]:
-        prompt = self.renderer.build_generation_prompt(prompt_messages(self.clip))
+        prompt, self._parser = render_audio_prompt(self.renderer, prompt_messages(self.clip))
         return prompt, self.stop_condition
 
     async def step(self, action: Action, *, extra: ActionExtra | None = None) -> StepResult:
-        hyp, termination = parse_response_text(self.renderer, action)
+        assert self._parser is not None, "step() called before initial_observation()"
+        hyp, termination = parse_response_text(self.renderer, self._parser, action)
         wer = clip_wer(self.clip["text"], hyp)
         # Cap: a degenerate transcript (WER > 1 from insertions) must not
         # dominate group centering.
@@ -249,7 +256,7 @@ class AudioASRGroupBuilder(EnvGroupBuilder):
     """group_size rollouts of the same clip; GRPO centers rewards within it."""
 
     clip: Clip
-    renderer: TmlV0Renderer
+    renderer: renderers.Inkling
     group_size: int
 
     async def make_envs(self) -> Sequence[Env]:
@@ -265,7 +272,7 @@ class AudioASRRLDataset(RLDataset):
     def __init__(
         self,
         clips: Sequence[Clip],
-        renderer: TmlV0Renderer,
+        renderer: renderers.Inkling,
         group_size: int,
         groups_per_batch: int,
     ):
@@ -288,7 +295,7 @@ class AudioASRRLDataset(RLDataset):
 
 @chz.chz
 class AudioASRRLDatasetBuilder(RLDatasetBuilder):
-    model_name: str
+    renderer: renderers.Inkling
     groups_per_batch: int
     group_size: int
     n_train: int
@@ -296,14 +303,16 @@ class AudioASRRLDatasetBuilder(RLDatasetBuilder):
     shuffle_buffer_size: int
     audio_cache_dir: str
 
+    def get_renderer(self) -> Renderer | None:
+        return self.renderer
+
     async def __call__(self) -> tuple[AudioASRRLDataset, None]:
-        renderer = audio_renderer(self.model_name)
         clips = load_clips(
             self.audio_cache_dir, "train.500", self.n_train, self.seed, self.shuffle_buffer_size
         )
         return AudioASRRLDataset(
             clips=clips,
-            renderer=renderer,
+            renderer=self.renderer,
             group_size=self.group_size,
             groups_per_batch=self.groups_per_batch,
         ), None

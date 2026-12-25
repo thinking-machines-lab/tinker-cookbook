@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import pytest
 import torch
+from tml_renderers import renderers
 
 from tests.weights.gpu.conftest import (
     download_adapter,
@@ -23,7 +24,7 @@ from tests.weights.gpu.conftest import (
 from tinker_cookbook.weights import build_hf_model
 
 MODEL = "deepseek-ai/DeepSeek-V3.1"
-RENDERER = "deepseekv3"
+RENDERER = renderers.DeepSeekV31()
 
 
 @pytest.fixture(scope="module")

@@ -147,8 +147,8 @@ evaluator_builders = [
 
 ```python
 from tinker_cookbook.eval.benchmarks._common import build_messages, make_example_id
-from tinker_cookbook.renderers import get_text_content
-from tinker_cookbook.renderers.base import Message
+from tinker_cookbook.messages import get_text_content
+from tinker_cookbook.messages import Message
 from tinker_cookbook.rl.message_env import MessageEnv, MessageStepResult
 
 class MyMessageEnv(MessageEnv):
@@ -318,7 +318,7 @@ Reference scores using ``BenchmarkConfig.for_model()`` with recommended settings
 
 ### GPT-OSS-120B (128K context)
 
-Model: ``openai/gpt-oss-120b:peft:131072``. Renderer: ``gpt_oss_high_reasoning``.
+Model: ``openai/gpt-oss-120b:peft:131072``. Renderer: ``renderers.GptOss.high()``.
 Official scores from the [GPT-OSS technical report](https://arxiv.org/abs/2508.10925).
 
 | Benchmark | Raw | Completed | Official | Match? |
@@ -343,7 +343,7 @@ for a reference bash-only implementation that achieves 74%+ with frontier models
 
 ### Qwen3.5-35B-A3B (64K context)
 
-Model: ``Qwen/Qwen3.5-35B-A3B``. Renderer: ``qwen3_5``.
+Model: ``Qwen/Qwen3.5-35B-A3B``. Renderer: ``renderers.Qwen35()``.
 Official scores from the [Qwen3.5-35B-A3B model card](https://huggingface.co/Qwen/Qwen3.5-35B-A3B).
 
 | Benchmark | Raw | Completed | Official | Match? |

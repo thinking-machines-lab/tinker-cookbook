@@ -18,7 +18,7 @@ import chz
 import tinker
 from tinker.lib.public_interfaces import APIFuture
 
-from tinker_cookbook import checkpoint_utils, model_info
+from tinker_cookbook import checkpoint_utils
 from tinker_cookbook.display import colorize_example
 from tinker_cookbook.eval.evaluators import (
     Evaluator,
@@ -71,8 +71,6 @@ class Config:
             ``ServiceClient`` so all downstream training/sampling calls inherit it.
         load_checkpoint_path (str | None): Path to a Tinker checkpoint to
             initialise weights from. ``None`` starts from the base model.
-        renderer_name (str | None): Renderer to apply when tokenising chat
-            messages.  Should match the model family (e.g. ``"qwen3"``).
         dataset_builder (SupervisedDatasetBuilder): Builder that produces
             the training (and optionally evaluation) dataset.
         learning_rate (float): Peak learning rate. Default ``1e-4``.
@@ -136,7 +134,6 @@ class Config:
     model_name: str
     recipe_name: str
     load_checkpoint_path: str | None = None
-    renderer_name: str | None = None
     dataset_builder: SupervisedDatasetBuilder
 
     # Training parameters
@@ -357,13 +354,13 @@ async def main(config: Config):
         user_metadata: dict[str, str] = {}
         if wandb_link := ml_logger.get_logger_url():
             user_metadata["wandb_link"] = wandb_link
-        checkpoint_utils.add_renderer_name_to_user_metadata(user_metadata, config.renderer_name)
-        model_info.warn_if_renderer_not_recommended(config.model_name, config.renderer_name)
+        renderer = config.dataset_builder.get_renderer()
+        checkpoint_utils.add_renderer_to_user_metadata(user_metadata, renderer)
 
         if resume_info:
             # Resuming interrupted training - load optimizer state for proper continuation
-            await checkpoint_utils.check_renderer_name_for_checkpoint_async(
-                service_client, resume_info.state_path, config.renderer_name
+            await checkpoint_utils.check_renderer_for_checkpoint_async(
+                service_client, resume_info.state_path, renderer
             )
             training_client = await service_client.create_training_client_from_state_with_optimizer(
                 resume_info.state_path, user_metadata=user_metadata
@@ -371,8 +368,8 @@ async def main(config: Config):
             logger.info(f"Resumed training from {resume_info.state_path}")
         elif config.load_checkpoint_path:
             # Starting fresh from a checkpoint - load weights only (fresh optimizer)
-            await checkpoint_utils.check_renderer_name_for_checkpoint_async(
-                service_client, config.load_checkpoint_path, config.renderer_name
+            await checkpoint_utils.check_renderer_for_checkpoint_async(
+                service_client, config.load_checkpoint_path, renderer
             )
             training_client = await service_client.create_training_client_from_state(
                 config.load_checkpoint_path, user_metadata=user_metadata

@@ -11,10 +11,13 @@ import sys
 import chz
 import tinker
 from tinker import types
+from tml_renderers import tinker as tml_tinker
+from tml_renderers.renderer import Renderer
 
-from tinker_cookbook import renderers
-from tinker_cookbook.model_info import get_recommended_renderer_name
-from tinker_cookbook.tokenizer_utils import get_tokenizer
+from tinker_cookbook import checkpoint_utils
+from tinker_cookbook.messages import Message, format_content_as_string
+from tinker_cookbook.parsing import decoded_reply, finished_parts, parse_reply
+from tinker_cookbook.third_party.tml_renderers_compat import tinker_messages_to_message_list
 
 logger = logging.getLogger(__name__)
 logging.basicConfig(
@@ -28,7 +31,7 @@ logging.basicConfig(
 class Config:
     base_model: str = "thinkingmachines/Inkling-2-Mini-Base"
     model_path: str | None = None
-    renderer_name: str | None = None
+    renderer: Renderer | None = None
     max_tokens: int = 512
     temperature: float = 0.7
     top_p: float = 0.9
@@ -41,17 +44,17 @@ class ChatSession:
     def __init__(
         self,
         sampling_client: tinker.SamplingClient,
-        renderer: renderers.Renderer,
+        renderer: Renderer,
         max_tokens: int,
         temperature: float,
         top_p: float,
     ):
         self.sampling_client: tinker.SamplingClient = sampling_client
-        self.renderer: renderers.Renderer = renderer
+        self.renderer: Renderer = renderer
         self.max_tokens: int = max_tokens
         self.temperature: float = temperature
         self.top_p: float = top_p
-        self.conversation_history: list[renderers.Message] = []
+        self.conversation_history: list[Message] = []
 
     def add_user_message(self, content: str):
         """Add a user message to the conversation history."""
@@ -69,14 +72,17 @@ class ChatSession:
         """Generate a response from the model."""
         try:
             # Build the model input from conversation history
-            model_input = self.renderer.build_generation_prompt(self.conversation_history)
+            spans, parser = self.renderer.render_for_completion(
+                tinker_messages_to_message_list(self.conversation_history)
+            )
+            model_input = tml_tinker.token_spans_to_tinker_model_input(spans)
 
             # Set up sampling parameters
             sampling_params = types.SamplingParams(
                 max_tokens=self.max_tokens,
                 temperature=self.temperature,
                 top_p=self.top_p,
-                stop=self.renderer.get_stop_sequences(),
+                stop=self.renderer.stop(),
             )
 
             # Generate response
@@ -85,11 +91,17 @@ class ChatSession:
             )
 
             # Parse the response
-            parsed_message, _ = self.renderer.parse_response(response.sequences[0].tokens)
+            tokens = response.sequences[0].tokens
+            try:
+                parsed_message = parse_reply(parser, tokens)
+            except ValueError as e:
+                parsed_message = finished_parts(self.renderer, tokens, e) or decoded_reply(
+                    self.renderer, tokens
+                )
             content = parsed_message["content"]
 
             # Format content for display
-            display_content = renderers.format_content_as_string(content, separator="\n--------\n")
+            display_content = format_content_as_string(content, separator="\n--------\n")
 
             self.add_assistant_message(display_content)
             return display_content
@@ -117,10 +129,12 @@ async def main(config: Config):
             model_path=config.model_path if config.model_path else None,
         ).result()
 
-        # Get tokenizer and renderer
-        tokenizer = get_tokenizer(config.base_model)
-        renderer_name = config.renderer_name or get_recommended_renderer_name(config.base_model)
-        renderer = renderers.get_renderer(renderer_name, tokenizer)
+        renderer = await checkpoint_utils.resolve_renderer_async(
+            model_name=config.base_model,
+            renderer=config.renderer,
+            load_checkpoint_path=config.model_path,
+            base_url=config.base_url,
+        )
 
         # Create chat session
         chat_session = ChatSession(

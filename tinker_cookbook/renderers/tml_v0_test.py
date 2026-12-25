@@ -9,7 +9,6 @@ import pytest
 import tinker
 from PIL import Image
 
-from tinker_cookbook.model_info import get_recommended_renderer_name
 from tinker_cookbook.renderers import (
     AudioPart,
     ImagePart,
@@ -21,9 +20,10 @@ from tinker_cookbook.renderers import (
     tml_renderers_adapter,
     tml_v0,
 )
+from tinker_cookbook.renderers._legacy import ensure_tml_renderers_importable, get_tokenizer
+from tinker_cookbook.renderers._legacy_model_info import get_recommended_renderer_name
 from tinker_cookbook.supervised.data import conversation_to_datum
 from tinker_cookbook.third_party.tml_renderers_compat import tinker_messages_to_message_list
-from tinker_cookbook.tokenizer_utils import ensure_tml_renderers_importable, get_tokenizer
 
 
 def _require_tml_renderers() -> None:
@@ -149,6 +149,17 @@ def test_conversation_to_datum_uses_cookbook_shift() -> None:
     assert len(targets) == len(weights)
     assert _input_len(datum.model_input) == len(targets)
     assert float(weights.sum()) > 0
+
+
+def test_conversation_to_datum_warns_at_the_call() -> None:
+    renderer = _renderer()
+
+    with pytest.warns(DeprecationWarning) as record:
+        conversation_to_datum(_messages(), renderer, max_length=None)
+
+    [warning] = [w for w in record if "'conversation_to_datum' is deprecated" in str(w.message)]
+    assert "removed in version 0.10.0" in str(warning.message)
+    assert warning.filename == __file__
 
 
 def test_last_assistant_message_masks_earlier_assistant_messages() -> None:

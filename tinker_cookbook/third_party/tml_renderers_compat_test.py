@@ -15,14 +15,7 @@ from PIL import Image
 
 from tinker_cookbook.audio_processing_utils import audio_part_to_input_audio
 from tinker_cookbook.image_processing_utils import image_to_data_uri
-from tinker_cookbook.renderers.base import (
-    AudioPart,
-    ImagePart,
-    Message,
-    ToolCall,
-    ToolSpec,
-    TrainOnWhat,
-)
+from tinker_cookbook.messages import AudioPart, ImagePart, Message, ToolCall, ToolSpec, TrainOnWhat
 from tinker_cookbook.third_party.openai_compat import tool_specs_to_openai_tools
 from tinker_cookbook.third_party.tml_renderers_compat import (
     message_list_to_tinker_messages,
@@ -88,7 +81,7 @@ def _turn_id(part: tml_chat.Message) -> int | None:
     return metadata.product_metadata.turn_id
 
 
-# The dicts tml_v0 passed to the wheel's from_oss_messages before tml_renderers_compat.
+# The JSON dicts that the tml-renderers from_oss_messages reads, the reference for the cookbook reader.
 def _jsonable_cookbook_message(message: Message | Mapping[str, Any]) -> Mapping[str, Any]:
     if not isinstance(message, dict):
         return message
@@ -432,11 +425,6 @@ def test_sft_message_list_last_assistant_turn_ignores_a_trailing_user_message() 
     assert _weights(message_list) == [None, None, None, None]
 
 
-def test_sft_message_list_rejects_modes_tml_renderers_cannot_weight() -> None:
-    with pytest.raises(NotImplementedError, match="all_messages"):
-        tinker_messages_to_sft_message_list(_SFT_MESSAGES, TrainOnWhat.ALL_MESSAGES)
-
-
 @pytest.mark.parametrize(
     "message",
     [
@@ -461,3 +449,14 @@ def test_a_text_tool_call_has_no_tinker_form() -> None:
 
     with pytest.raises(ValueError, match="text tool call"):
         message_list_to_tinker_messages(message_list)
+
+
+# The deprecated renderers' TrainOnWhat is a StrEnum, so its old members arrive as these values.
+@pytest.mark.parametrize("train_on_what", ["all_messages", "all_tokens"])
+def test_unsupported_train_on_what_names_the_supported_modes(train_on_what: object) -> None:
+    conversation: list[Message] = [
+        {"role": "user", "content": "Hi."},
+        {"role": "assistant", "content": "Hello."},
+    ]
+    with pytest.raises(ValueError, match="ALL_ASSISTANT_MESSAGES or CUSTOMIZED"):
+        tinker_messages_to_sft_message_list(conversation, cast(TrainOnWhat, train_on_what))

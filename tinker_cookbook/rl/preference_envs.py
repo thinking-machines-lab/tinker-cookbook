@@ -5,10 +5,13 @@ from enum import StrEnum
 
 import chz
 import tinker
+from tml_renderers import tinker as tml_tinker
+from tml_renderers.renderer import Parser, Renderer
 
-from tinker_cookbook import renderers
 from tinker_cookbook.completers import StopCondition
 from tinker_cookbook.exceptions import ConfigurationError
+from tinker_cookbook.messages import Message, get_text_content
+from tinker_cookbook.parsing import decoded_reply, finished_parts, parse_reply
 from tinker_cookbook.preference.preference_datasets import (
     ComparisonDatasetBuilder,
 )
@@ -29,7 +32,7 @@ from tinker_cookbook.rl.types import (
     StepResult,
     Trajectory,
 )
-from tinker_cookbook.tokenizer_utils import get_tokenizer
+from tinker_cookbook.third_party.tml_renderers_compat import tinker_messages_to_message_list
 from tinker_cookbook.utils import logtree
 from tinker_cookbook.utils.logtree_formatters import ConversationFormatter
 from tinker_cookbook.utils.misc_utils import safezip
@@ -47,16 +50,16 @@ class PreferenceEnv(Env):
     preference model, so ``step`` always returns ``reward=0``.
 
     Args:
-        convo_prefix (list[renderers.Message]): Chat messages that form the
+        convo_prefix (list[Message]): Chat messages that form the
             prompt shown to the policy.
-        policy_renderer (renderers.Renderer): Renderer used to tokenize the
+        policy_renderer (Renderer): Renderer used to tokenize the
             conversation and extract stop sequences.
     """
 
     def __init__(
         self,
-        convo_prefix: list[renderers.Message],
-        policy_renderer: renderers.Renderer,
+        convo_prefix: list[Message],
+        policy_renderer: Renderer,
     ):
         self.convo_prefix = convo_prefix
         self.policy_renderer = policy_renderer
@@ -68,7 +71,7 @@ class PreferenceEnv(Env):
         Returns:
             StopCondition: Stop sequences for the current renderer.
         """
-        return self.policy_renderer.get_stop_sequences()
+        return self.policy_renderer.stop()
 
     async def initial_observation(self) -> tuple[Observation, StopCondition]:
         """Build the initial observation from the conversation prefix.
@@ -77,7 +80,11 @@ class PreferenceEnv(Env):
             tuple[Observation, StopCondition]: The tokenized prompt and the
                 renderer's stop condition.
         """
-        return self.policy_renderer.build_generation_prompt(self.convo_prefix), self.stop_condition
+        spans, _ = self.policy_renderer.render_for_completion(
+            tinker_messages_to_message_list(self.convo_prefix)
+        )
+        model_input = tml_tinker.token_spans_to_tinker_model_input(spans)
+        return model_input, self.stop_condition
 
     async def step(self, action: Action, *, extra: ActionExtra | None = None) -> StepResult:
         """Accept an action and terminate the episode with zero reward.
@@ -174,8 +181,8 @@ class PairwisePreferenceGroupBuilder(EnvGroupBuilder):
     aggregating win/loss counts.
 
     Attributes:
-        convo_prefix (list[renderers.Message]): The shared prompt conversation.
-        policy_renderer (renderers.Renderer): Renderer for the policy model.
+        convo_prefix (list[Message]): The shared prompt conversation.
+        policy_renderer (Renderer): Renderer for the policy model.
         tournament_pattern (TournamentPattern): How to generate matchup pairs.
         preference_model (PreferenceModel): Model that scores pairwise
             comparisons.
@@ -186,18 +193,18 @@ class PairwisePreferenceGroupBuilder(EnvGroupBuilder):
             tags).
         matchup_group_size (int): Maximum chunk size for pairwise matchups
             (default ``4``).
-        eval_target_completion_A (list[renderers.Message] | None): Optional
+        eval_target_completion_A (list[Message] | None): Optional
             reference completion used during evaluation.
     """
 
-    convo_prefix: list[renderers.Message]
-    policy_renderer: renderers.Renderer
+    convo_prefix: list[Message]
+    policy_renderer: Renderer
     tournament_pattern: TournamentPattern
     preference_model: PreferenceModel
     num_envs: int
     content_preprocessor: Callable[[str], str] | None = None  # e.g. strip out <thinking> tags
     matchup_group_size: int = 4  # divide group into smaller groups of this size for matchups
-    eval_target_completion_A: list[renderers.Message] | None = None
+    eval_target_completion_A: list[Message] | None = None
 
     async def make_envs(self) -> Sequence[Env]:
         """Create ``num_envs`` identical :class:`PreferenceEnv` instances.
@@ -209,32 +216,37 @@ class PairwisePreferenceGroupBuilder(EnvGroupBuilder):
             PreferenceEnv(self.convo_prefix, self.policy_renderer) for _ in range(self.num_envs)
         ]
 
-    def _preprocess_message(self, message: renderers.Message) -> renderers.Message:
+    def _preprocess_message(self, message: Message) -> Message:
         if self.content_preprocessor is not None:
-            content = renderers.get_text_content(message)
+            content = get_text_content(message)
             message = {**message, "content": self.content_preprocessor(content)}
         return message
 
-    def get_response_message(self, trajectory: Trajectory) -> tuple[list[renderers.Message], bool]:
+    def get_response_message(
+        self, trajectory: Trajectory, parser: Parser
+    ) -> tuple[list[Message], bool]:
         """Decode a trajectory's action tokens into a chat message.
 
         Args:
             trajectory (Trajectory): A single-turn trajectory whose first
                 transition contains the response tokens.
+            parser (Parser): The parser from rendering ``convo_prefix``.
 
         Returns:
-            tuple[list[renderers.Message], bool]: A one-element message list
+            tuple[list[Message], bool]: A one-element message list
                 and a flag indicating whether the response had valid format.
         """
-        response, termination = self.policy_renderer.parse_response(
-            trajectory.transitions[0].ac.tokens
-        )
-        # Preference RL's format-reward shaping mirrors ProblemEnv's strict
-        # default — only stop-sequence termination is "valid format".
-        return [response], termination.is_stop_sequence
+        tokens = trajectory.transitions[0].ac.tokens
+        try:
+            return [parse_reply(parser, tokens)], True
+        except ValueError as e:
+            partial = finished_parts(self.policy_renderer, tokens, e)
+            if partial is not None:
+                return [partial], True
+            return [decoded_reply(self.policy_renderer, tokens)], False
 
     def comparison_reward_for_second_messages(
-        self, message_i: list[renderers.Message], message_j: list[renderers.Message]
+        self, message_i: list[Message], message_j: list[Message]
     ) -> Comparison:
         """Build a :class:`Comparison` from two completion message lists.
 
@@ -242,8 +254,8 @@ class PairwisePreferenceGroupBuilder(EnvGroupBuilder):
         constructing the comparison object.
 
         Args:
-            message_i (list[renderers.Message]): Completion A messages.
-            message_j (list[renderers.Message]): Completion B messages.
+            message_i (list[Message]): Completion A messages.
+            message_j (list[Message]): Completion B messages.
 
         Returns:
             Comparison: The constructed comparison with the shared prompt and
@@ -282,7 +294,12 @@ class PairwisePreferenceGroupBuilder(EnvGroupBuilder):
         """
         assert all(len(trajectory.transitions) == 1 for trajectory in trajectory_group)
         # Get response from each trajectory
-        response_tuples = [self.get_response_message(trajectory) for trajectory in trajectory_group]
+        _, parser = self.policy_renderer.render_for_completion(
+            tinker_messages_to_message_list(self.convo_prefix)
+        )
+        response_tuples = [
+            self.get_response_message(trajectory, parser) for trajectory in trajectory_group
+        ]
         response_messages, is_valid_list = safezip(*response_tuples)
 
         # Log prompt
@@ -369,7 +386,7 @@ class PairwisePreferenceDataset(RLDataset):
     Args:
         comparison_builder (ComparisonDatasetBuilder): Source of comparison
             examples (prompt + labeled completions).
-        renderer (renderers.Renderer): Renderer for the policy model.
+        renderer (Renderer): Renderer for the policy model.
         batch_size (int): Number of examples per batch.
         preference_model (PreferenceModel): Model used to score pairwise
             comparisons during reward computation.
@@ -383,7 +400,7 @@ class PairwisePreferenceDataset(RLDataset):
     def __init__(
         self,
         comparison_builder: ComparisonDatasetBuilder,
-        renderer: renderers.Renderer,
+        renderer: Renderer,
         batch_size: int,
         preference_model: PreferenceModel,
         tournament_pattern: TournamentPattern = TournamentPattern.ALL_PAIRS_BOTH_WAYS,
@@ -444,9 +461,8 @@ class PairwisePreferenceRLDatasetBuilder(RLDatasetBuilder):
         comparison_builder (ComparisonDatasetBuilder): Source of comparison
             examples.
         batch_size (int): Number of examples per batch.
-        policy_renderer_name (str): Name of the renderer matching the policy
-            model family (e.g. ``"llama3"``).
-        policy_model_name (str): Model name used to obtain the tokenizer.
+        policy_renderer (Renderer): The policy's renderer, for example
+            ``renderers.Qwen35()``.
         tournament_pattern (TournamentPattern): Matchup strategy (default
             ``ALL_PAIRS_BOTH_WAYS``).
         group_size (int): Number of completions per prompt.
@@ -458,15 +474,14 @@ class PairwisePreferenceRLDatasetBuilder(RLDatasetBuilder):
 
     comparison_builder: ComparisonDatasetBuilder
     batch_size: int
-    policy_renderer_name: str
-    policy_model_name: str
+    policy_renderer: Renderer
     tournament_pattern: TournamentPattern = TournamentPattern.ALL_PAIRS_BOTH_WAYS
     group_size: int
     content_preprocessor: Callable[[str], str] | None = None
     preference_model_builder: Callable[[], PreferenceModel]
 
-    def get_renderer_name(self) -> str | None:
-        return self.policy_renderer_name
+    def get_renderer(self) -> Renderer | None:
+        return self.policy_renderer
 
     async def __call__(self) -> tuple[PairwisePreferenceDataset, None]:
         """Build the dataset and return it with no test split.
@@ -475,12 +490,9 @@ class PairwisePreferenceRLDatasetBuilder(RLDatasetBuilder):
             tuple[PairwisePreferenceDataset, None]: The constructed training
                 dataset and ``None`` (no test dataset).
         """
-        policy_renderer = renderers.get_renderer(
-            self.policy_renderer_name, get_tokenizer(self.policy_model_name)
-        )
         return PairwisePreferenceDataset(
             comparison_builder=self.comparison_builder,
-            renderer=policy_renderer,
+            renderer=self.policy_renderer,
             batch_size=self.batch_size,
             preference_model=self.preference_model_builder(),
             tournament_pattern=self.tournament_pattern,

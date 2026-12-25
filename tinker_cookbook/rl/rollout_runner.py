@@ -70,8 +70,8 @@ Parse errors
 
 ``parse_errors`` (a :class:`~tinker_cookbook.rl.rollout_limits.ParseErrorPolicy`)
 configures how parse failures in the model output are handled.  Like
-``max_tool_calls``, parsing happens inside the env (the renderer's
-``parse_response`` runs in ``EnvFromMessageEnv.step``), so the runner pushes
+``max_tool_calls``, parsing happens inside the env (``parsing.parse_reply``
+runs in ``EnvFromMessageEnv.step``), so the runner pushes
 the policy into the env at rollout start through the
 :class:`SupportsParseErrorPolicy` seam (``set_parse_error_policy``).  Envs
 that support it distinguish the renderer contract's two failure kinds:
@@ -125,7 +125,7 @@ from typing import Protocol
 import tinker
 
 from tinker_cookbook.completers import StopCondition, TokenCompleter, TokensWithLogprobs
-from tinker_cookbook.renderers.base import Message
+from tinker_cookbook.messages import Message
 from tinker_cookbook.rl.rollout_limits import ParseErrorPolicy, RolloutLimits
 from tinker_cookbook.rl.rollout_presets import RolloutConfig
 from tinker_cookbook.rl.types import (
@@ -173,8 +173,8 @@ class SupportsToolCallLimit(Protocol):
 class SupportsParseErrorPolicy(Protocol):
     """Seam through which the runner pushes a ``ParseErrorPolicy`` into an env.
 
-    Response parsing happens inside the environment (the renderer's
-    ``parse_response`` runs in the env's ``step``), so the runner cannot
+    Response parsing happens inside the environment (``parsing.parse_reply``
+    runs in the env's ``step``), so the runner cannot
     classify or retry parse failures itself.  Environments that support the
     policy (``EnvFromMessageEnv`` over ``AgentToolMessageEnv``) implement this
     method; the runner calls it once at rollout start when ``parse_errors``

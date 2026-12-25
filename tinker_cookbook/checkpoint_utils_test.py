@@ -1,4 +1,4 @@
-"""Tests for checkpoint_utils path handling."""
+"""Tests for checkpoint_utils path handling and renderer metadata."""
 
 import asyncio
 import json
@@ -6,17 +6,30 @@ import tempfile
 import time
 from concurrent.futures import Future
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Self, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+import tinker
 from tinker.lib.public_interfaces.api_future import AwaitableConcurrentFuture
+from tml_renderers import renderers
 
+from tinker_cookbook import checkpoint_utils
 from tinker_cookbook.checkpoint_utils import (
     CheckpointManager,
     CheckpointRecord,
+    add_renderer_to_user_metadata,
+    check_renderer_for_checkpoint,
+    check_renderer_for_checkpoint_async,
     get_last_checkpoint,
+    get_renderer_from_checkpoint,
+    get_renderer_from_checkpoint_async,
     load_checkpoints_file,
+    resolve_renderer,
+    resolve_renderer_async,
 )
+from tinker_cookbook.exceptions import ConfigurationError
 
 
 def _write_checkpoints_jsonl(log_dir: str, records: list[dict]) -> None:
@@ -801,3 +814,210 @@ async def test_sync_periodic_saves_still_work():
         assert result["state_path"] == "tinker://run/state/000005"
         assert result["sampler_path"] == "tinker://run/sampler/000005"
         assert mgr._pending_periodic_task is None
+
+
+class _TrainingRunLookup:
+    """Answers the training-run lookup with fixed user metadata."""
+
+    def __init__(self, user_metadata: dict[str, str]):
+        self.user_metadata = user_metadata
+
+    def create_rest_client(self) -> Self:
+        return self
+
+    def get_training_run_by_tinker_path(self, path: str) -> AwaitableConcurrentFuture:
+        future: Future[SimpleNamespace] = Future()
+        future.set_result(SimpleNamespace(user_metadata=self.user_metadata))
+        return AwaitableConcurrentFuture(future)
+
+
+def _service_client(user_metadata: dict[str, str]) -> tinker.ServiceClient:
+    return cast(tinker.ServiceClient, _TrainingRunLookup(user_metadata))
+
+
+def test_stored_renderer_rebuilds_an_equal_renderer():
+    renderer = renderers.Inkling2()
+    metadata: dict[str, str] = {}
+    add_renderer_to_user_metadata(metadata, renderer)
+    client = _service_client(metadata)
+
+    assert get_renderer_from_checkpoint(client, "tinker://run/state") == renderer
+    assert asyncio.run(get_renderer_from_checkpoint_async(client, "tinker://run/state")) == renderer
+
+
+_OLD_NAME_METADATA = {checkpoint_utils._OLD_RENDERER_NAME_METADATA_KEY: "qwen3_5"}
+
+
+def test_resolve_renderer_rejects_old_name_metadata(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(
+        checkpoint_utils.tinker,
+        "ServiceClient",
+        lambda base_url: _service_client(_OLD_NAME_METADATA),
+    )
+
+    with pytest.raises(ConfigurationError, match=r"'qwen3_5'.*Pass renderer="):
+        resolve_renderer(
+            model_name="Qwen/Qwen3.5-9B", renderer=None, load_checkpoint_path="tinker://run/state"
+        )
+    with pytest.raises(ConfigurationError, match="Pass renderer="):
+        asyncio.run(
+            resolve_renderer_async(
+                model_name="Qwen/Qwen3.5-9B",
+                renderer=None,
+                load_checkpoint_path="tinker://run/state",
+            )
+        )
+    explicit = renderers.Qwen35.disable_thinking()
+    assert (
+        resolve_renderer(
+            model_name="Qwen/Qwen3.5-9B",
+            renderer=explicit,
+            load_checkpoint_path="tinker://run/state",
+        )
+        is explicit
+    )
+
+
+def test_renderer_check_skips_old_name_metadata(caplog: pytest.LogCaptureFixture):
+    client = _service_client(_OLD_NAME_METADATA)
+    with caplog.at_level("INFO", logger=checkpoint_utils.logger.name):
+        check_renderer_for_checkpoint(client, "tinker://run/state", renderers.Qwen35())
+        asyncio.run(
+            check_renderer_for_checkpoint_async(client, "tinker://run/state", renderers.Qwen35())
+        )
+    assert [r.levelname for r in caplog.records] == ["INFO", "INFO"]
+    assert get_renderer_from_checkpoint(client, "tinker://run/state") is None
+
+
+def test_resolve_renderer_rejects_a_stored_renderer_for_another_tokenizer(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    metadata: dict[str, str] = {}
+    add_renderer_to_user_metadata(metadata, renderers.Qwen35())
+    monkeypatch.setattr(
+        checkpoint_utils.tinker, "ServiceClient", lambda base_url: _service_client(metadata)
+    )
+
+    with pytest.raises(ConfigurationError, match="tokenizer"):
+        resolve_renderer(
+            model_name="thinkingmachines/Inkling-2-Mini",
+            renderer=None,
+            load_checkpoint_path="tinker://run/state",
+        )
+
+
+@pytest.mark.parametrize(
+    ("metadata_renderer", "expected"),
+    [
+        (renderers.Qwen35.disable_thinking(), renderers.Qwen35.disable_thinking()),
+        (None, renderers.Qwen35()),
+    ],
+    ids=["stored", "no_metadata"],
+)
+def test_resolve_renderer_prefers_the_checkpoint_to_the_default(
+    metadata_renderer: renderers.Qwen35 | None,
+    expected: renderers.Qwen35,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    metadata: dict[str, str] = {}
+    if metadata_renderer is not None:
+        add_renderer_to_user_metadata(metadata, metadata_renderer)
+    monkeypatch.setattr(
+        checkpoint_utils.tinker, "ServiceClient", lambda base_url: _service_client(metadata)
+    )
+    model = "Qwen/Qwen3.5-9B"
+    path = "tinker://run/state"
+
+    assert resolve_renderer(model_name=model, renderer=None, load_checkpoint_path=path) == expected
+    assert (
+        asyncio.run(
+            resolve_renderer_async(model_name=model, renderer=None, load_checkpoint_path=path)
+        )
+        == expected
+    )
+    assert (
+        resolve_renderer(model_name=model, renderer=None, load_checkpoint_path=None)
+        == renderers.Qwen35()
+    )
+
+
+def test_renderer_check_warns_only_on_a_different_renderer(caplog: pytest.LogCaptureFixture):
+    metadata: dict[str, str] = {}
+    add_renderer_to_user_metadata(metadata, renderers.Qwen35.disable_thinking())
+    client = _service_client(metadata)
+
+    with caplog.at_level("INFO", logger=checkpoint_utils.logger.name):
+        check_renderer_for_checkpoint(
+            client, "tinker://run/state", renderers.Qwen35.disable_thinking()
+        )
+        asyncio.run(
+            check_renderer_for_checkpoint_async(
+                client, "tinker://run/state", renderers.Qwen35.disable_thinking()
+            )
+        )
+    assert caplog.records == []
+
+    for check in (
+        lambda: check_renderer_for_checkpoint(client, "tinker://run/state", renderers.Qwen35()),
+        lambda: asyncio.run(
+            check_renderer_for_checkpoint_async(client, "tinker://run/state", renderers.Qwen35())
+        ),
+    ):
+        caplog.clear()
+        with caplog.at_level("INFO", logger=checkpoint_utils.logger.name):
+            check()
+        assert [r.levelname for r in caplog.records] == ["WARNING"]
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        "{not json",
+        json.dumps({"renderer": "NoSuchRenderer"}),
+        json.dumps({"renderer": "Qwen35", "no_such_argument": 1}),
+        json.dumps({"effort": 0.9}),
+        json.dumps(["Qwen35"]),
+    ],
+)
+def test_unreadable_renderer_config(
+    config: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    metadata = {checkpoint_utils.RENDERER_CONFIG_METADATA_KEY: config}
+    client = _service_client(metadata)
+    monkeypatch.setattr(checkpoint_utils.tinker, "ServiceClient", lambda base_url: client)
+
+    with caplog.at_level("INFO", logger=checkpoint_utils.logger.name):
+        check_renderer_for_checkpoint(client, "tinker://run/state", renderers.Qwen35())
+    assert [r.levelname for r in caplog.records] == ["WARNING"]
+    assert get_renderer_from_checkpoint(client, "tinker://run/state") is None
+    with pytest.raises(ConfigurationError, match=r"tinker://run/state.*Pass renderer="):
+        resolve_renderer(
+            model_name="Qwen/Qwen3.5-9B", renderer=None, load_checkpoint_path="tinker://run/state"
+        )
+    with pytest.raises(ConfigurationError, match="Pass renderer="):
+        asyncio.run(
+            resolve_renderer_async(
+                model_name="Qwen/Qwen3.5-9B",
+                renderer=None,
+                load_checkpoint_path="tinker://run/state",
+            )
+        )
+
+
+def test_resolve_renderer_uses_the_stored_renderer_for_a_model_with_no_default(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    metadata: dict[str, str] = {}
+    add_renderer_to_user_metadata(metadata, renderers.Qwen35.disable_thinking())
+    monkeypatch.setattr(
+        checkpoint_utils.tinker, "ServiceClient", lambda base_url: _service_client(metadata)
+    )
+
+    assert (
+        resolve_renderer(
+            model_name="example/unknown-model",
+            renderer=None,
+            load_checkpoint_path="tinker://run/state",
+        )
+        == renderers.Qwen35.disable_thinking()
+    )

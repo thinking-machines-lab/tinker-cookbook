@@ -18,11 +18,11 @@ from tinker_cookbook.renderers import (
     get_renderer,
     get_text_content,
 )
+from tinker_cookbook.renderers._legacy import get_tokenizer
 from tinker_cookbook.renderers.testing_utils import (
     extract_token_ids,
     skip_deepseek_tokenizer_bug,
 )
-from tinker_cookbook.tokenizer_utils import get_tokenizer
 
 # =============================================================================
 # Tool Response Rendering Tests

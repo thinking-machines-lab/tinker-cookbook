@@ -31,6 +31,7 @@ import pytest
 import tinker
 import torch
 from tinker.types import LossFnType, SampledProvenanceSpan, SamplingClientKind
+from tml_renderers.renderer import Renderer
 
 from tinker_cookbook import checkpoint_utils
 from tinker_cookbook.eval.evaluators import SamplingClientEvaluator
@@ -122,6 +123,8 @@ class _Harness:
     # how long each problem's EnvGroupBuilder.cleanup takes, and whose cleanup finished
     cleanup_s: dict[int, float] = field(default_factory=dict)
     cleanups_finished: set[int] = field(default_factory=set)
+    # problems whose rollout finishes only once this many optim_steps have been submitted
+    finish_after_optim_steps: dict[int, int] = field(default_factory=dict)
     # problems with a forward_backward not yet followed by an optim_step, and
     # problems whose gradients an optim_step has applied
     pending_gradients: set[int] = field(default_factory=set)
@@ -395,6 +398,8 @@ class _SleepEnv(Env):
             if self.latency_s == HANG:
                 await asyncio.Event().wait()
             await asyncio.sleep(self.latency_s)
+            while h.optim_steps < h.finish_after_optim_steps.get(self.problem_id, 0):
+                await asyncio.sleep(0.005)
         finally:
             h.running_envs[self.problem_id] -= 1
             if h.running_envs[self.problem_id] == 0:
@@ -498,6 +503,9 @@ class _UnusedDatasetBuilder(RLDatasetBuilder):
     async def __call__(self) -> tuple[RLDataset, RLDataset | None]:
         raise NotImplementedError
 
+    def get_renderer(self) -> Renderer | None:
+        return None
+
 
 class _RecordingEvaluator(SamplingClientEvaluator):
     def __init__(self, eval_time_s: float = 0.01) -> None:
@@ -561,6 +569,7 @@ async def _run_async_training(
     save_latency_s: float = 0.0,
     two_turn_problem_ids: set[int] | None = None,
     cleanup_s: dict[int, float] | None = None,
+    finish_after_optim_steps: dict[int, int] | None = None,
     timeout_s: float = 30.0,
 ) -> _RunResult:
     """Run do_async_training over fake clients with the given per-problem latencies.
@@ -573,7 +582,9 @@ async def _run_async_training(
     constant_reward_problem_ids = constant_reward_problem_ids or set()
     failing_problem_ids = failing_problem_ids or set()
     harness = _Harness(
-        filtered_problems=set(constant_reward_problem_ids), cleanup_s=cleanup_s or {}
+        filtered_problems=set(constant_reward_problem_ids),
+        cleanup_s=cleanup_s or {},
+        finish_after_optim_steps=finish_after_optim_steps or {},
     )
     training_client = _FakeTrainingClient(
         harness, train_time_s=train_time_s, save_latency_s=save_latency_s
@@ -613,22 +624,13 @@ async def _run_async_training(
         rollout_json_export=False,
         remove_constant_reward_groups=bool(constant_reward_problem_ids),
         num_substeps=num_substeps,
+        loss_fn="stable_reinforce" if loss_fn is None else loss_fn,
         stream_minibatch_config=stream_minibatch_config,
-        async_config=(
-            AsyncConfig(
-                sampling_steps_ahead=sampling_steps_ahead,
-                max_steps_off_policy=max_steps_off_policy,
-                groups_per_batch=groups_per_batch,
-                inflight_weight_updates=inflight_weight_updates,
-            )
-            if loss_fn is None
-            else AsyncConfig(
-                sampling_steps_ahead=sampling_steps_ahead,
-                max_steps_off_policy=max_steps_off_policy,
-                groups_per_batch=groups_per_batch,
-                loss_fn=loss_fn,
-                inflight_weight_updates=inflight_weight_updates,
-            )
+        async_config=AsyncConfig(
+            sampling_steps_ahead=sampling_steps_ahead,
+            max_steps_off_policy=max_steps_off_policy,
+            groups_per_batch=groups_per_batch,
+            inflight_weight_updates=inflight_weight_updates,
         ),
     )
     ml_logger = ml_log.setup_logging(log_dir=str(tmp_path), do_configure_logging_module=False)
@@ -744,18 +746,22 @@ class TestAsyncSemantics:
         """Rollouts spanning many training steps are trained, not discarded."""
         groups_per_batch = 4
         latencies = [0.01, 0.01, 0.01, 0.15] * 8
-        latencies[1] = 1.0  # ~100x slower than the rest, spans many steps
+        # Problem 1 starts on the initial weights and is still running after
+        # several training steps. Counting steps rather than seconds keeps this
+        # true when the event loop stalls (e.g. a long GC pause).
+        steps_spanned = 4
         result = asyncio.run(
             _run_async_training(
                 tmp_path,
                 latencies,
                 groups_per_batch=groups_per_batch,
                 sampling_steps_ahead=1,
+                finish_after_optim_steps={1: steps_spanned},
             )
         )
         staleness = _assert_trained_exactly_once(result)
         # The slow rollout was trained even though it is far more than one step stale.
-        assert max(staleness[1]) > 1
+        assert min(staleness[1]) >= steps_spanned
 
     @pytest.mark.parametrize("steps_ahead", [0, 1, 3])
     def test_admission_cap_holds(self, tmp_path, steps_ahead):
@@ -1500,7 +1506,7 @@ class TestAsyncDefaultLoss:
         self, tmp_path, loss_fn, streaming, save_every
     ):
         """By default async training uses stable_reinforce on every step and every
-        sampling client records stability info; another AsyncConfig.loss_fn turns
+        sampling client records stability info; another Config.loss_fn turns
         stability info off. Datums carry provenance either way (the fake trainer
         asserts it)."""
         result = asyncio.run(

@@ -14,10 +14,13 @@ from typing import Protocol
 
 import tinker
 import torch
+from tml_renderers import renderers
+from tml_renderers.renderer import Renderer
 
 from tinker_cookbook.exceptions import ConfigurationError, DataValidationError, RendererError
-from tinker_cookbook.renderers import Message, Renderer
-from tinker_cookbook.renderers.tml_v0 import TmlV0Renderer
+from tinker_cookbook.messages import Message, TrainOnWhat
+from tinker_cookbook.model_info import get_default_renderer
+from tinker_cookbook.supervised.data import build_supervised_examples
 
 
 async def sample_decision(
@@ -108,25 +111,29 @@ Choices (your answer must be exactly one of these):
 {choices}"""
 
 
+def decision_chat_renderer(model_name: str) -> Renderer:
+    """The default chat renderer for decisions on ``model_name``; Inkling renders at zero thinking
+    effort.
+
+    The decision model never reasons: the code writes the reply and only scores it.
+    """
+    renderer = get_default_renderer(model_name)
+    if isinstance(renderer, renderers.Inkling | renderers.Inkling2):
+        return type(renderer)(effort=0.0)
+    return renderer
+
+
 class DecisionRenderer:
     """Render a :class:`Decision` into the tokens that :func:`sample_decision` scores.
 
-    Pass the model's cookbook renderer (``model_info.get_recommended_renderer_name``) and,
-    optionally, a :class:`ChoiceRenderer` deciding how answers are written; the default writes
-    ``choice#A``, ``choice#B``, .... ``effort`` is the thinking effort for Inkling's ``tml_v0``
-    renderer only.
+    Pass the model's chat renderer (:func:`decision_chat_renderer`) and, optionally, a
+    :class:`ChoiceRenderer` deciding how answers are written; the default writes
+    ``choice#A``, ``choice#B``, ....
     """
 
-    def __init__(
-        self,
-        renderer: Renderer,
-        choice_renderer: ChoiceRenderer | None = None,
-        *,
-        effort: float = 0.0,
-    ):
+    def __init__(self, renderer: Renderer, choice_renderer: ChoiceRenderer | None = None):
         self.renderer = renderer
         self.tokenizer = renderer.tokenizer
-        self.effort = effort
         self.choice_renderer: ChoiceRenderer = (
             choice_renderer if choice_renderer is not None else PrefixedChoiceRenderer(renderer)
         )
@@ -197,13 +204,9 @@ class DecisionRenderer:
         ]
 
     def _render_conversation(self, messages: Sequence[Message]) -> list[int]:
-        conversation = list(messages)
-        if isinstance(self.renderer, TmlV0Renderer):
-            model_input, _ = self.renderer.build_supervised_example(
-                conversation, effort=self.effort
-            )
-        else:
-            model_input, _ = self.renderer.build_supervised_example(conversation)
+        [(model_input, _)] = build_supervised_examples(
+            list(messages), self.renderer, TrainOnWhat.LAST_ASSISTANT_MESSAGE
+        )
         return model_input.to_ints()
 
 
@@ -242,10 +245,8 @@ class PrefixedChoiceRenderer(ChoiceRenderer):
     def __init__(self, renderer: Renderer, prefix: str = "choice#", placeholder: str = "?"):
         self.tokenizer = renderer.tokenizer
         self.prefix = prefix
-        self.prefix_tokens: list[int] = self.tokenizer.encode(prefix, add_special_tokens=False)
-        self.answer_tokens: list[int] = self.tokenizer.encode(
-            prefix + placeholder, add_special_tokens=False
-        )
+        self.prefix_tokens: list[int] = self.tokenizer.encode_ordinary(prefix)
+        self.answer_tokens: list[int] = self.tokenizer.encode_ordinary(prefix + placeholder)
         n = len(self.prefix_tokens)
         if self.answer_tokens[:n] != self.prefix_tokens or len(self.answer_tokens) != n + 1:
             raise ConfigurationError(
@@ -263,7 +264,7 @@ class PrefixedChoiceRenderer(ChoiceRenderer):
         label_tokens: dict[str, int] = {}
         problems: list[str] = []
         for label, choice_id in zip(labels, self.IDS, strict=False):
-            tokens = self.tokenizer.encode(self.prefix + choice_id, add_special_tokens=False)
+            tokens = self.tokenizer.encode_ordinary(self.prefix + choice_id)
             if tokens[:n] == self.prefix_tokens and len(tokens) == n + 1:
                 label_tokens[label] = tokens[n]
             else:

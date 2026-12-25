@@ -10,12 +10,11 @@ import pytest
 import tinker
 
 from tinker_cookbook.completers import TokenCompleter, TokensWithLogprobs
-from tinker_cookbook.exceptions import AllTrajectoriesFailedError, ConfigurationError
+from tinker_cookbook.exceptions import AllTrajectoriesFailedError
 from tinker_cookbook.rl.rollout_settings import with_rollout_settings
 from tinker_cookbook.rl.rollout_strategy import (
     FailFast,
     RetryOnFailure,
-    rollout_strategy_from_config,
 )
 from tinker_cookbook.rl.rollouts import (
     RolloutErrorCounter,
@@ -89,36 +88,6 @@ class _FakeEnvGroupBuilder(EnvGroupBuilder):
     async def make_envs(self):
         self.make_envs_call_count += 1
         return [_FakeEnv() for _ in range(self.n_envs)]
-
-
-# ---------------------------------------------------------------------------
-# rollout_strategy_from_config tests
-# ---------------------------------------------------------------------------
-
-
-class TestRolloutStrategyFromConfig:
-    def test_false_returns_fail_fast(self):
-        strategy = rollout_strategy_from_config(False)
-        assert isinstance(strategy, FailFast)
-        assert not strategy.catches_group_errors
-
-    def test_true_returns_retry_on_failure(self):
-        strategy = rollout_strategy_from_config(True)
-        assert isinstance(strategy, RetryOnFailure)
-        assert strategy.max_retries == 3
-        assert strategy.catches_group_errors
-
-    def test_strategy_instance_passed_through(self):
-        strategy = RetryOnFailure(max_retries=5)
-        assert rollout_strategy_from_config(strategy) is strategy
-
-    def test_fail_fast_instance_passed_through(self):
-        strategy = FailFast()
-        assert rollout_strategy_from_config(strategy) is strategy
-
-    def test_invalid_value_raises(self):
-        with pytest.raises(ConfigurationError):
-            rollout_strategy_from_config(0.5)  # type: ignore[arg-type]
 
 
 # ---------------------------------------------------------------------------

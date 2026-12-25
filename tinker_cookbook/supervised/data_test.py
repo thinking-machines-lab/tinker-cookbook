@@ -1,34 +1,65 @@
-from __future__ import annotations
+import json
+from typing import cast
 
-from tinker_cookbook.renderers import Message, get_renderer
-from tinker_cookbook.supervised.data import conversation_to_datum, conversation_to_datums
-from tinker_cookbook.tokenizer_utils import get_tokenizer
+import pytest
+from tml_renderers import renderers
 
-_TWO_ASSISTANT_MESSAGES: list[Message] = [
-    {"role": "user", "content": "Hello"},
-    {"role": "assistant", "content": "Hi."},
-    {"role": "assistant", "content": "How can I help?"},
-]
+from tinker_cookbook.messages import Message, TrainOnWhat
+from tinker_cookbook.supervised.data import FromConversationFileBuilder, build_supervised_examples
+from tinker_cookbook.supervised.types import ChatDatasetBuilderCommonConfig
 
-
-def _tokenizer():
-    return get_tokenizer("thinkingmachines/Inkling-2-Mini-Base")
+USER: Message = {"role": "user", "content": "What is 2+2?"}
 
 
-def test_a_tml_renderers_renderer_gives_one_datum_per_sft_example() -> None:
-    renderer = get_renderer("inkling2_role_colon", _tokenizer())
+def test_last_assistant_message_trains_only_the_last_turn():
+    renderer = renderers.Qwen35()
+    convo: list[Message] = [
+        USER,
+        {"role": "assistant", "content": "4"},
+        {"role": "user", "content": "And 3+3?"},
+        {"role": "assistant", "content": "6"},
+    ]
 
-    datums = conversation_to_datums(_TWO_ASSISTANT_MESSAGES, renderer, max_length=None)
+    [(model_input, weights)] = build_supervised_examples(
+        convo, renderer, TrainOnWhat.LAST_ASSISTANT_MESSAGE
+    )
+    trained = [t for t, w in zip(model_input.to_ints(), weights.tolist()) if w > 0]
 
-    assert len(datums) == len(renderer.build_supervised_examples(_TWO_ASSISTANT_MESSAGES)) == 2
+    assert renderer.tokenizer.decode(trained).endswith("6<|im_end|>")
+    assert "4" not in renderer.tokenizer.decode(trained)
 
 
-def test_a_python_renderer_keeps_one_datum() -> None:
-    renderer = get_renderer("role_colon", _tokenizer())
+def test_customized_rejects_a_trainable_user_message():
+    convo: list[Message] = [
+        {**USER, "trainable": True},
+        {"role": "assistant", "content": "4"},
+    ]
 
-    [datum] = conversation_to_datums(_TWO_ASSISTANT_MESSAGES, renderer, max_length=None)
+    with pytest.raises(ValueError, match="message 0 has role 'user'"):
+        build_supervised_examples(convo, renderers.Qwen35(), TrainOnWhat.CUSTOMIZED)
 
-    expected = conversation_to_datum(_TWO_ASSISTANT_MESSAGES, renderer, max_length=None)
-    assert datum.model_input.to_ints() == expected.model_input.to_ints()
-    for key in ("target_tokens", "weights"):
-        assert datum.loss_fn_inputs[key].data == expected.loss_fn_inputs[key].data
+
+def test_customized_rejects_an_assistant_message_without_trainable():
+    convo: list[Message] = [USER, {"role": "assistant", "content": "4"}]
+
+    with pytest.raises(ValueError, match="message 1 is an assistant message without trainable"):
+        build_supervised_examples(convo, renderers.Qwen35(), TrainOnWhat.CUSTOMIZED)
+
+
+def test_builder_rejects_a_mode_that_only_the_old_renderers_support(tmp_path):
+    path = tmp_path / "conversations.jsonl"
+    path.write_text(json.dumps({"messages": [USER, {"role": "assistant", "content": "4"}]}) + "\n")
+    builder = FromConversationFileBuilder(
+        file_path=str(path),
+        common_config=ChatDatasetBuilderCommonConfig(
+            renderer=renderers.Qwen35(),
+            max_length=None,
+            batch_size=1,
+            # The value of the deprecated TrainOnWhat.ALL_TOKENS.
+            train_on_what=cast(TrainOnWhat, "all_tokens"),
+        ),
+    )
+    train, _ = builder()
+
+    with pytest.raises(ValueError, match="Use LAST_ASSISTANT_MESSAGE, LAST_ASSISTANT_TURN"):
+        train.get_batch(0)

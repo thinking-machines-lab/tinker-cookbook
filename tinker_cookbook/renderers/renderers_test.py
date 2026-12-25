@@ -34,7 +34,6 @@ from PIL import Image
 
 from tinker_cookbook.exceptions import RendererError
 from tinker_cookbook.image_processing_utils import get_image_processor
-from tinker_cookbook.model_info import get_model_attributes, get_recommended_renderer_name
 from tinker_cookbook.renderers import (
     Message,
     TextPart,
@@ -46,6 +45,11 @@ from tinker_cookbook.renderers import (
     is_renderer_registered,
     register_renderer,
     unregister_renderer,
+)
+from tinker_cookbook.renderers._legacy import get_tokenizer
+from tinker_cookbook.renderers._legacy_model_info import (
+    get_model_attributes,
+    get_recommended_renderer_name,
 )
 from tinker_cookbook.renderers.base import (
     ContentPart,
@@ -71,7 +75,6 @@ from tinker_cookbook.renderers.testing_utils import (
 )
 from tinker_cookbook.tokenizer_utils import (
     get_registered_tokenizer_names,
-    get_tokenizer,
     is_tokenizer_registered,
     register_tokenizer,
     unregister_tokenizer,
@@ -493,7 +496,6 @@ TOOL_CAPABLE_MODELS = {
 # - renderer_override: None to use get_recommended_renderer_name, or a specific renderer name
 # - hf_kwargs: Extra kwargs to pass to apply_chat_template (e.g., {"thinking": True})
 _HF_TEST_MODELS = [
-    ("meta-llama/Llama-3.1-8B-Instruct", None, {}),
     ("Qwen/Qwen3-8B", None, {}),
     ("Qwen/Qwen3-30B-A3B-Instruct-2507", None, {}),
     ("deepseek-ai/DeepSeek-V3.1", None, {}),  # non-thinking (default)
@@ -660,7 +662,6 @@ def test_generation_against_hf_chat_templates(
 #   comparisons live in glm5_3_test.py with explicit terminator handling
 # Format: (model_name, renderer_override, hf_kwargs) - same as _HF_TEST_MODELS
 _SUPERVISED_TEST_MODELS = [
-    ("meta-llama/Llama-3.1-8B-Instruct", None, {}),
     ("Qwen/Qwen3-30B-A3B-Instruct-2507", None, {}),
     ("deepseek-ai/DeepSeek-V3.1", None, {}),  # non-thinking (default)
     ("deepseek-ai/DeepSeek-V3.1", "deepseekv3_thinking", {"thinking": True}),  # thinking mode

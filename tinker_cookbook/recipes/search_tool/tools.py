@@ -15,12 +15,11 @@ from chromadb.api import AsyncClientAPI
 from chromadb.api.types import QueryResult
 from chromadb.config import Settings
 
+from tinker_cookbook.messages import Message, get_text_content
 from tinker_cookbook.recipes.search_tool.embedding import (
     get_gemini_client,
     get_gemini_embedding,
 )
-from tinker_cookbook.renderers import get_text_content
-from tinker_cookbook.renderers.base import Message
 from tinker_cookbook.tool_use import ToolResult, simple_tool_result, tool
 
 

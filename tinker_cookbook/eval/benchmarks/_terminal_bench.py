@@ -27,6 +27,7 @@ from typing import Annotated, Any, cast
 
 import yaml
 from datasets import Dataset
+from tml_renderers.renderer import Renderer
 
 from tinker_cookbook.eval.benchmarks._common import (
     SandboxMixin,
@@ -36,10 +37,11 @@ from tinker_cookbook.eval.benchmarks._common import (
     make_example_id,
 )
 from tinker_cookbook.eval.benchmarks._types import BenchmarkBuilder, BenchmarkConfig
-from tinker_cookbook.renderers.base import Message, Renderer
+from tinker_cookbook.messages import Message
 from tinker_cookbook.rl.message_env import EnvFromMessageEnv
 from tinker_cookbook.rl.types import Env
 from tinker_cookbook.sandbox import SandboxInterface
+from tinker_cookbook.third_party.tml_renderers_compat import conversation_prefix_with_tools
 from tinker_cookbook.tool_use.agent_tool_message_env import AgentToolMessageEnv
 from tinker_cookbook.tool_use.tools import simple_tool_result, tool
 from tinker_cookbook.tool_use.types import ToolResult
@@ -341,7 +343,7 @@ class _TerminalBenchEnvFactory(SandboxMixin, Env):
         # Build initial messages with tool specs in the renderer's native format
         system_content = self.system_prompt or _SYSTEM_PROMPT
         tool_specs = [bash_tool.bash.to_spec()]
-        initial_messages = self.renderer.create_conversation_prefix_with_tools(
+        initial_messages = conversation_prefix_with_tools(
             tools=tool_specs,
             system_prompt=system_content,
         )

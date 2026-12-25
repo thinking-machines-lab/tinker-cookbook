@@ -1,7 +1,7 @@
 """GPU e2e tests for Qwen3 dense models.
 
 Covers: shard merge, PEFT adapter export.
-Model: Qwen/Qwen3-8B (dense transformer, qwen3 renderer).
+Model: Qwen/Qwen3-8B (dense transformer, Qwen3 renderer).
 """
 
 from __future__ import annotations
@@ -10,6 +10,7 @@ import json
 
 import pytest
 import torch
+from tml_renderers import renderers
 
 from tests.weights.gpu.conftest import (
     LORA_RANK,
@@ -21,7 +22,7 @@ from tests.weights.gpu.conftest import (
 from tinker_cookbook.weights import build_hf_model, build_lora_adapter
 
 MODEL = "Qwen/Qwen3-8B"
-RENDERER = "qwen3"
+RENDERER = renderers.Qwen3()
 
 
 @pytest.fixture(scope="module")

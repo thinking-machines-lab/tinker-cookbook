@@ -3,6 +3,7 @@ import logging
 from datetime import datetime
 
 import chz
+from tml_renderers.renderer import Renderer
 
 from tinker_cookbook import checkpoint_utils, cli_utils
 from tinker_cookbook.recipes.code_rl.code_env import DeepcoderDatasetBuilder
@@ -19,7 +20,7 @@ class CLIConfig:
     # Model configuration
     model_name: str = "Qwen/Qwen3.5-9B"
     lora_rank: int = 32
-    renderer_name: str | None = None
+    renderer: Renderer | None = None
     load_checkpoint_path: str | None = None
 
     # Data / environment configuration
@@ -66,9 +67,9 @@ class CLIConfig:
 
 
 async def cli_main(cli_config: CLIConfig) -> None:
-    renderer_name = await checkpoint_utils.resolve_renderer_name_from_checkpoint_or_default_async(
+    renderer = await checkpoint_utils.resolve_renderer_async(
         model_name=cli_config.model_name,
-        explicit_renderer_name=cli_config.renderer_name,
+        renderer=cli_config.renderer,
         load_checkpoint_path=cli_config.load_checkpoint_path,
         base_url=cli_config.base_url,
     )
@@ -91,8 +92,7 @@ async def cli_main(cli_config: CLIConfig) -> None:
 
     dataset_builder = DeepcoderDatasetBuilder(
         batch_size=cli_config.groups_per_batch,
-        model_name_for_tokenizer=cli_config.model_name,
-        renderer_name=renderer_name,
+        renderer=renderer,
         group_size=cli_config.group_size,
         seed=cli_config.seed,
         sandbox_backend=cli_config.sandbox_backend,
@@ -105,7 +105,6 @@ async def cli_main(cli_config: CLIConfig) -> None:
         dataset_builder=dataset_builder,
         model_name=cli_config.model_name,
         recipe_name="recipe_code_rl",
-        renderer_name=renderer_name,
         lora_rank=cli_config.lora_rank,
         max_tokens=cli_config.max_tokens,
         wandb_project=cli_config.wandb_project,

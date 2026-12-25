@@ -9,7 +9,7 @@ Face, so there is no separate data-preparation step.
 
 `sl_train.py` builds native `chat.Message` conversations — instruction,
 `AudioPointer` (DMel-encoded at render time), transcript, and a **trained
-`ModelEndSampling` stop token** — through `renderer.build_supervised_example`,
+`ModelEndSampling` end token** — through `sft_datum` (`renderer.render_for_sft`),
 with the loop, checkpointing, resume, and epoch reshuffling from
 `supervised.train`:
 

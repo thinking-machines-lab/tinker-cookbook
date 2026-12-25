@@ -18,6 +18,7 @@ from unittest.mock import MagicMock, patch
 import chz
 import pytest
 import tinker
+from tml_renderers.renderer import Renderer
 
 from tinker_cookbook.completers import StopCondition, TokenCompleter, TokensWithLogprobs
 from tinker_cookbook.rl import train
@@ -389,56 +390,12 @@ class TestCatchGroupErrors:
 
 
 # ---------------------------------------------------------------------------
-# Deprecated per-call overrides (removed in 0.9.0)
+# Evaluator group error catching
 # ---------------------------------------------------------------------------
 
 
-class TestDeprecatedOverrides:
-    def test_do_group_rollout_strategy_and_termination_still_apply(self):
-        builder = _Builder()
-        strategy = _PrebuiltStrategy([_timed_out_trajectory(1.0)])
-        with pytest.warns(DeprecationWarning, match=r"do_group_rollout\(strategy="):
-            group = asyncio.run(
-                do_group_rollout(builder, _Policy(), strategy=strategy, termination=CLAMP)
-            )
-        assert group.get_total_rewards() == [0.0]
-        assert builder.events == ["grade", "cleanup"]
-
-    def test_do_group_rollout_overrides_win_over_the_builders_own_settings(self):
-        builder = _SelfConfiguredBuilder(num_failing=1)
-        with (
-            pytest.warns(DeprecationWarning),
-            pytest.raises(RuntimeError, match="env step failed"),
-        ):
-            asyncio.run(do_group_rollout(builder, _Policy(), strategy=FailFast()))
-
-    def test_filter_rollout_strategy_decides_group_error_catching(self):
-        with patch(
-            "tinker_cookbook.rl.rollouts.do_group_rollout", side_effect=RuntimeError("boom")
-        ) as rollout:
-            with pytest.warns(
-                DeprecationWarning, match="do_group_rollout_and_filter_constant_reward"
-            ):
-                assert _filter_rollout(_Builder(), strategy=RetryOnFailure(max_retries=1)) is None
-            wrapped = rollout.call_args.args[0]
-            assert wrapped.rollout_strategy() == RetryOnFailure(max_retries=1)
-
-            with pytest.warns(DeprecationWarning), pytest.raises(RuntimeError, match="boom"):
-                _filter_rollout(_Builder(), strategy=FailFast())
-
-    def test_evaluator_strategy_still_applies(self):
-        builders: list[EnvGroupBuilder] = [_Builder(num_failing=1), _Builder()]
-        with pytest.warns(DeprecationWarning, match=r"RLTestSetEvaluator\(strategy="):
-            evaluator = RLTestSetEvaluator(
-                _ListDataset([builders]),
-                max_tokens=8,
-                strategy=MinViableGroup(min_successful=1, max_retries=0),
-            )
-        assert evaluator.catch_group_errors is True
-        metrics = asyncio.run(evaluator.eval_token_completer(_Policy()))
-        assert metrics["test/rollout_errors/RuntimeError"] == 1.0
-
-    def test_evaluator_catch_group_errors_without_strategy(self):
+class TestEvaluatorCatchGroupErrors:
+    def test_evaluator_catch_group_errors(self):
         builders: list[EnvGroupBuilder] = [_Builder(num_failing=1), _Builder()]
         with warnings.catch_warnings():
             warnings.simplefilter("error")
@@ -466,6 +423,9 @@ class _PrebuiltDatasetBuilder(RLDatasetBuilder):
 
     async def __call__(self) -> tuple[RLDataset, RLDataset | None]:
         return _MAIN_DATASETS[self.key]
+
+    def get_renderer(self) -> Renderer | None:
+        return None
 
 
 class _PastSetup(Exception):
@@ -509,9 +469,6 @@ def _run_main_until_the_training_loop(
     monkeypatch.setattr(train.checkpoint_utils, "get_last_checkpoint", lambda log_path: None)
     monkeypatch.setattr(train.checkpoint_utils, "CheckpointManager", lambda **kwargs: object())
     monkeypatch.setattr(train.tinker, "ServiceClient", _ServiceClient)
-    monkeypatch.setattr(
-        train.model_info, "warn_if_renderer_not_recommended", lambda model_name, renderer_name: None
-    )
     monkeypatch.setattr(train, "get_tokenizer", lambda model_name: object())
     monkeypatch.setattr(train, "do_sync_training", record_training_call)
 
@@ -563,19 +520,3 @@ class TestTrainMainSeam:
         (eval_builder,) = evaluator.rollout_loops_P
         assert isinstance(eval_builder.rollout_strategy(), MinViableGroup)
         assert eval_builder.termination_policy() is None
-
-    def test_deprecated_config_fields_still_set_the_defaults(self, monkeypatch):
-        strategy = RetryOnFailure(max_retries=5)
-        with pytest.warns(DeprecationWarning) as caught:
-            recorded, _, _ = _run_main_until_the_training_loop(
-                monkeypatch, "Qwen/Qwen3.5-9B", rollout_error_tolerance=strategy, termination=CLAMP
-            )
-        assert [str(w.message).split("'")[1] for w in caught] == [
-            "Config.rollout_error_tolerance",
-            "Config.termination",
-        ]
-        assert recorded["catch_group_errors"] is True
-        filled, kept = recorded["dataset"].get_batch(0)
-        assert filled.rollout_strategy() == strategy
-        assert filled.termination_policy() == CLAMP
-        assert kept.rollout_strategy() == FailFast()

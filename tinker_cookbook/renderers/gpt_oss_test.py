@@ -4,8 +4,8 @@ from tinker_cookbook.renderers import (
     TextPart,
     ThinkingPart,
 )
+from tinker_cookbook.renderers._legacy import get_tokenizer
 from tinker_cookbook.renderers.gpt_oss import GptOssRenderer
-from tinker_cookbook.tokenizer_utils import get_tokenizer
 
 # =============================================================================
 # GptOss parse_response Tests

@@ -49,7 +49,7 @@ import chz
 import tinker
 import torch
 
-from tinker_cookbook import checkpoint_utils, model_info
+from tinker_cookbook import checkpoint_utils
 from tinker_cookbook.distillation.datasets import TeacherConfig
 from tinker_cookbook.eval.evaluators import SamplingClientEvaluatorBuilder
 from tinker_cookbook.exceptions import ConfigurationError
@@ -102,7 +102,6 @@ class Config:
     dataset_configs: list[DatasetWithTeacher]
     model_name: str
     recipe_name: str
-    renderer_name: str | None = None
     lora_rank: int = 32
 
     # Distillation parameters
@@ -372,22 +371,22 @@ async def main(config: Config) -> None:
     if wandb_link := ml_logger.get_logger_url():
         user_metadata["wandb_link"] = wandb_link
 
-    renderer_name = config.renderer_name or model_info.get_recommended_renderer_name(
-        config.model_name
-    )
-    checkpoint_utils.add_renderer_name_to_user_metadata(user_metadata, renderer_name)
+    # Record the student renderer only when all dataset builders share one.
+    builder_renderers = {c.dataset_builder.get_renderer() for c in config.dataset_configs}
+    renderer = builder_renderers.pop() if len(builder_renderers) == 1 else None
+    checkpoint_utils.add_renderer_to_user_metadata(user_metadata, renderer)
 
     if resume_info:
-        await checkpoint_utils.check_renderer_name_for_checkpoint_async(
-            service_client, resume_info.state_path, renderer_name
+        await checkpoint_utils.check_renderer_for_checkpoint_async(
+            service_client, resume_info.state_path, renderer
         )
         training_client = await service_client.create_training_client_from_state_with_optimizer(
             resume_info.state_path, user_metadata=user_metadata
         )
         logger.info(f"Resumed training from {resume_info.state_path}")
     elif config.load_checkpoint_path:
-        await checkpoint_utils.check_renderer_name_for_checkpoint_async(
-            service_client, config.load_checkpoint_path, renderer_name
+        await checkpoint_utils.check_renderer_for_checkpoint_async(
+            service_client, config.load_checkpoint_path, renderer
         )
         training_client = await service_client.create_training_client_from_state(
             config.load_checkpoint_path, user_metadata=user_metadata

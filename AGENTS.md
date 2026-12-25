@@ -26,8 +26,8 @@ Agents often struggle with the nested type hierarchy.
 **Helper functions** (use these instead of manual construction):
 
 - `datum_from_model_input_weights(model_input, weights, max_length)` - SL datum creation (`supervised/common.py`)
-- `conversation_to_datum(messages, renderer, max_length, train_on_what)` - Full pipeline (`supervised/data.py`)
-- `renderer.build_supervised_example(messages)` - Returns (ModelInput, weights)
+- `conversation_to_datums(messages, renderer, max_length, train_on_what)` - Full pipeline (`supervised/data.py`)
+- `build_supervised_examples(messages, renderer, train_on_what)` - Returns a list of (ModelInput, weights) (`supervised/data.py`)
 - `ModelInput.from_ints(tokens)` - Create from token list
 - `TensorData.from_numpy(arr)` / `TensorData.from_torch(tensor)` - Wrap arrays
 
@@ -42,7 +42,7 @@ Agents often struggle with the nested type hierarchy.
 - SL: `tinker_cookbook/supervised/train.py`
 - RL: `tinker_cookbook/rl/train.py`
 - DPO: `tinker_cookbook/preference/train_dpo.py`
-- Renderers: `tinker_cookbook/renderers/`
+- Renderers: the `tml-renderers` package (`tml_renderers.renderers`); `tinker_cookbook/model_info.py` has `get_default_renderer`; `tinker_cookbook/parsing.py` has `parse_reply`
 - Completers: `tinker_cookbook/completers.py`
 - RL types: `tinker_cookbook/rl/types.py`
 - Rollout strategies: `tinker_cookbook/rl/rollout_strategy.py` (FailFast, RetryOnFailure)
@@ -92,9 +92,9 @@ For an identifier to pass to the SDK, call `tinker.RestClient().get_server_capab
 
 4. **LoRA LR:** Follow the research skill's [Hyperparameters workflow](skills/research/SKILL.md#hyperparameters) and read [Hyperparameter Selection](skills/research/references/hyperparams.md) before choosing, scaling or transferring an LR.
 
-5. **Renderer mismatch:** Use `model_info.get_recommended_renderer_name()` — never hardcode renderer names. Pass effort explicitly where supported.
+5. **Renderer mismatch:** Pass a renderer instance as `renderer=`. A recipe either uses the model default (`tinker_cookbook.model_info.get_default_renderer(model_name)`) or builds a preset in code, for example `renderers.Qwen35.disable_thinking()`. On the command line, write `renderer=tml_renderers.renderers:Qwen35.disable_thinking`. For Inkling models, the model default is `renderers.Inkling()` or `renderers.Inkling2()`. These constructors default to `effort=0.9`.
 
-   **Never call `tokenizer.encode(prompt)` directly on a chat-tuned model** (gpt-oss, Llama-3-Instruct, Qwen-Instruct, etc.). Raw encoding skips the chat template, producing OOD prompt tokens. The sampler and trainer then take subtly different code paths on those OOD inputs, and per-token sampler/trainer logprob KL can inflate by 5×+ (max ratios in the tens), silently breaking PPO/CISPO/GRPO importance ratios. Use `tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=True)` (take `["input_ids"]` from the returned `BatchEncoding`) or a cookbook renderer for the prompt. Raw `encode` is correct only for base / continued-pretraining / NLL-eval workflows where there is no conversation.
+   **Never call `tokenizer.encode(prompt)` directly on a chat-tuned model** (gpt-oss, Llama-3-Instruct, Qwen-Instruct, etc.). Raw encoding skips the chat template, producing OOD prompt tokens. The sampler and trainer then take subtly different code paths on those OOD inputs, and per-token sampler/trainer logprob KL can inflate by 5×+ (max ratios in the tens), silently breaking PPO/CISPO/GRPO importance ratios. Use `tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=True)` (take `["input_ids"]` from the returned `BatchEncoding`) or `renderer.render_for_completion` for the prompt. Raw `encode` is correct only for base / continued-pretraining / NLL-eval workflows where there is no conversation.
 
 6. **Context length:** Be mindful of the context length of the model you pick. Each model's maximum sequence length is listed on <https://tinker-docs.thinkingmachines.ai/tinker/models/>, and sequences that exceed it get truncated or rejected. For long-horizon tasks (multi-turn agentic RL, long tool-use trajectories, long documents), always prefer the extended-context variant of the model if one is available — these are the `:peft:<length>` model IDs in `get_server_capabilities().result().supported_models` (e.g. `...:peft:131072` for 128K, `...:peft:262144` for 256K). Also check trajectory caps like `max_trajectory_tokens` and datum `max_length` — a model with a large context window still truncates if the loop's limits are smaller.
 

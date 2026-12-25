@@ -39,7 +39,7 @@ def _(mo):
     mo.md(r"""
     ## Setup
 
-    We use `Inkling-2-Mini-Base` as the base model. The policy (Stages 1 and 3) uses the `tml_v0` renderer. The preference model (Stage 2) uses the registry renderer, `inkling2_role_colon`: with it, the first trained token is the "A" or "B" label. All three stages use LoRA for parameter-efficient training.
+    We use `Inkling-2-Mini-Base` as the base model. The policy (Stages 1 and 3) uses `renderers.Inkling2()`. The preference model (Stage 2) uses the model's default renderer, `renderers.Inkling2RoleColon()`: with it, the first trained token is the "A" or "B" label. All three stages use LoRA for parameter-efficient training.
     """)
     return
 
@@ -51,9 +51,11 @@ def _():
     warnings.filterwarnings("ignore", message="IProgress not found")
 
     import tinker
+    from tml_renderers import renderers
 
-    from tinker_cookbook import checkpoint_utils, cli_utils, model_info
-    from tinker_cookbook.renderers import TrainOnWhat
+    from tinker_cookbook import checkpoint_utils, cli_utils
+    from tinker_cookbook.messages import TrainOnWhat
+    from tinker_cookbook.model_info import get_default_renderer
 
     BASE_MODEL = "thinkingmachines/Inkling-2-Mini-Base"
     LORA_RANK = 64
@@ -61,12 +63,11 @@ def _():
     BATCH_SIZE = 256
     LOG_ROOT = cli_utils.runs_path("tutorials", "rlhf")
 
-    # The registry renders Mini-Base in role colon format. This tutorial teaches it tml_v0 instead.
-    renderer_name = "tml_v0"
-    rm_renderer_name = model_info.get_recommended_renderer_name(BASE_MODEL)
+    renderer = renderers.Inkling2()  # Teach Mini-Base the Inkling chat format.
+    rm_renderer = get_default_renderer(BASE_MODEL)
     print(f"Base model:  {BASE_MODEL}")
-    print(f"Renderer:    {renderer_name}")
-    print(f"RM renderer: {rm_renderer_name}")
+    print(f"Renderer:    {renderer!r}")
+    print(f"RM renderer: {rm_renderer!r}")
     print(f"LoRA rank:   {LORA_RANK}")
     return (
         BASE_MODEL,
@@ -76,8 +77,8 @@ def _():
         MAX_LENGTH,
         TrainOnWhat,
         checkpoint_utils,
-        renderer_name,
-        rm_renderer_name,
+        renderer,
+        rm_renderer,
         tinker,
     )
 
@@ -116,7 +117,7 @@ async def _(
     TrainOnWhat,
     api_key,
     mo,
-    renderer_name,
+    renderer,
 ):
     import os
 
@@ -134,8 +135,7 @@ async def _(
 
     # Configure the SFT dataset
     sft_common_config = ChatDatasetBuilderCommonConfig(
-        model_name_for_tokenizer=BASE_MODEL,
-        renderer_name=renderer_name,
+        renderer=renderer,
         max_length=MAX_LENGTH,
         batch_size=BATCH_SIZE,
         train_on_what=TrainOnWhat.ALL_ASSISTANT_MESSAGES,
@@ -148,7 +148,6 @@ async def _(
         log_path=sft_log_path,
         model_name=BASE_MODEL,
         recipe_name="tutorial_rlhf_sft",
-        renderer_name=renderer_name,
         dataset_builder=sft_dataset_builder,
         evaluator_builders=[],
         num_epochs=1,
@@ -197,7 +196,7 @@ async def _(
     LOG_ROOT,
     LORA_RANK,
     MAX_LENGTH,
-    rm_renderer_name,
+    rm_renderer,
     supervised_train,
 ):
     from tinker_cookbook.preference.preference_datasets import (
@@ -213,8 +212,7 @@ async def _(
 
     # Wrap comparisons with the renderer for supervised training
     rm_common_config = CommonConfig(
-        model_name_for_tokenizer=BASE_MODEL,
-        renderer_name=rm_renderer_name,
+        renderer=rm_renderer,
         max_length=MAX_LENGTH,
         batch_size=BATCH_SIZE,
     )
@@ -229,7 +227,6 @@ async def _(
         log_path=rm_log_path,
         model_name=BASE_MODEL,
         recipe_name="tutorial_rlhf_rm",
-        renderer_name=rm_renderer_name,
         dataset_builder=rm_dataset_builder,
         evaluator_builders=[],
         num_epochs=1,
@@ -283,9 +280,9 @@ async def _(
     LOG_ROOT,
     LORA_RANK,
     checkpoint_utils,
-    renderer_name,
+    renderer,
     rm_log_path,
-    rm_renderer_name,
+    rm_renderer,
     sft_log_path,
 ):
     from tinker_cookbook.preference.comparison_policy_evaluator import (
@@ -306,8 +303,7 @@ async def _(
 
     # Build the preference model from the RM checkpoint
     pm_builder = PreferenceModelBuilderFromChatRenderer(
-        renderer_name=rm_renderer_name,
-        model_name=BASE_MODEL,
+        renderer=rm_renderer,
         rm_weights_path=rm_ckpt.sampler_path,
     )
 
@@ -315,8 +311,7 @@ async def _(
     rl_comparison_builder = HHHComparisonBuilder()
     rl_dataset_builder = preference_envs.PairwisePreferenceRLDatasetBuilder(
         comparison_builder=rl_comparison_builder,
-        policy_renderer_name=renderer_name,
-        policy_model_name=BASE_MODEL,
+        policy_renderer=renderer,
         preference_model_builder=pm_builder,
         batch_size=BATCH_SIZE,
         group_size=4,
@@ -336,8 +331,7 @@ async def _(
         return ComparisonEvaluator(
             preference_model_builder=pm_builder,
             comparisons=comparisons,
-            renderer_name=renderer_name,
-            model_name_for_tokenizer=BASE_MODEL,
+            renderer=renderer,
         )
 
     # Configure and run RL
@@ -345,7 +339,6 @@ async def _(
     rl_config = rl_train.Config(
         model_name=BASE_MODEL,
         recipe_name="tutorial_rlhf_rl",
-        renderer_name=renderer_name,
         dataset_builder=rl_dataset_builder,
         load_checkpoint_path=sft_ckpt.state_path,
         learning_rate=1e-5,
@@ -381,10 +374,12 @@ def _(mo):
 
 
 @app.cell
-async def _(BASE_MODEL, checkpoint_utils, renderer_name, rl_log_path, tinker):
+async def _(BASE_MODEL, checkpoint_utils, renderer, rl_log_path, tinker):
     from tinker import types
+    from tml_renderers import tinker as tml_tinker
 
-    from tinker_cookbook import renderers, tokenizer_utils
+    from tinker_cookbook import tokenizer_utils
+    from tinker_cookbook.third_party.tml_renderers_compat import tinker_messages_to_message_list
 
     # Create sampling clients for both models
     service = tinker.ServiceClient()
@@ -401,18 +396,16 @@ async def _(BASE_MODEL, checkpoint_utils, renderer_name, rl_log_path, tinker):
     )
 
     tokenizer_eval = tokenizer_utils.get_tokenizer(BASE_MODEL)
-    renderer_eval = renderers.get_renderer(renderer_name, tokenizer_eval)
 
     # Sample from both models on the same prompt
     test_prompt = (
         "What is the most important thing to consider when learning a new programming language?"
     )
-    prompt_tokens = renderer_eval.build_generation_prompt(
-        [{"role": "user", "content": test_prompt}]
+    _spans, _ = renderer.render_for_completion(
+        tinker_messages_to_message_list([{"role": "user", "content": test_prompt}])
     )
-    params = types.SamplingParams(
-        max_tokens=200, temperature=0.7, stop=renderer_eval.get_stop_sequences()
-    )
+    prompt_tokens = tml_tinker.token_spans_to_tinker_model_input(_spans)
+    params = types.SamplingParams(max_tokens=200, temperature=0.7, stop=renderer.stop())
 
     base_result = await base_sampler.sample(
         prompt=prompt_tokens, sampling_params=params, num_samples=1

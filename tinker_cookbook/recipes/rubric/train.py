@@ -3,8 +3,11 @@ from datetime import datetime
 
 import chz
 from tinker.types import LossFnType
+from tml_renderers import renderers
+from tml_renderers.renderer import Renderer
 
 from tinker_cookbook import checkpoint_utils, cli_utils
+from tinker_cookbook.model_info import get_default_renderer
 from tinker_cookbook.recipes.rubric.data import RubricDatapointListBuilderFromJsonl
 from tinker_cookbook.recipes.rubric.env import RubricGradedDatasetBuilder
 from tinker_cookbook.rl.train import AsyncConfig, Config, main
@@ -18,7 +21,7 @@ class CLIConfig:
     # Model configuration
     model_name: str = "Qwen/Qwen3.5-9B"
     lora_rank: int = 32
-    renderer_name: str | None = "qwen3_5_disable_thinking"
+    renderer: Renderer | None = renderers.Qwen35.disable_thinking()
     load_checkpoint_path: str | None = None
 
     seed: int = 0  # Random seed for data shuffling
@@ -32,7 +35,7 @@ class CLIConfig:
     temperature: float = 1.0
     kl_penalty_coef: float = 0.0
     grader_llm_name: str = "Qwen/Qwen3.6-35B-A3B"
-    grader_renderer_name: str = "qwen3_5_disable_thinking"
+    grader_renderer: Renderer | None = renderers.Qwen36.disable_thinking()
     train_jsonl_path: str = "tinker_cookbook/example_data/example_rubric_train.jsonl"
     test_jsonl_path: str = "tinker_cookbook/example_data/example_rubric_test.jsonl"
 
@@ -71,21 +74,19 @@ class CLIConfig:
 
 def get_dataset_builder(
     batch_size: int,
-    policy_model_name: str,
-    renderer_name: str,
+    renderer: Renderer,
     grader_llm_name: str,
+    grader_renderer: Renderer,
     train_group_size: int,
     train_jsonl_path: str,
     test_jsonl_path: str | None = None,
     test_group_size: int = 1,
-    grader_renderer_name: str | None = None,
 ) -> RLDatasetBuilder:
     return RubricGradedDatasetBuilder(
         batch_size=batch_size,
-        model_name_for_tokenizer=policy_model_name,
-        renderer_name=renderer_name,
+        renderer=renderer,
         grader_llm_name=grader_llm_name,
-        grader_renderer_name=grader_renderer_name,
+        grader_renderer=grader_renderer,
         train_datapoint_list_builder=RubricDatapointListBuilderFromJsonl(
             jsonl_path=train_jsonl_path
         ),
@@ -100,13 +101,13 @@ def get_dataset_builder(
 async def cli_main(cli_config: CLIConfig):
     """Convert CLI config to full config and run training."""
 
-    # Get tokenizer for stop sequences
-    renderer_name = await checkpoint_utils.resolve_renderer_name_from_checkpoint_or_default_async(
+    renderer = await checkpoint_utils.resolve_renderer_async(
         model_name=cli_config.model_name,
-        explicit_renderer_name=cli_config.renderer_name,
+        renderer=cli_config.renderer,
         load_checkpoint_path=cli_config.load_checkpoint_path,
         base_url=cli_config.base_url,
     )
+    grader_renderer = cli_config.grader_renderer or get_default_renderer(cli_config.grader_llm_name)
     model_name = cli_config.model_name.replace("/", "-")
     run_name = f"{model_name}-{cli_config.lora_rank}rank-{cli_config.learning_rate}lr-{cli_config.train_group_size}group_size-{cli_config.groups_per_batch}batch-{cli_config.loss_fn}-seed{cli_config.seed}-{datetime.now().strftime('%Y-%m-%d-%H-%M')}"
     # create log path if it doesn't exist
@@ -125,10 +126,9 @@ async def cli_main(cli_config: CLIConfig):
         learning_rate=cli_config.learning_rate,
         dataset_builder=get_dataset_builder(
             batch_size=cli_config.groups_per_batch,
-            policy_model_name=cli_config.model_name,
-            renderer_name=renderer_name,
+            renderer=renderer,
             grader_llm_name=cli_config.grader_llm_name,
-            grader_renderer_name=cli_config.grader_renderer_name,
+            grader_renderer=grader_renderer,
             train_group_size=cli_config.train_group_size,
             train_jsonl_path=cli_config.train_jsonl_path,
             test_jsonl_path=cli_config.test_jsonl_path,
@@ -136,7 +136,6 @@ async def cli_main(cli_config: CLIConfig):
         ),
         model_name=cli_config.model_name,
         recipe_name="recipe_rubric",
-        renderer_name=renderer_name,
         lora_rank=cli_config.lora_rank,
         max_tokens=cli_config.max_tokens,
         temperature=cli_config.temperature,

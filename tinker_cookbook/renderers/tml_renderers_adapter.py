@@ -12,6 +12,8 @@ from typing import TYPE_CHECKING, TypeAlias, TypeGuard, cast
 import tinker
 import torch
 
+from tinker_cookbook import messages as cookbook_messages
+from tinker_cookbook.renderers._legacy import SupportsTmlTokenizer, ensure_tml_renderers_importable
 from tinker_cookbook.renderers.base import (
     Message,
     ParseTermination,
@@ -28,12 +30,7 @@ from tinker_cookbook.third_party.tml_renderers_compat import (
     tinker_messages_to_message_list,
     tinker_messages_to_sft_message_list,
 )
-from tinker_cookbook.tokenizer_utils import (
-    SupportsTmlTokenizer,
-    TmlTokenizer,
-    Tokenizer,
-    ensure_tml_renderers_importable,
-)
+from tinker_cookbook.tokenizer_utils import TmlTokenizer, Tokenizer
 
 if TYPE_CHECKING:
     # tml_renderers is imported lazily at runtime; import it here for
@@ -84,8 +81,14 @@ def _cookbook_messages_to_sft_input(
     messages: Sequence[Message] | TmlRenderInput, train_on_what: TrainOnWhat, renderer_name: str
 ) -> TmlRenderInput:
     if not _is_tml_renderers_input(messages):
+        if train_on_what not in {mode.value for mode in cookbook_messages.TrainOnWhat}:
+            raise NotImplementedError(
+                f"tml-renderers SFT supports {TrainOnWhat.ALL_ASSISTANT_MESSAGES.value}, "
+                f"{TrainOnWhat.LAST_ASSISTANT_MESSAGE.value}, {TrainOnWhat.LAST_ASSISTANT_TURN.value}, "
+                f"and {TrainOnWhat.CUSTOMIZED.value}; got {train_on_what.value!r}"
+            )
         return tinker_messages_to_sft_message_list(
-            cast("Sequence[Message]", messages), train_on_what
+            cast("Sequence[Message]", messages), cookbook_messages.TrainOnWhat(train_on_what)
         )
     if train_on_what != TrainOnWhat.ALL_ASSISTANT_MESSAGES:
         raise NotImplementedError(

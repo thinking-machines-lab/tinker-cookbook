@@ -16,7 +16,7 @@ Usage:
 
     # GSM8K, larger model
     python -m tinker_cookbook.recipes.true_thinking_score.analyze \
-        dataset=gsm8k model_name=Qwen/Qwen3.6-27B n_problems=50
+        dataset=gsm8k model_name=Qwen/Qwen3.8-27B n_problems=50
 
     # Full MATH-500
     python -m tinker_cookbook.recipes.true_thinking_score.analyze \
@@ -35,8 +35,10 @@ from typing import Literal, cast
 import chz
 import tinker
 from datasets import Dataset, load_dataset
+from tml_renderers.renderer import Renderer
 
 from tinker_cookbook import cli_utils
+from tinker_cookbook.model_info import get_default_renderer
 from tinker_cookbook.recipes.math_rl.math_env import extract_gsm8k_final_answer
 from tinker_cookbook.recipes.math_rl.math_grading import extract_boxed
 from tinker_cookbook.recipes.true_thinking_score.tts import (
@@ -85,7 +87,7 @@ class CLIConfig:
 
     # Model
     model_name: str = "Qwen/Qwen3.5-4B"
-    renderer_name: str | None = None  # Override renderer (e.g. deepseekv3_thinking)
+    renderer: Renderer | None = None  # For example renderer=tml_renderers.renderers:Qwen38.low
 
     # Dataset
     dataset: Literal["math", "gsm8k"] = "math"
@@ -112,7 +114,7 @@ async def analyze_one_problem(
     total: int,
     max_tokens: int,
     seed: int,
-    renderer_name: str | None = None,
+    renderer: Renderer,
 ) -> dict | None:
     """Analyze a single problem and return its summary dict."""
     logger.info(f"[{problem_idx + 1}/{total}] {problem['question'][:60]}...")
@@ -124,7 +126,7 @@ async def analyze_one_problem(
             answer_str=problem["answer"],
             max_tokens=max_tokens,
             seed=seed,
-            renderer_name=renderer_name,
+            renderer=renderer,
         )
         summary = result.summary()
         summary["problem_idx"] = problem_idx
@@ -171,6 +173,7 @@ async def cli_main(config: CLIConfig) -> None:
     service_client = tinker.ServiceClient(
         user_metadata=recipe_user_metadata("analyze_true_thinking_score"),
     )
+    renderer = config.renderer or get_default_renderer(config.model_name)
 
     # Process problems concurrently with a semaphore to limit parallelism
     sem = asyncio.Semaphore(config.concurrency)
@@ -185,7 +188,7 @@ async def cli_main(config: CLIConfig) -> None:
                 len(problems),
                 config.max_tokens,
                 config.seed,
-                config.renderer_name,
+                renderer,
             )
 
     tasks = [_bounded(p, i) for i, p in enumerate(problems)]

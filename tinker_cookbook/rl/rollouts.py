@@ -13,8 +13,7 @@ from tinker_cookbook.completers import TinkerTokenCompleter, TokenCompleter
 from tinker_cookbook.exceptions import AllTrajectoriesFailedError
 from tinker_cookbook.rl.rollout_limits import TerminationRewardPolicy
 from tinker_cookbook.rl.rollout_runner import run_rollout
-from tinker_cookbook.rl.rollout_settings import with_rollout_settings
-from tinker_cookbook.rl.rollout_strategy import FailFast, RolloutStrategy
+from tinker_cookbook.rl.rollout_strategy import FailFast
 from tinker_cookbook.rl.types import (
     Env,
     EnvGroupBuilder,
@@ -25,7 +24,6 @@ from tinker_cookbook.rl.types import (
     TrajectoryGroup,
 )
 from tinker_cookbook.utils import logtree, trace
-from tinker_cookbook.utils.deprecation import warn_deprecated
 from tinker_cookbook.utils.misc_utils import all_same
 
 logger = logging.getLogger(__name__)
@@ -292,50 +290,10 @@ async def _run_env_group_rollout(
     )
 
 
-# TODO(remove in 0.9.0): drop these two helpers together with the ``strategy``
-# and ``termination`` parameters of do_group_rollout,
-# do_group_rollout_and_filter_constant_reward, and RLTestSetEvaluator.
-def _apply_deprecated_rollout_overrides(
-    rollout_loop: RolloutLoop,
-    strategy: RolloutStrategy | None,
-    termination: TerminationRewardPolicy | None,
-) -> EnvGroupBuilder:
-    """Apply the deprecated per-call overrides to an :class:`EnvGroupBuilder`.
-
-    The overrides only mean something for an :class:`EnvGroupBuilder`.  Any
-    other :class:`RolloutLoop` owns its retries and grading, so passing them
-    with one raises ``TypeError``.
-    """
-    if not isinstance(rollout_loop, EnvGroupBuilder):
-        raise TypeError(
-            f"strategy / termination apply only to an EnvGroupBuilder, but got "
-            f"{type(rollout_loop).__name__}, which runs its own rollouts."
-        )
-    return with_rollout_settings(rollout_loop, strategy=strategy, termination=termination)
-
-
-def _wrap_deprecated_rollout_overrides(
-    caller: str,
-    rollout_loop: RolloutLoop,
-    strategy: RolloutStrategy | None,
-    termination: TerminationRewardPolicy | None,
-) -> EnvGroupBuilder:
-    """Warn about the deprecated per-call overrides and apply them."""
-    warn_deprecated(
-        f"{caller}(strategy=..., termination=...)",
-        removal_version="0.9.0",
-        message="Configure rollout_strategy() / termination_policy() on your EnvGroupBuilder instead.",
-        stacklevel=3,
-    )
-    return _apply_deprecated_rollout_overrides(rollout_loop, strategy, termination)
-
-
 @logtree.scope_header_decorator("Group Rollout")
 async def do_group_rollout(
     rollout_loop: RolloutLoop,
     policy: TokenCompleter,
-    strategy: RolloutStrategy | None = None,
-    termination: TerminationRewardPolicy | None = None,
 ) -> TrajectoryGroup:
     """Run one rollout loop, log its trajectories, and clean it up.
 
@@ -352,16 +310,6 @@ async def do_group_rollout(
             :class:`EnvGroupBuilder`.
         policy (TokenCompleter): The token-level policy used to generate
             actions during each rollout.
-        strategy (RolloutStrategy | None): Deprecated; will be removed in
-            0.9.0.  Overrides an :class:`EnvGroupBuilder`'s
-            ``rollout_strategy()``.  Return the strategy from
-            ``rollout_strategy()`` instead, or attach it with
-            :func:`~tinker_cookbook.rl.rollout_settings.with_rollout_settings`.
-        termination (TerminationRewardPolicy | None): Deprecated; will be
-            removed in 0.9.0.  Overrides an :class:`EnvGroupBuilder`'s
-            ``termination_policy()``.  Return the policy from
-            ``termination_policy()`` instead, or attach it with
-            :func:`~tinker_cookbook.rl.rollout_settings.with_rollout_settings`.
 
     Returns:
         TrajectoryGroup: The collected trajectories, per-trajectory rewards,
@@ -377,18 +325,12 @@ async def do_group_rollout(
         ValueError: If the returned group's ``trajectories_G``,
             ``final_rewards_G``, and ``metrics_G`` differ in length, or its
             ``num_missing_trajectories`` is not a nonnegative integer.
-        TypeError: If the deprecated ``strategy`` or ``termination`` is passed
-            with a ``rollout_loop`` that is not an :class:`EnvGroupBuilder`.
 
     Example::
 
         group = await do_group_rollout(rollout_loop, policy)
         rewards = group.get_total_rewards()
     """
-    if strategy is not None or termination is not None:
-        rollout_loop = _wrap_deprecated_rollout_overrides(
-            "do_group_rollout", rollout_loop, strategy, termination
-        )
     try:
         group = await rollout_loop.run(policy)
         if not (len(group.trajectories_G) == len(group.final_rewards_G) == len(group.metrics_G)):
@@ -545,8 +487,6 @@ async def do_group_rollout_and_filter_constant_reward(
     temperature: float,
     do_remove_constant_reward_groups: bool,
     enable_logging: bool = True,
-    strategy: RolloutStrategy | None = None,
-    termination: TerminationRewardPolicy | None = None,
     *,
     catch_group_errors: bool = False,
 ) -> TrajectoryGroup | None:
@@ -573,12 +513,6 @@ async def do_group_rollout_and_filter_constant_reward(
             when all trajectories in the group receive identical total rewards.
         enable_logging (bool): Whether to enable logtree logging for this
             rollout.  Defaults to ``True``.
-        strategy (RolloutStrategy | None): Deprecated; will be removed in
-            0.9.0 (see :func:`do_group_rollout`).  When passed, it also turns
-            on ``catch_group_errors`` if the strategy has
-            ``catches_group_errors``.
-        termination (TerminationRewardPolicy | None): Deprecated; will be
-            removed in 0.9.0 (see :func:`do_group_rollout`).
         catch_group_errors (bool): If ``True``, an exception raised by
             ``rollout_loop.run()`` (for an :class:`EnvGroupBuilder`:
             ``make_envs``, ``compute_group_rewards``, a rollout error the
@@ -605,13 +539,6 @@ async def do_group_rollout_and_filter_constant_reward(
         if result is not None:
             rewards = result.get_total_rewards()
     """
-    if strategy is not None or termination is not None:
-        rollout_loop = _wrap_deprecated_rollout_overrides(
-            "do_group_rollout_and_filter_constant_reward", rollout_loop, strategy, termination
-        )
-        if strategy is not None and strategy.catches_group_errors:
-            catch_group_errors = True
-
     executor = get_rollout_executor()
     if executor is not None:
         task = _RolloutTask(

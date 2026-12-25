@@ -6,16 +6,22 @@ The TokenCompleter operates on tokens. This is the version used by RL algorithms
 Evals and other code should use the appropriate interface.
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Self, TypeAlias
 
 import tinker
+from tml_renderers import tinker as tml_tinker
+from tml_renderers.renderer import Renderer
 
-from tinker_cookbook import renderers
+from tinker_cookbook.messages import Message
+from tinker_cookbook.parsing import decoded_reply, finished_parts, parse_reply, with_end_token
+from tinker_cookbook.third_party.tml_renderers_compat import tinker_messages_to_message_list
 
 # Interfaces
 
-StopCondition: TypeAlias = list[str] | list[int]
+# What tinker.SamplingParams.stop accepts, so a renderer's stop() passes through as is.
+StopCondition: TypeAlias = str | Sequence[str] | Sequence[int] | None
 
 
 @dataclass
@@ -96,15 +102,15 @@ class MessageCompleter:
     """Abstract interface for generating message responses."""
 
     # TODO maybe add n_samples to the interfaces?
-    async def __call__(self, messages: list[renderers.Message]) -> renderers.Message:
+    async def __call__(self, messages: list[Message]) -> Message:
         """Generate an assistant message given a conversation history.
 
         Args:
-            messages (list[renderers.Message]): The conversation history as a
+            messages (list[Message]): The conversation history as a
                 list of message dicts with ``role`` and ``content`` keys.
 
         Returns:
-            renderers.Message: The generated assistant message, which may include
+            Message: The generated assistant message, which may include
                 ``tool_calls`` if the model produced them.
         """
         raise NotImplementedError
@@ -184,12 +190,17 @@ class TinkerMessageCompleter(MessageCompleter):
     Args:
         sampling_client (tinker.SamplingClient): Client used to sample from
             the model.
-        renderer (renderers.Renderer): Renderer that converts between messages
+        renderer (Renderer): Renderer that converts between messages
             and token sequences.
         max_tokens (int): Maximum number of tokens to generate per call.
         stop_condition (StopCondition | None): Custom stop condition. If ``None``,
-            uses the renderer's default stop sequences.
+            uses the renderer's default stop sequences. A reply that ends on a custom
+            stop is parsed as finished. This raises ``ValueError`` when the renderer's
+            ``stop()`` is not a string or a list of token IDs.
         temperature (float): Sampling temperature. Default: 1.0.
+
+    A reply that is cut off, or that ``finished_parts`` cannot read, comes back as an
+    assistant message with the decoded tokens as its content.
 
     Example::
 
@@ -203,7 +214,7 @@ class TinkerMessageCompleter(MessageCompleter):
     def __init__(
         self,
         sampling_client: tinker.SamplingClient,
-        renderer: renderers.Renderer,
+        renderer: Renderer,
         max_tokens: int,
         stop_condition: StopCondition | None = None,
         temperature: float = 1.0,
@@ -212,14 +223,14 @@ class TinkerMessageCompleter(MessageCompleter):
         self.renderer = renderer
         self.max_tokens = max_tokens
         self.temperature = temperature
-        if stop_condition is None:
-            self.stop_condition = self.renderer.get_stop_sequences()
-        else:
-            self.stop_condition = stop_condition
+        self.stop_condition = renderer.stop() if stop_condition is None else stop_condition
+        self._caller_stop = stop_condition is not None
 
-    async def __call__(self, messages: list[renderers.Message]) -> renderers.Message:
-        # Render the conversation for the model
-        model_input = self.renderer.build_generation_prompt(messages)
+    async def __call__(self, messages: list[Message]) -> Message:
+        spans, parser = self.renderer.render_for_completion(
+            tinker_messages_to_message_list(messages)
+        )
+        model_input = tml_tinker.token_spans_to_tinker_model_input(spans)
 
         # Sample from the model
         response = await self.sampling_client.sample(
@@ -232,10 +243,11 @@ class TinkerMessageCompleter(MessageCompleter):
             ),
         )
 
-        # Decode the response
-        parsed_message, _termination = self.renderer.parse_response(response.sequences[0].tokens)
-
-        result: renderers.Message = {"role": "assistant", "content": parsed_message["content"]}
-        if "tool_calls" in parsed_message:
-            result["tool_calls"] = parsed_message["tool_calls"]
-        return result
+        sequence = response.sequences[0]
+        tokens = list(sequence.tokens)
+        if self._caller_stop and sequence.stop_reason == "stop":
+            tokens = with_end_token(self.renderer, tokens)
+        try:
+            return parse_reply(parser, tokens)
+        except ValueError as e:
+            return finished_parts(self.renderer, tokens, e) or decoded_reply(self.renderer, tokens)

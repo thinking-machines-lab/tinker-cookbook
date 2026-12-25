@@ -14,6 +14,7 @@ import json
 
 import pytest
 import torch
+from tml_renderers import renderers
 
 from tests.weights.gpu.conftest import (
     LORA_RANK,
@@ -25,7 +26,7 @@ from tests.weights.gpu.conftest import (
 from tinker_cookbook.weights import build_hf_model, build_lora_adapter
 
 MODEL = "moonshotai/Kimi-K2.5"
-RENDERER = "kimi_k25"
+RENDERER = renderers.KimiK25()
 
 
 @pytest.fixture(scope="module")

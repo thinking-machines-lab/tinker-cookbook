@@ -1,6 +1,6 @@
 """E2e export tests for Qwen3.5 family: dense + MoE with split QKV fusion.
 
-Qwen3.5 and Qwen3.6 share the same architecture and qwen3_5 renderer, so the MoE
+Qwen3.5 and Qwen3.6 share the same architecture, so the MoE
 cases use Qwen3.6-35B-A3B while the dense cases use Qwen3.5-4B.
 """
 

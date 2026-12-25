@@ -1,6 +1,7 @@
 import chz
 from datasets import Dataset
 
+from tinker_cookbook.messages import Message
 from tinker_cookbook.preference.preference_datasets import ComparisonDatasetBuilder
 from tinker_cookbook.preference.types import (
     Comparison,
@@ -8,7 +9,6 @@ from tinker_cookbook.preference.types import (
     PreferenceModel,
     PreferenceModelBuilder,
 )
-from tinker_cookbook.renderers import Message
 
 CONVO_PREFIX: list[Message] = [{"role": "user", "content": "Who are you?"}]
 DUMMY_COMPLETION: list[Message] = [

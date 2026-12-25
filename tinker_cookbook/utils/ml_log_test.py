@@ -3,9 +3,12 @@ import shlex
 import sys
 from unittest.mock import patch
 
+import chz
 import pytest
+from tml_renderers import renderers
+from tml_renderers.renderer import Renderer
 
-from .ml_log import configure_logging_module
+from .ml_log import configure_logging_module, dump_config
 
 
 def _flush_root_handlers() -> None:
@@ -345,3 +348,14 @@ def test_wandb_identity_persists_through_cloud_storage():
     assert fake_wandb.init.call_args.kwargs["id"] == "original"
     assert fake_wandb.init.call_args.kwargs["resume"] == "allow"
     assert fake_wandb.init.call_args.kwargs["dir"] is None
+
+
+def test_dump_config_logs_a_renderer_as_its_config():
+    @chz.chz
+    class Config:
+        renderer: Renderer
+        model_name: str
+
+    renderer = renderers.Inkling2(effort=0.5)
+    dumped = dump_config(Config(renderer=renderer, model_name="m"))
+    assert dumped == {"renderer": renderer.to_config(), "model_name": "m"}

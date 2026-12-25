@@ -36,10 +36,12 @@ from typing import cast
 
 import chz
 import tinker
+from tml_renderers import renderers
+from tml_renderers.renderer import Parser
 
 from tinker_cookbook import cli_utils
 from tinker_cookbook.eval.evaluators import SamplingClientEvaluator
-from tinker_cookbook.recipes.audio.data import audio_renderer
+from tinker_cookbook.recipes.audio.data import audio_renderer, render_audio_prompt
 from tinker_cookbook.recipes.audio.emotion.env import (
     DEFAULT_DATA_DIR,
     STYLES,
@@ -99,13 +101,13 @@ class ExpressoEvaluator(SamplingClientEvaluator):
 
     def __init__(self, config: ExpressoEvaluatorBuilder):
         self.config = config
-        self.renderer = audio_renderer(config.model_name)
+        self.renderer = config.renderer
         self.eval_clips = list(
             load_clips(config.data_dir, config.split, config.n_eval, config.seed)
         )
         # Pre-render eval prompts once; DMel encoding is CPU work.
         self.eval_prompts = [
-            self.renderer.build_generation_prompt(prompt_messages(c)) for c in self.eval_clips
+            render_audio_prompt(self.renderer, prompt_messages(c)) for c in self.eval_clips
         ]
         self._n_calls = 0
 
@@ -113,21 +115,23 @@ class ExpressoEvaluator(SamplingClientEvaluator):
         params = tinker.SamplingParams(
             max_tokens=self.config.max_tokens,
             temperature=self.config.temperature,
-            stop=self.renderer.get_stop_sequences(),
+            stop=self.renderer.stop(),
         )
         semaphore = asyncio.Semaphore(self.config.max_parallel_tasks)
 
-        async def sample_one(prompt: tinker.ModelInput) -> str:
+        async def sample_one(prompt: tinker.ModelInput, parser: Parser) -> str:
             async with semaphore:
                 resp = await sampling_client.sample(
                     prompt=prompt, num_samples=1, sampling_params=params
                 )
             response, _termination = parse_response_text(
-                self.renderer, list(resp.sequences[0].tokens)
+                self.renderer, parser, list(resp.sequences[0].tokens)
             )
             return response
 
-        responses = await asyncio.gather(*[sample_one(p) for p in self.eval_prompts])
+        responses = await asyncio.gather(
+            *[sample_one(p, parser) for p, parser in self.eval_prompts]
+        )
 
         rollouts: list[Record] = [
             cast(
@@ -162,7 +166,7 @@ class ExpressoEvaluator(SamplingClientEvaluator):
 
 @chz.chz
 class ExpressoEvaluatorBuilder:
-    model_name: str
+    renderer: renderers.Inkling
     log_path: str
     data_dir: str = DEFAULT_DATA_DIR
     split: Split = "dev"
@@ -204,7 +208,7 @@ async def async_main(cfg: Config) -> dict[str, float]:
         sampling_client = service_client.create_sampling_client(base_model=cfg.model_name).result()
 
     evaluator = ExpressoEvaluatorBuilder(
-        model_name=cfg.model_name,
+        renderer=audio_renderer(cfg.model_name),
         log_path=cfg.log_path,
         data_dir=cfg.data_dir,
         split=cfg.split,

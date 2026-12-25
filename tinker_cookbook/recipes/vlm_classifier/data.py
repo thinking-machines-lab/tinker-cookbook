@@ -15,19 +15,13 @@ import datasets
 import tinker
 import torch
 from PIL import Image
+from tml_renderers.renderer import Renderer
 
-from tinker_cookbook.image_processing_utils import get_image_processor, resize_image
-from tinker_cookbook.renderers import (
-    ContentPart,
-    ImagePart,
-    Message,
-    TextPart,
-    TrainOnWhat,
-    get_renderer,
-)
+from tinker_cookbook.image_processing_utils import resize_image
+from tinker_cookbook.messages import ContentPart, ImagePart, Message, TextPart, TrainOnWhat
 from tinker_cookbook.supervised.common import datum_from_model_input_weights
+from tinker_cookbook.supervised.data import build_supervised_examples
 from tinker_cookbook.supervised.types import SupervisedDataset, SupervisedDatasetBuilder
-from tinker_cookbook.tokenizer_utils import get_tokenizer
 
 logger = logging.getLogger(__name__)
 
@@ -44,8 +38,7 @@ class ClassifierDatasetConfig:
     image_column_name: str = "image"
     label_column_name: str = "label"
 
-    model_name_for_tokenizer: str
-    renderer_name: str
+    renderer: Renderer
 
     num_repeats: float = 1
     batch_size: int = 32
@@ -69,12 +62,7 @@ class ClassifierDataset(SupervisedDataset):
 
         self.config = config
 
-        tokenizer = get_tokenizer(self.config.model_name_for_tokenizer)
-        image_processor = get_image_processor(self.config.model_name_for_tokenizer)
-
-        self.renderer = get_renderer(
-            name=self.config.renderer_name, tokenizer=tokenizer, image_processor=image_processor
-        )
+        self.renderer = self.config.renderer
 
         dataset = datasets.load_dataset(self.config.dataset)
         dataset = cast(datasets.DatasetDict, dataset)
@@ -183,10 +171,8 @@ class ClassifierDataset(SupervisedDataset):
             Message(role="assistant", content=assistant_parts),
         ]
 
-        return self.renderer.build_supervised_example(
-            messages=messages,
-            train_on_what=self.config.train_on_what,
-        )
+        [rendered] = build_supervised_examples(messages, self.renderer, self.config.train_on_what)
+        return rendered
 
     def get_batch(self, index: int) -> list[tinker.Datum]:
         """
@@ -225,8 +211,7 @@ class Caltech101DatasetBuilder(SupervisedDatasetBuilder):
     Configuration for a classification dataset.
     """
 
-    model_name_for_tokenizer: str
-    renderer_name: str
+    renderer: Renderer
 
     num_repeats: float = 1
     batch_size: int = 32
@@ -242,6 +227,9 @@ class Caltech101DatasetBuilder(SupervisedDatasetBuilder):
 
     run_nll_evaluator: bool = False
 
+    def get_renderer(self) -> Renderer | None:
+        return self.renderer
+
     def __call__(self) -> tuple[SupervisedDataset, SupervisedDataset | None]:
         default_train_on_what = self.train_on_what or TrainOnWhat.LAST_ASSISTANT_MESSAGE
 
@@ -250,8 +238,7 @@ class Caltech101DatasetBuilder(SupervisedDatasetBuilder):
             dataset_split="train",
             image_column_name="image",
             label_column_name="label",
-            renderer_name=self.renderer_name,
-            model_name_for_tokenizer=self.model_name_for_tokenizer,
+            renderer=self.renderer,
             num_repeats=self.num_repeats,
             batch_size=self.batch_size,
             max_length=self.max_length,
@@ -267,8 +254,7 @@ class Caltech101DatasetBuilder(SupervisedDatasetBuilder):
             dataset_split="test",
             image_column_name="image",
             label_column_name="label",
-            renderer_name=self.renderer_name,
-            model_name_for_tokenizer=self.model_name_for_tokenizer,
+            renderer=self.renderer,
             batch_size=self.batch_size,
             max_length=self.max_length,
             train_on_what=default_train_on_what,
@@ -291,8 +277,7 @@ class Flowers102DatasetBuilder(SupervisedDatasetBuilder):
     Configuration for a classification dataset.
     """
 
-    model_name_for_tokenizer: str
-    renderer_name: str
+    renderer: Renderer
 
     num_repeats: float = 1
     batch_size: int = 32
@@ -308,6 +293,9 @@ class Flowers102DatasetBuilder(SupervisedDatasetBuilder):
 
     run_nll_evaluator: bool = False
 
+    def get_renderer(self) -> Renderer | None:
+        return self.renderer
+
     def __call__(self) -> tuple[SupervisedDataset, SupervisedDataset | None]:
         default_train_on_what = self.train_on_what or TrainOnWhat.LAST_ASSISTANT_MESSAGE
 
@@ -316,8 +304,7 @@ class Flowers102DatasetBuilder(SupervisedDatasetBuilder):
             dataset_split="train",
             image_column_name="image",
             label_column_name="label",
-            renderer_name=self.renderer_name,
-            model_name_for_tokenizer=self.model_name_for_tokenizer,
+            renderer=self.renderer,
             num_repeats=self.num_repeats,
             batch_size=self.batch_size,
             max_length=self.max_length,
@@ -333,8 +320,7 @@ class Flowers102DatasetBuilder(SupervisedDatasetBuilder):
             dataset_split="test",
             image_column_name="image",
             label_column_name="label",
-            renderer_name=self.renderer_name,
-            model_name_for_tokenizer=self.model_name_for_tokenizer,
+            renderer=self.renderer,
             batch_size=self.batch_size,
             max_length=self.max_length,
             train_on_what=default_train_on_what,
@@ -357,8 +343,7 @@ class OxfordPetsDatasetBuilder(SupervisedDatasetBuilder):
     Configuration for a classification dataset.
     """
 
-    model_name_for_tokenizer: str
-    renderer_name: str
+    renderer: Renderer
 
     num_repeats: float = 1
     batch_size: int = 32
@@ -374,6 +359,9 @@ class OxfordPetsDatasetBuilder(SupervisedDatasetBuilder):
 
     run_nll_evaluator: bool = False
 
+    def get_renderer(self) -> Renderer | None:
+        return self.renderer
+
     def __call__(self) -> tuple[SupervisedDataset, SupervisedDataset | None]:
         default_train_on_what = self.train_on_what or TrainOnWhat.LAST_ASSISTANT_MESSAGE
 
@@ -382,8 +370,7 @@ class OxfordPetsDatasetBuilder(SupervisedDatasetBuilder):
             dataset_split="train",
             image_column_name="image",
             label_column_name="label",
-            renderer_name=self.renderer_name,
-            model_name_for_tokenizer=self.model_name_for_tokenizer,
+            renderer=self.renderer,
             num_repeats=self.num_repeats,
             batch_size=self.batch_size,
             max_length=self.max_length,
@@ -399,8 +386,7 @@ class OxfordPetsDatasetBuilder(SupervisedDatasetBuilder):
             dataset_split="test",
             image_column_name="image",
             label_column_name="label",
-            renderer_name=self.renderer_name,
-            model_name_for_tokenizer=self.model_name_for_tokenizer,
+            renderer=self.renderer,
             batch_size=self.batch_size,
             max_length=self.max_length,
             train_on_what=default_train_on_what,
@@ -423,8 +409,7 @@ class StanfordCarsDatasetBuilder(SupervisedDatasetBuilder):
     Configuration for a classification dataset.
     """
 
-    model_name_for_tokenizer: str
-    renderer_name: str
+    renderer: Renderer
 
     num_repeats: float = 1
     batch_size: int = 32
@@ -440,6 +425,9 @@ class StanfordCarsDatasetBuilder(SupervisedDatasetBuilder):
 
     run_nll_evaluator: bool = False
 
+    def get_renderer(self) -> Renderer | None:
+        return self.renderer
+
     def __call__(self) -> tuple[SupervisedDataset, SupervisedDataset | None]:
         default_train_on_what = self.train_on_what or TrainOnWhat.LAST_ASSISTANT_MESSAGE
 
@@ -448,8 +436,7 @@ class StanfordCarsDatasetBuilder(SupervisedDatasetBuilder):
             dataset_split="train",
             image_column_name="image",
             label_column_name="label",
-            renderer_name=self.renderer_name,
-            model_name_for_tokenizer=self.model_name_for_tokenizer,
+            renderer=self.renderer,
             num_repeats=self.num_repeats,
             batch_size=self.batch_size,
             max_length=self.max_length,
@@ -465,8 +452,7 @@ class StanfordCarsDatasetBuilder(SupervisedDatasetBuilder):
             dataset_split="test",
             image_column_name="image",
             label_column_name="label",
-            renderer_name=self.renderer_name,
-            model_name_for_tokenizer=self.model_name_for_tokenizer,
+            renderer=self.renderer,
             batch_size=self.batch_size,
             max_length=self.max_length,
             train_on_what=default_train_on_what,
@@ -493,8 +479,7 @@ DATASETS = {
 
 def get_dataset_builder(
     dataset: str,
-    model_name_for_tokenizer: str,
-    renderer_name: str,
+    renderer: Renderer,
     num_repeats: float = 1,
     batch_size: int = 32,
     max_length: int = 8192,
@@ -517,8 +502,7 @@ def get_dataset_builder(
     """
 
     return DATASETS[dataset](
-        model_name_for_tokenizer=model_name_for_tokenizer,
-        renderer_name=renderer_name,
+        renderer=renderer,
         num_repeats=num_repeats,
         batch_size=batch_size,
         max_length=max_length,

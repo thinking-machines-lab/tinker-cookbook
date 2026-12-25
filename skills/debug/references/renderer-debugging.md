@@ -4,12 +4,12 @@ How to diagnose and fix renderer issues that cause silent training quality degra
 
 ## How renderers work
 
-A renderer converts a list of chat messages into model-specific token sequences for training and sampling. Each model family (Llama3, Qwen3, DeepSeek, etc.) has its own token format with specific role delimiters, special tokens, and conventions.
+A renderer converts a list of chat messages into model-specific token sequences for training and sampling. Each model family (Qwen3, DeepSeek, GPT-OSS, etc.) has its own token format with specific role delimiters, special tokens, and conventions.
 
-Key renderer methods:
-- `build_generation_prompt(messages)` → `ModelInput` (tokens for sampling)
-- `build_supervised_example(messages)` → `(ModelInput, weights)` (tokens + loss mask for training)
-- `parse_response(token_ids)` → `(Message, success)` (decode sampled tokens back to a message)
+Renderers come from the `tml-renderers` package (`tml_renderers`). The cookbook helpers are in `tinker_cookbook/model_info.py`, `tinker_cookbook/parsing.py` and `tinker_cookbook/supervised/data.py`:
+- `renderer.render_for_completion(tinker_messages_to_message_list(messages))` → `(spans, parser)`: the prompt spans and the parser for the reply. `tml_tinker.token_spans_to_tinker_model_input(spans)` turns the spans into a Tinker `ModelInput`.
+- `build_supervised_examples(messages, renderer, train_on_what)` → `[(ModelInput, weights)]`: tokens and loss weights for training. A conversation can give more than one example.
+- `parse_reply(parser, token_ids)` → `Message`: the sampled reply. It raises `ValueError` when the reply does not parse, for example when it is cut off. `finished_parts` returns the readable parts of a reply that ended on its end token. `decoded_reply` returns the reply as plain text.
 
 ## Check your transformers version first
 
@@ -26,23 +26,24 @@ print(f"transformers: {transformers.__version__}")
 
 ## Full token comparison recipe
 
-This script compares the cookbook renderer against HuggingFace's `apply_chat_template` for a given model and conversation:
+This script compares the tml-renderers renderer against HuggingFace's `apply_chat_template` for a given model and conversation:
 
 ```python
 """
-Renderer parity check — verifies cookbook renderer matches HuggingFace tokenizer.
+Renderer parity check — verifies the tml-renderers renderer matches HuggingFace tokenizer.
 Usage: python renderer_check.py
 """
-from tinker_cookbook.renderers import get_renderer
+from tinker_cookbook.model_info import get_default_renderer
+from tml_renderers import tinker as tml_tinker
+
+from tinker_cookbook.third_party.tml_renderers_compat import tinker_messages_to_message_list
 from tinker_cookbook.tokenizer_utils import get_tokenizer
-from tinker_cookbook.model_info import get_recommended_renderer_name
 
 MODEL_NAME = "Qwen/Qwen3.5-9B"  # Change this
 
 # Setup
 tokenizer = get_tokenizer(MODEL_NAME)
-renderer_name = get_recommended_renderer_name(MODEL_NAME)
-renderer = get_renderer(renderer_name, tokenizer)
+renderer = get_default_renderer(MODEL_NAME)
 
 # Test conversations — try several patterns
 test_cases = [
@@ -68,7 +69,8 @@ for i, messages in enumerate(test_cases):
     print(f"\n=== Test case {i + 1} ===")
 
     # Cookbook tokens
-    cookbook_mi = renderer.build_generation_prompt(messages)
+    spans, _parser = renderer.render_for_completion(tinker_messages_to_message_list(messages))
+    cookbook_mi = tml_tinker.token_spans_to_tinker_model_input(spans)
     cookbook_tokens = cookbook_mi.to_ints()
 
     # HuggingFace tokens
@@ -101,37 +103,40 @@ for i, messages in enumerate(test_cases):
 
 ## Thinking mode
 
-Models with thinking capabilities (Qwen3, Qwen3.5/Qwen3.6, Qwen4, DeepSeek V3, Kimi K2.6, Kimi K3.1-Pro, Nemotron3) have two renderer variants:
-- **With thinking** (`qwen3`, `qwen3_5`, `deepseekv3_thinking`): Model produces `<think>...</think>` blocks before responding
-- **Without thinking** (`qwen3_disable_thinking`, `qwen3_5_disable_thinking`, `deepseekv3`): Thinking is suppressed
-
-(Qwen3.5 and Qwen3.6 share the same renderers: `qwen3_5` and `qwen3_5_disable_thinking`.)
+Most current model families can think before they answer. The renderer class and its arguments in `tml_renderers.renderers` select the mode:
+- **Thinking** (`renderers.Qwen3()`, `renderers.Qwen35()`, `renderers.DeepSeekV41()`, `renderers.KimiK25()`, `renderers.Nemotron3()`, ...): the model writes a `<think>...</think>` block before the answer. The generation prompt of `renderers.Qwen35()` ends with an open `<think>\n`.
+- **No thinking** (`renderers.Qwen3.disable_thinking()`, `renderers.Qwen35.disable_thinking()`, `renderers.DeepSeekV41.chat()`, `renderers.KimiK25.disable_thinking()`, ...): the model answers directly. For example, the `renderers.Qwen35.disable_thinking()` prompt ends with an empty `<think>\n\n</think>\n\n` block.
+- **Earlier thinking kept** (`renderers.Qwen35(strip_thinking_from_history=False)`, `renderers.DeepSeekV41.preserve_thinking_history()`, `renderers.KimiK25.preserve_thinking_history()`, ...): most default renderers drop the thinking of earlier assistant turns. These keep it, for example for multi-turn RL.
+- **Reasoning effort** (`renderers.Qwen4.xhigh()`, `renderers.DeepSeekV41(reasoning_effort="max")`, `renderers.Inkling2(effort=0.5)`, ...): the argument sets how much the model reasons.
 
 Common issues:
-- Training on data with `<think>` blocks using a non-thinking renderer → Thinking tokens get wrong loss weights
-- Using a thinking renderer but passing `thinking=False` to HF template → Token mismatch
-- Historical assistant messages may have thinking stripped by default (`strip_thinking_from_history=True` in Qwen3)
+- Training on data with thinking using a renderer with thinking disabled → the thinking is trained as plain answer text.
+- Parsing a reply with the parser of a different prompt → a thinking prompt's parser reads a plain reply as thinking. Always use the parser that `render_for_completion` returned with the prompt you sampled from.
+- Comparing against HF with a different thinking setting than the renderer → token mismatch.
 
-When comparing against HF for thinking models:
+When comparing against HF for Qwen models, pass the same thinking setting as the renderer:
 ```python
-# For Qwen3 with thinking enabled:
-hf_tokens = tokenizer.apply_chat_template(messages, add_generation_prompt=True, tokenize=True, thinking=True)
+# renderers.Qwen35() (thinking): the HF default
+hf_tokens = tokenizer.apply_chat_template(messages, add_generation_prompt=True, tokenize=True)
 
-# For Qwen3 with thinking disabled:
-hf_tokens = tokenizer.apply_chat_template(messages, add_generation_prompt=True, tokenize=True, thinking=False)
+# renderers.Qwen35.disable_thinking()
+hf_tokens = tokenizer.apply_chat_template(
+    messages, add_generation_prompt=True, tokenize=True, enable_thinking=False
+)
 ```
 
 ## Tool calling
 
-Each model family has a different tool call format:
-- **Qwen3**: `<tool_call>\n{json}\n</tool_call>` tags
-- **DeepSeek V3**: Special tokens like `<tool_calls_begin>`, `<tool_calls_end>`
-- **Kimi K2**: `## FunctionCall {json}` format
-- **Llama3**: Bare JSON (unreliable parsing — tool calling not well-supported)
+Each model family has its own tool call format. For one call `search(q="cats")`, the renderers write:
+- **Qwen3**: `<tool_call>\n{"name": "search", "arguments": {"q": "cats"}}\n</tool_call>`
+- **Qwen3.5 / Qwen3.6**: `<tool_call>\n<function=search>\n<parameter=q>\ncats\n</parameter>\n</function>\n</tool_call>`
+- **DeepSeek V4.1**: a DSML `calls` block, with one `invoke name="search"` element and one `parameter` element per argument
+- **Kimi K2.6**: `<|tool_calls_section_begin|><|tool_call_begin|>{id}<|tool_call_argument_begin|>{"q": "cats"}<|tool_call_end|><|tool_calls_section_end|>`
+- **GLM-5.3**: `<tool_call>search<arg_key>q</arg_key><arg_value>cats</arg_value></tool_call>`
+- **GPT-OSS**: ` to=functions.search<|channel|>commentary json<|message|>{"q": "cats"}<|call|>`
 
-When comparing tool-calling conversations against HF:
+Put the tool declarations in front of the conversation with `conversation_prefix_with_tools(tool_specs, system_prompt)` from `tinker_cookbook.third_party.tml_renderers_compat`. When comparing tool-calling conversations against HF, pass the same tools:
 ```python
-# Must pass tools parameter to HF
 hf_tokens = tokenizer.apply_chat_template(
     messages,
     tools=tool_specs,  # List of tool schema dicts
@@ -140,7 +145,7 @@ hf_tokens = tokenizer.apply_chat_template(
 )
 ```
 
-Not all renderers have tool formats that match HF — some intentionally diverge. Check the model's renderer implementation if tool calling quality is poor.
+Not all renderers have tool formats that match HF exactly. If tool calling quality is poor, compare the tokens first.
 
 ## KL divergence at step 0
 
@@ -153,17 +158,9 @@ Diagnosis:
 
 ## Available renderers
 
-Use `get_recommended_renderer_name()` — never hardcode:
-- **Llama 3.x**: `llama3`
-- **Qwen3**: `qwen3`, `qwen3_disable_thinking`, `qwen3_instruct`, `qwen3_vl`, `qwen3_vl_instruct`
-- **Qwen3.5**: `qwen3_5`, `qwen3_5_disable_thinking`
-- **Qwen4**: `qwen4_high_reasoning`, `qwen4_xhigh_reasoning`, `qwen4_low_reasoning`, `qwen4_disable_thinking`
-- **DeepSeek V3**: `deepseekv3` (no thinking), `deepseekv3_thinking`
-- **Kimi K2.6**: `kimi_k26`, `kimi_k26_disable_thinking`
-- **Kimi K3.1-Pro**: `kimi_k31_pro_max_reasoning`, `kimi_k31_pro_high_reasoning`, `kimi_k31_pro_low_reasoning`, `kimi_k31_pro_disable_thinking`, `kimi_k31_pro_no_reasoning_effort`
-- **Nemotron3**: `nemotron3`, `nemotron3_disable_thinking`
-- **GPT-OSS**: `gpt_oss_no_sysprompt`, `gpt_oss_low_reasoning`, `gpt_oss_medium_reasoning`, `gpt_oss_high_reasoning`
-- **Generic fallback**: `role_colon`
+`tinker_cookbook.model_info.get_default_renderer(model_name)` returns the model's default renderer. For Inkling models it returns `renderers.Inkling()` or `renderers.Inkling2()`, which default to `effort=0.9`. For another renderer, build it from the model's own class in `tml_renderers.renderers`. The SFT reference (`skills/research/references/sft.md`) has a table of the classes for every model family Tinker serves.
+
+A recipe takes the renderer as `renderer=` on the command line, for example `renderer=tml_renderers.renderers:Qwen35.disable_thinking` or `renderer=tml_renderers.renderers:Inkling2 renderer.effort=0.99`. Without `renderer`, the recipe uses the model default. Nothing checks that a renderer fits the model, so use the model's own class.
 
 ## Vision model considerations
 
@@ -171,47 +168,47 @@ Vision-language (VL) models add image tokens alongside text tokens, creating add
 
 ### Setup
 
-VL renderers require an image processor:
+A vision model's renderer processes images itself:
 
 ```python
-from tinker_cookbook.image_processing_utils import get_image_processor
-from tinker_cookbook.renderers import get_renderer
-from tinker_cookbook.tokenizer_utils import get_tokenizer
+from tinker_cookbook.model_info import get_default_renderer
 
-model_name = "Qwen/Qwen3.6-35B-A3B"
-tokenizer = get_tokenizer(model_name)
-image_processor = get_image_processor(model_name)
-
-renderer = get_renderer(
-    "qwen3_5",
-    tokenizer,
-    image_processor=image_processor,  # Required when messages contain images
-)
+renderer = get_default_renderer("Qwen/Qwen3.6-35B-A3B")
 ```
 
-Forgetting `image_processor` raises `AssertionError("image_processor is required to render image content")` as soon as you render image content.
+Pass an image as a PIL image, a local path or a `data:` URI.
 
 ### VL renderers by model
 
-| Model | Renderer | Notes |
-|-------|----------|-------|
-| Qwen3.5/Qwen3.6 (VL variants) | `qwen3_5` | Same renderer handles VL when image_processor provided |
-| Kimi K2.6 | `kimi_k26` | Supports vision natively |
+These models take images (`model_info` `is_vl=True`, served on Tinker):
+
+| Model | Renderer class | Notes |
+|-------|----------------|-------|
+| Qwen3.5 (4B, 9B, 397B-A17B) | `renderers.Qwen35` | Same renderers for text and images |
+| Qwen3.6-35B-A3B | `renderers.Qwen36` | Same renderers for text and images |
+| Qwen3.8-27B | `renderers.Qwen38` | |
+| Qwen4-35B-A3B | `renderers.Qwen4` | Tokenized by `tml-renderers` |
+| Kimi K2.6 | `renderers.KimiK25` | |
+| Kimi K3.1-Pro | `renderers.KimiK31Pro` | Tokenized by `tml-renderers`; `get_tokenizer` returns a tokenizer with no chat template |
+| Nemotron 3.5 Super-VL | `renderers.Nemotron3VL` | |
+| Inkling, Inkling-Small | `renderers.Inkling` | Also take audio. `renderers.Inkling()` has `effort=0.9`. |
+| Inkling-2-Small, Inkling-2-Mini | `renderers.Inkling2` | Its own tokenizer. `renderers.Inkling2()` has `effort=0.9`. |
 
 ### Common VL issues
 
-**`Expected X tokens, got Y from image`**
+**Remote image URLs**
 
-This is the most frequently reported VL bug. It's caused by a bug in HuggingFace's `Qwen2VLImageProcessor` in `transformers < 5.0` that miscounts image tokens.
-
-Fix: `pip install 'transformers>=5.0'` (or install `torchvision` as an alternative workaround).
+An `ImagePart` with an `http(s)`, `gs` or `s3` URL raises `ValueError`. Pass a PIL image, a local path, a `file://` URI, or a `data:` URI.
 
 **Image token count mismatch between training and serving**
 
-Different image resolutions produce different numbers of image tokens. The image processor determines this. Ensure:
-- Same `transformers` version during training and serving
-- Same image processor configuration (max resolution, etc.)
-- Images are not re-encoded between training data preparation and actual training
+The renderer computes the image tokens from the image itself, so the count depends on the image size. Ensure:
+- The same image bytes go to training and to serving (no re-encoding or resizing in between)
+- The same `tml-renderers` version during training and serving
+
+**`transformers` versions in a comparison**
+
+The renderer does not use `transformers` for images. The `transformers` version matters only for the HF side of a comparison: `transformers < 5.0` has a bug in `Qwen2VLImageProcessor` that miscounts image tokens. Use `transformers>=5.0` for the HF processor.
 
 **Token comparison for VL**
 
@@ -227,8 +224,9 @@ messages = [
     ]},
 ]
 
-# Cookbook
-cookbook_mi = renderer.build_generation_prompt(messages)
+# tml-renderers
+spans, _parser = renderer.render_for_completion(tinker_messages_to_message_list(messages))
+cookbook_mi = tml_tinker.token_spans_to_tinker_model_input(spans)
 cookbook_tokens = cookbook_mi.to_ints()
 
 # HuggingFace — use the full processor, not just tokenizer

@@ -19,11 +19,14 @@ from typing import TYPE_CHECKING, TypedDict
 
 import numpy as np
 import tinker
+import torch
+from tml_renderers import renderers
+from tml_renderers import tinker as tml_tinker
+from tml_renderers.renderer import Parser
 
 from tinker_cookbook import model_info
 from tinker_cookbook.audio_processing_utils import audio_file_data_uri
-from tinker_cookbook.renderers import get_renderer
-from tinker_cookbook.renderers.tml_v0 import TmlV0Renderer
+from tinker_cookbook.model_info import get_default_renderer
 from tinker_cookbook.supervised.common import datum_from_model_input_weights
 from tinker_cookbook.supervised.types import SupervisedDataset
 
@@ -31,21 +34,30 @@ if TYPE_CHECKING:
     from tml_renderers import chat  # pyright: ignore[reportMissingImports]
 
 
-def audio_renderer(model_name: str) -> TmlV0Renderer:
-    """Gate on audio support and build the Inkling renderer.
-
-    Returned as ``TmlV0Renderer`` (not the base ``Renderer``) because the audio
-    recipes feed it native ``tml_renderers.chat.Message`` conversations.
-    """
+def audio_renderer(model_name: str) -> renderers.Inkling:
+    """Gate on audio support and build the Inkling renderer."""
     if not model_info.get_model_attributes(model_name).is_audio_in:
         raise ValueError(f"Audio input is not supported by {model_name!r}; use Inkling.")
-    from tinker_cookbook.tokenizer_utils import get_tokenizer
-
-    renderer = get_renderer(
-        model_info.get_recommended_renderer_name(model_name), get_tokenizer(model_name)
-    )
-    assert isinstance(renderer, TmlV0Renderer)
+    renderer = get_default_renderer(model_name)
+    assert isinstance(renderer, renderers.Inkling)
     return renderer
+
+
+def render_audio_prompt(
+    renderer: renderers.Inkling, messages: list[chat.Message]
+) -> tuple[tinker.ModelInput, Parser]:
+    """Render a native conversation as a sampling prompt; the parser reads the reply."""
+    spans, parser = renderer.render_for_completion(messages)
+    return tml_tinker.token_spans_to_tinker_model_input(spans), parser
+
+
+def sft_datum(
+    renderer: renderers.Inkling, messages: list[chat.Message], max_length: int
+) -> tinker.Datum:
+    """Render one native conversation, with one trained model turn, into a supervised datum."""
+    [example] = renderer.render_for_sft(messages)
+    model_input, weights = tml_tinker.training_example_to_tinker_model_input_and_weights(example)
+    return datum_from_model_input_weights(model_input, torch.tensor(weights), max_length=max_length)
 
 
 ASR_INSTRUCT_PROMPT = (
@@ -98,11 +110,9 @@ def asr_messages(clip: Clip) -> list[chat.Message]:
     ]
 
 
-def clip_datum(renderer: TmlV0Renderer, clip: Clip, max_length: int) -> tinker.Datum:
+def clip_datum(renderer: renderers.Inkling, clip: Clip, max_length: int) -> tinker.Datum:
     """Render one clip's conversation into a supervised datum."""
-    # Renderer returns unshifted (ModelInput, weights); the helper does the shift.
-    model_input, weights = renderer.build_supervised_example(asr_messages(clip))
-    return datum_from_model_input_weights(model_input, weights, max_length=max_length)
+    return sft_datum(renderer, asr_messages(clip), max_length)
 
 
 def cache_wav(path: Path, array: np.ndarray, sample_rate: int) -> None:

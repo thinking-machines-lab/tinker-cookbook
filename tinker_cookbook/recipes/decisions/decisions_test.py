@@ -13,6 +13,8 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 import tinker
 import torch
+from tml_renderers import renderers
+from tml_renderers.renderer import Renderer, Tokenizer
 
 from tinker_cookbook.exceptions import ConfigurationError, DataValidationError, RendererError
 from tinker_cookbook.recipes.decisions import (
@@ -20,20 +22,18 @@ from tinker_cookbook.recipes.decisions import (
     Decision,
     DecisionRenderer,
     PrefixedChoiceRenderer,
+    decision_chat_renderer,
     decision_choice_datums,
     decision_dist_datums,
     probability_loss,
     sample_decision,
 )
-from tinker_cookbook.renderers import Renderer, get_renderer
-from tinker_cookbook.renderers.tml_v0 import TmlV0Renderer
-from tinker_cookbook.tokenizer_utils import Tokenizer, get_tokenizer
+from tinker_cookbook.recipes.decisions.forecasting import default_decision_renderer
 
 
 @dataclass(frozen=True)
 class ModelCase:
     name: str
-    renderer_name: str
     reply_header: str
     """What the chat format writes between the user turn and the assistant's reply text."""
     user_header: str
@@ -43,13 +43,11 @@ class ModelCase:
 MODELS = {
     "inkling": ModelCase(
         "thinkingmachines/Inkling-Small",
-        "tml_v0",
         reply_header="<|message_model|><|content_text|>",
         user_header="<|message_user|>",
     ),
     "qwen": ModelCase(
         "Qwen/Qwen3.5-4B",
-        "qwen3_5",
         reply_header="<|im_start|>assistant\n<think>\n\n</think>\n\n",
         user_header="<|im_start|>user\n",
     ),
@@ -96,13 +94,13 @@ def model(request: pytest.FixtureRequest) -> ModelCase:
 
 
 @pytest.fixture(scope="module")
-def tokenizer(model: ModelCase) -> Tokenizer:
-    return get_tokenizer(model.name)
+def renderer(model: ModelCase) -> Renderer:
+    return decision_chat_renderer(model.name)
 
 
 @pytest.fixture(scope="module")
-def renderer(model: ModelCase, tokenizer: Tokenizer) -> Renderer:
-    return get_renderer(model.renderer_name, tokenizer)
+def tokenizer(renderer: Renderer) -> Tokenizer:
+    return renderer.tokenizer
 
 
 @pytest.fixture(scope="module")
@@ -111,13 +109,13 @@ def decision_renderer(renderer: Renderer) -> DecisionRenderer:
 
 
 @pytest.fixture(scope="module")
-def inkling_tokenizer() -> Tokenizer:
-    return get_tokenizer(MODELS["inkling"].name)
+def inkling_renderer() -> Renderer:
+    return decision_chat_renderer(MODELS["inkling"].name)
 
 
 @pytest.fixture(scope="module")
-def inkling_renderer(inkling_tokenizer: Tokenizer) -> Renderer:
-    return get_renderer("tml_v0", inkling_tokenizer)
+def inkling_tokenizer(inkling_renderer: Renderer) -> Tokenizer:
+    return inkling_renderer.tokenizer
 
 
 @pytest.fixture(scope="module")
@@ -190,15 +188,13 @@ class TestPrefixedChoiceRenderer:
         self, renderer: Renderer, tokenizer: Tokenizer, labels: Sequence[str]
     ) -> None:
         rendering = PrefixedChoiceRenderer(renderer, PREFIX).render_choices(labels)
-        prefix_tokens = tokenizer.encode(PREFIX, add_special_tokens=False)
+        prefix_tokens = tokenizer.encode_ordinary(PREFIX)
         assert rendering.answer_position == len(prefix_tokens)
         assert tokenizer.decode(rendering.answer_tokens) == PREFIX + PLACEHOLDER
         assert rendering.answer_tokens[-1] not in rendering.label_tokens.values()
         assert list(rendering.label_tokens) == labels
         for label, letter in zip(labels, IDS, strict=False):
-            assert rendering.answer_tokens_for(label) == tokenizer.encode(
-                PREFIX + letter, add_special_tokens=False
-            )
+            assert rendering.answer_tokens_for(label) == tokenizer.encode_ordinary(PREFIX + letter)
             assert tokenizer.decode(rendering.answer_tokens_for(label)) == PREFIX + letter
 
     def test_all_26_ids_are_distinct_single_tokens(
@@ -308,33 +304,31 @@ class TestDecisionRenderer:
             with_label = rendering.with_label(label)
             assert full[: len(with_label)] == with_label
 
-    @pytest.mark.parametrize("effort", [0.0, 0.2])
-    def test_inkling_effort_is_passed_to_the_renderer(
-        self, inkling_renderer: Renderer, effort: float
-    ) -> None:
-        assert isinstance(inkling_renderer, TmlV0Renderer)
-        decision_renderer = DecisionRenderer(inkling_renderer, effort=effort)
-        rendering = decision_renderer.render(EXCHANGE_DECISION)
-        choice_rendering = decision_renderer.choice_renderer.render_choices(
-            EXCHANGE_DECISION.labels
-        )
-        messages = [
-            *decision_renderer._build_messages(EXCHANGE_DECISION, choice_rendering),
-            {
-                "role": "assistant",
-                "content": decision_renderer.tokenizer.decode(choice_rendering.answer_tokens),
-            },
-        ]
-        model_input, _ = inkling_renderer.build_supervised_example(messages, effort=effort)
-        assert model_input.to_ints()[: len(rendering.tokens)] == rendering.tokens
-        other_effort, _ = inkling_renderer.build_supervised_example(messages, effort=0.5)
-        assert other_effort.to_ints()[: len(rendering.tokens)] != rendering.tokens
-
     def test_default_choice_renderer_is_prefixed(
         self, inkling_decision_renderer: DecisionRenderer
     ) -> None:
         assert isinstance(inkling_decision_renderer.choice_renderer, PrefixedChoiceRenderer)
-        assert inkling_decision_renderer.effort == 0.0
+
+    def test_inkling_decisions_render_at_zero_effort(self) -> None:
+        assert decision_chat_renderer("thinkingmachines/Inkling") == renderers.Inkling(effort=0.0)
+
+    @pytest.mark.parametrize(
+        ("model_name", "expected"),
+        [
+            ("Qwen/Qwen3.8-27B", renderers.Qwen38.low()),
+            ("Qwen/Qwen4-35B-A3B", renderers.Qwen4.low()),
+            ("moonshotai/Kimi-K3.1-Pro", renderers.KimiK31Pro.low()),
+            ("zai-org/GLM-5.3", renderers.Glm53(reasoning_effort="low")),
+            (
+                "deepseek-ai/DeepSeek-V4.1-Flash:peft:262144",
+                renderers.DeepSeekV41(reasoning_effort="low"),
+            ),
+        ],
+    )
+    def test_forecasting_uses_the_low_effort_preset(
+        self, model_name: str, expected: Renderer
+    ) -> None:
+        assert default_decision_renderer(model_name) == expected
 
     def test_custom_choice_renderer_is_used(
         self, inkling_renderer: Renderer, inkling_tokenizer: Tokenizer
@@ -346,10 +340,10 @@ class TestDecisionRenderer:
 
             def render_choices(self, labels: Sequence[str]) -> ChoiceRendering:
                 return ChoiceRendering(
-                    answer_tokens=inkling_tokenizer.encode(hash_prefix + IDS[0]),
+                    answer_tokens=inkling_tokenizer.encode_ordinary(hash_prefix + IDS[0]),
                     answer_position=1,
                     label_tokens={
-                        label: inkling_tokenizer.encode(hash_prefix + letter)[-1]
+                        label: inkling_tokenizer.encode_ordinary(hash_prefix + letter)[-1]
                         for label, letter in zip(labels, IDS, strict=False)
                     },
                 )
@@ -364,7 +358,8 @@ class TestDecisionRenderer:
         for label, letter in zip(EXCHANGE_DECISION.labels, IDS, strict=False):
             assert hash_prefix + letter in text
             assert (
-                rendering.label_tokens[label] == inkling_tokenizer.encode(hash_prefix + letter)[-1]
+                rendering.label_tokens[label]
+                == inkling_tokenizer.encode_ordinary(hash_prefix + letter)[-1]
             )
 
     def test_reply_not_found_raises(self, inkling_renderer: Renderer) -> None:
@@ -391,13 +386,15 @@ class TestDecisionRenderer:
 
 
 def test_kimi_k26_choice_rendering() -> None:
-    kimi_tokenizer = get_tokenizer("moonshotai/Kimi-K2.6")
-    kimi_renderer = get_renderer("kimi_k26", kimi_tokenizer)
+    kimi_renderer = renderers.KimiK25()
+    kimi_tokenizer = kimi_renderer.tokenizer
     rendering = PrefixedChoiceRenderer(kimi_renderer, PREFIX).render_choices(
         DEPARTMENT_DECISION.labels
     )
     for label, letter in zip(DEPARTMENT_DECISION.labels, IDS, strict=True):
-        assert rendering.answer_tokens_for(label) == list(kimi_tokenizer.encode(PREFIX + letter))
+        assert rendering.answer_tokens_for(label) == list(
+            kimi_tokenizer.encode_ordinary(PREFIX + letter)
+        )
     rendering = DecisionRenderer(kimi_renderer).render(DEPARTMENT_DECISION)
     assert str(kimi_tokenizer.decode(rendering.tokens)).endswith(PREFIX + PLACEHOLDER)
 

@@ -4,10 +4,19 @@ from typing import Any
 
 import tinker
 from tinker import types
+from tml_renderers import renderers
+from tml_renderers import tinker as tml_tinker
+from tml_renderers.renderer import Parser, Renderer
 
-from tinker_cookbook import renderers
 from tinker_cookbook.eval.evaluators import SamplingClientEvaluator
-from tinker_cookbook.tokenizer_utils import get_tokenizer
+from tinker_cookbook.messages import Message, get_text_content
+from tinker_cookbook.parsing import decoded_reply, finished_parts, parse_reply
+from tinker_cookbook.third_party.tml_renderers_compat import tinker_messages_to_message_list
+
+
+def _render_prompt(renderer: Renderer, messages: list[Message]) -> tuple[tinker.ModelInput, Parser]:
+    spans, parser = renderer.render_for_completion(tinker_messages_to_message_list(messages))
+    return tml_tinker.token_spans_to_tinker_model_input(spans), parser
 
 
 class CustomEvaluator(SamplingClientEvaluator):
@@ -19,8 +28,7 @@ class CustomEvaluator(SamplingClientEvaluator):
         self,
         dataset: Any,
         grader_fn: Callable[[str, str], bool],
-        model_name: str,
-        renderer_name: str,
+        renderer: Renderer,
     ):
         """
         Initialize the CustomEvaluator.
@@ -29,9 +37,7 @@ class CustomEvaluator(SamplingClientEvaluator):
         """
         self.dataset = dataset
         self.grader_fn = grader_fn
-
-        tokenizer = get_tokenizer(model_name)
-        self.renderer = renderers.get_renderer(name=renderer_name, tokenizer=tokenizer)
+        self.renderer = renderer
 
     async def __call__(self, sampling_client: tinker.SamplingClient) -> dict[str, float]:
         """
@@ -51,20 +57,25 @@ class CustomEvaluator(SamplingClientEvaluator):
             max_tokens=100,
             temperature=0.7,
             top_p=1.0,
-            stop=self.renderer.get_stop_sequences(),
+            stop=self.renderer.stop(),
         )
 
         for datum in self.dataset:
-            model_input: types.ModelInput = self.renderer.build_generation_prompt(
-                [renderers.Message(role="user", content=datum["input"])]
+            model_input, parser = _render_prompt(
+                self.renderer, [Message(role="user", content=datum["input"])]
             )
             # Generate response
             r: types.SampleResponse = await sampling_client.sample(
                 prompt=model_input, num_samples=1, sampling_params=sampling_params
             )
             tokens: list[int] = r.sequences[0].tokens
-            response: renderers.Message = self.renderer.parse_response(tokens)[0]
-            content = renderers.get_text_content(response)
+            try:
+                response = parse_reply(parser, tokens)
+            except ValueError as e:
+                response = finished_parts(self.renderer, tokens, e) or decoded_reply(
+                    self.renderer, tokens
+                )
+            content = get_text_content(response)
             if self.grader_fn(content, datum["output"]):
                 num_correct += 1
 
@@ -87,8 +98,7 @@ async def main():
     evaluator = CustomEvaluator(
         dataset=QA_DATASET,
         grader_fn=grader_fn,
-        renderer_name="qwen3_5_disable_thinking",
-        model_name="Qwen/Qwen3.5-9B",
+        renderer=renderers.Qwen35.disable_thinking(),
     )
     service_client = tinker.ServiceClient()
     sampling_client = service_client.create_sampling_client(base_model="Qwen/Qwen3.5-9B").result()

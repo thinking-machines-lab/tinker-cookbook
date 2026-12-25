@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 import datasets
 import pytest
+from tml_renderers import renderers
 
 from tinker_cookbook.supervised.data import (
     HFDatasetSource,
@@ -15,7 +16,10 @@ from tinker_cookbook.supervised.types import ChatDatasetBuilderCommonConfig
 
 
 def _dataset(size: int, prefix: str) -> datasets.Dataset:
-    rows = [[{"role": "user", "content": f"{prefix}{i}"}] for i in range(max(size, 1))]
+    rows = [
+        [{"role": "user", "content": f"{prefix}{i}"}, {"role": "assistant", "content": "ok"}]
+        for i in range(max(size, 1))
+    ]
     return datasets.Dataset.from_dict({"messages": rows}).select(range(size))
 
 
@@ -40,8 +44,7 @@ def _build(
         shuffle_seed=seed,
         stopping_strategy=stopping_strategy,
         common_config=ChatDatasetBuilderCommonConfig(
-            model_name_for_tokenizer="thinkingmachines/Inkling-2-Mini-Base",
-            renderer_name="role_colon",
+            renderer=renderers.Qwen35(),
             batch_size=1,
             max_length=128,
         ),

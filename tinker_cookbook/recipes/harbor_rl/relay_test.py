@@ -5,6 +5,7 @@ import sys
 import types
 from contextlib import AsyncExitStack
 from dataclasses import replace
+from typing import cast
 from unittest.mock import AsyncMock, Mock
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -12,9 +13,14 @@ from uuid import uuid4
 import pytest
 import tinker
 from aiohttp.test_utils import TestClient, TestServer
+from tml_renderers import renderers
+from tml_renderers.renderer import Renderer
 
 from tinker_cookbook.capture import capture
+from tinker_cookbook.capture.proxy import app as app_mod
 from tinker_cookbook.capture.proxy.app import ProxyDeps, make_app
+from tinker_cookbook.messages import Message, ToolSpec
+from tinker_cookbook.parsing import ParseTermination
 from tinker_cookbook.recipes.harbor_rl import relay as harbor_relay
 from tinker_cookbook.recipes.harbor_rl.hub import HARBOR_HUB_URL
 from tinker_cookbook.recipes.harbor_rl.relay import (
@@ -24,11 +30,11 @@ from tinker_cookbook.recipes.harbor_rl.relay import (
     RelaySession,
     relay_pool,
 )
-from tinker_cookbook.renderers import Message, ParseTermination, ToolSpec
 from tinker_cookbook.rl.data_processing import assemble_training_data, compute_advantages
 from tinker_cookbook.rl.metric_util import compute_trajectory_metrics
 from tinker_cookbook.rl.train import _check_provenance, rollout_usage, training_usage
 from tinker_cookbook.rl.types import TrajectoryGroup
+from tinker_cookbook.testing_utils import patch_fake_parsing
 from tinker_cookbook.utils.cost_estimation import CostTracker, TokenCostRates, TokenUsage
 
 PromptSpan = tinker.PromptProvenanceSpan
@@ -49,7 +55,7 @@ def _key(
         temperature=temperature,
         harbor_server_url=harbor_server_url,
         model_name="Qwen/Qwen3.5-4B",
-        renderer_name="qwen3_5",
+        renderer=renderers.Qwen35(),
     )
 
 
@@ -210,7 +216,7 @@ class _ByteRenderer:
     _ROLE_TAG = {"system": 1, "user": 2, "assistant": 3, "tool": 4}
     _TURN_END = 10
 
-    def get_stop_sequences(self) -> list[int]:
+    def stop(self) -> list[int]:
         return [self._TURN_END]
 
     def create_conversation_prefix_with_tools(
@@ -238,7 +244,16 @@ class _ByteRenderer:
 
 
 @pytest.mark.asyncio
-async def test_capture_proxy_to_relay_session_multi_turn_round_trip() -> None:
+async def test_capture_proxy_to_relay_session_multi_turn_round_trip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The fake is its own parser, as in capture/proxy/proxy_test.py.
+    monkeypatch.setattr(
+        app_mod,
+        "_render_prompt",
+        lambda renderer, messages: (renderer.build_generation_prompt(messages), renderer),
+    )
+    patch_fake_parsing(monkeypatch, app_mod)
     responses = iter(
         [
             _sample_response([ord("o"), ord("k"), 10], "seq-a1", [-0.1, -0.2, -0.3]),
@@ -260,7 +275,7 @@ async def test_capture_proxy_to_relay_session_multi_turn_round_trip() -> None:
 
     sampler = Mock(sample=AsyncMock(side_effect=fake_sample))
     session = RelaySession(_key(sampler, max_tokens=16, temperature=0.7))
-    app = make_app(ProxyDeps(_ByteRenderer(), session, "test-model"))
+    app = make_app(ProxyDeps(cast(Renderer, _ByteRenderer()), session, "test-model"))
 
     rollout_prefix = Mock(id=uuid4(), rewards={"reward": 1}, error_type=None)
     rollout_rerendered = Mock(id=uuid4(), rewards={"reward": 0}, error_type=None)
@@ -473,12 +488,10 @@ class _FakeRelay:
 
 
 def _stub_harbor_install(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Let a session build its proxy without the harbor package or a tokenizer download."""
+    """Let a session build its proxy without the harbor package."""
     constants = types.ModuleType("harbor.constants")
     monkeypatch.setattr(constants, "HARBOR_API_VERSION", "2099-01-01", raising=False)
     monkeypatch.setitem(sys.modules, "harbor.constants", constants)
-    monkeypatch.setattr(harbor_relay, "get_tokenizer", Mock())
-    monkeypatch.setattr(harbor_relay, "get_renderer", Mock())
 
 
 def _install_fake_relay(monkeypatch: pytest.MonkeyPatch) -> _FakeRelay:
@@ -575,7 +588,7 @@ async def test_concurrent_groups_share_a_session_that_closes_when_the_last_one_l
         {"temperature": 0.5},
         {"harbor_server_url": "http://127.0.0.1:8391"},
         {"model_name": "Qwen/Qwen3.5-27B"},
-        {"renderer_name": "qwen3_5_disable_thinking"},
+        {"renderer": renderers.Qwen35.disable_thinking()},
     ],
     ids=lambda change: next(iter(change)),
 )

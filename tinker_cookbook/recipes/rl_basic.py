@@ -3,7 +3,8 @@ import sys
 
 import chz
 
-from tinker_cookbook import cli_utils, model_info
+from tinker_cookbook import cli_utils
+from tinker_cookbook.model_info import get_default_renderer
 from tinker_cookbook.recipes.math_rl.math_env import Gsm8kDatasetBuilder
 from tinker_cookbook.rl import train
 from tinker_cookbook.utils.session_naming import default_cookbook_session_name
@@ -12,19 +13,16 @@ DEFAULT_MODEL_NAME = "thinkingmachines/Inkling-2-Mini-Base"
 
 
 def build_config_blueprint(model_name: str = DEFAULT_MODEL_NAME) -> chz.Blueprint[train.Config]:
-    renderer_name = model_info.get_recommended_renderer_name(model_name)
     builder = Gsm8kDatasetBuilder(
         batch_size=128,
         group_size=16,
-        renderer_name=renderer_name,
-        model_name_for_tokenizer=model_name,
+        renderer=get_default_renderer(model_name),
     )
 
     return chz.Blueprint(train.Config).apply(
         {
             "model_name": model_name,
             "recipe_name": "recipe_rl_basic",
-            "renderer_name": renderer_name,
             "log_path": cli_utils.runs_path("rl_basic"),
             "dataset_builder": builder,
             "learning_rate": 4e-5,
