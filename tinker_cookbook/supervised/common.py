@@ -194,16 +194,16 @@ def create_rightshifted_model_input_and_leftshifted_targets(
 
     Given the full sequence of model-input chunks, produce:
 
-    * **inputs** -- all chunks with the last token removed (retains images).
-    * **targets** -- all token IDs with the first token removed (image positions
-      are represented as ``0``).
+    * **inputs** -- all chunks with the last token removed (retains images and audio).
+    * **targets** -- all token IDs with the first token removed (image and audio
+      positions are represented as ``0``).
 
     This implements the standard next-token-prediction shift used for causal
     language-model training.
 
     Args:
-        chunks (list[tinker.ModelInputChunk]): Full sequence of text and/or
-            image chunks.  The last chunk must be an ``EncodedTextChunk``.
+        chunks (list[tinker.ModelInputChunk]): Sequence of text, image, and audio
+            chunks. The last chunk must be an ``EncodedTextChunk``.
 
     Returns:
         tuple[tinker.ModelInput, list[int]]: A ``(model_input, target_tokens)``
@@ -211,15 +211,13 @@ def create_rightshifted_model_input_and_leftshifted_targets(
         a list of ``N-1`` integer token IDs.
 
     Raises:
-        DataValidationError: If the last chunk is not a text chunk or the
-            total length is less than 2.
+        DataValidationError: If the sequence does not end in text or has
+            fewer than two tokens.
     """
-    assert len(chunks) >= 1, "must have at least one chunk"
-
-    last_chunk = chunks[-1]
+    last_chunk = chunks[-1] if chunks else None
     if not isinstance(last_chunk, tinker.types.EncodedTextChunk):
         raise DataValidationError(
-            "The last chunk must be a text chunk. This is because images are 0-loss anyways, so we should remove them beforehand."
+            "The sequence must end with a text token for next-token prediction."
         )
 
     total_length = sum(c.length for c in chunks)
@@ -253,12 +251,12 @@ def datum_from_model_input_weights(
 
     Performs ``max_length`` truncation and next-token slicing to produce the
     input / target pair consumed by the cross-entropy loss function.  Text
-    chunks can be partially truncated; image chunks are discarded whole if
-    they would exceed ``max_length``.
+    chunks can be partially truncated. Image and audio chunks are discarded
+    whole if they would exceed ``max_length`` or leave no text after them.
 
     Args:
         model_input (tinker.ModelInput): The model input containing a sequence
-            of text and/or image chunks.
+            of text, image, and audio chunks.
         weights (torch.Tensor): 1-D float tensor of per-token loss weights,
             aligned with ``model_input.length``.
         max_length (int | None): Optional maximum sequence length.  If
@@ -274,6 +272,10 @@ def datum_from_model_input_weights(
         tinker.Datum: A datum whose ``model_input`` holds the right-shifted
         input tokens and whose ``loss_fn_inputs`` contains ``"weights"`` and
         ``"target_tokens"`` ``TensorData`` entries.
+
+    Raises:
+        DataValidationError: If truncation leaves no text target or fewer
+            than two tokens.
 
     Example::
 
@@ -306,7 +308,7 @@ def datum_from_model_input_weights(
                     model_input_chunks.pop()
                     total_length -= last.length
             else:
-                # Image chunk - must remove entirely
+                # Image and audio chunks must be removed entirely.
                 model_input_chunks.pop()
                 total_length -= last.length
 
@@ -319,9 +321,9 @@ def datum_from_model_input_weights(
         if not (isinstance(chunk, tinker.types.EncodedTextChunk) and chunk.length == 0)
     ]
 
-    # Remove trailing images (no text to predict after them)
-    while model_input_chunks and isinstance(
-        model_input_chunks[-1], (tinker.types.ImageChunk, tinker.types.ImageAssetPointerChunk)
+    # The last target must be a text token, even when truncation ends exactly on a media boundary.
+    while model_input_chunks and not isinstance(
+        model_input_chunks[-1], tinker.types.EncodedTextChunk
     ):
         model_input_chunks.pop()
 
