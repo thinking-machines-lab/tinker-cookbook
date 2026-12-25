@@ -433,6 +433,7 @@ class HarborRelayGroupBuilder(RolloutLoop):
                 [trajectory for trajectory, _ in rollouts],
                 final_rewards_G=[reward for _, reward in rollouts],
                 metrics_G=[{} for _ in rollouts],
+                num_missing_trajectories=self.group_size - len(rollouts),
             )
 
     @override

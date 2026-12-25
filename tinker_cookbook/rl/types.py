@@ -524,6 +524,9 @@ class TrajectoryGroup:
         rollout_errors (list[RolloutError]): Errors the rollout loop
             tolerated (for an :class:`EnvGroupBuilder`, those absorbed by an
             error-tolerant strategy).  Empty list means no errors.
+        num_missing_trajectories (int): Requested trajectories still missing
+            after retries. A custom loop returning a partial group should set
+            this for evaluation. The default treats the group as complete.
     """
 
     trajectories_G: list[Trajectory]
@@ -533,6 +536,7 @@ class TrajectoryGroup:
     # Error tracking — populated by RolloutLoop.run() with the trajectory errors it
     # tolerated. Empty list means no trajectory errors occurred.
     rollout_errors: list[RolloutError] = field(default_factory=list)
+    num_missing_trajectories: int = field(default=0, kw_only=True)
 
     def get_total_rewards(self) -> list[float]:
         """Get the total reward (return) for each trajectory in the group.

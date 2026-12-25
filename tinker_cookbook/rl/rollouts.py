@@ -281,7 +281,13 @@ async def _run_env_group_rollout(
     if termination is not None:
         _apply_zero_reward_on_limit(termination, result.trajectories, rewards_G, metrics_G)
 
-    return TrajectoryGroup(result.trajectories, rewards_G, metrics_G, rollout_errors=result.errors)
+    return TrajectoryGroup(
+        result.trajectories,
+        rewards_G,
+        metrics_G,
+        rollout_errors=result.errors,
+        num_missing_trajectories=result.num_missing_trajectories,
+    )
 
 
 @logtree.scope_header_decorator("Group Rollout")
@@ -317,7 +323,8 @@ async def do_group_rollout(
             ``grader_timeout_seconds`` and ``compute_group_rewards`` exceeds it
             (a group-level error).
         ValueError: If the returned group's ``trajectories_G``,
-            ``final_rewards_G``, and ``metrics_G`` differ in length.
+            ``final_rewards_G``, and ``metrics_G`` differ in length, or its
+            ``num_missing_trajectories`` is not a nonnegative integer.
 
     Example::
 
@@ -333,6 +340,10 @@ async def do_group_rollout(
                 f"final_rewards_G={len(group.final_rewards_G)}, "
                 f"metrics_G={len(group.metrics_G)}"
             )
+
+        missing = group.num_missing_trajectories
+        if isinstance(missing, bool) or not isinstance(missing, int) or missing < 0:
+            raise ValueError("num_missing_trajectories must be a nonnegative integer")
 
         with logtree.scope_header("Trajectory Details"):
             for traj_idx, (traj, final_reward) in enumerate(
