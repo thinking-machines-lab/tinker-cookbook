@@ -159,6 +159,45 @@ def test_datum_pipeline_shifts_correctly(tmp_path: Path) -> None:
     assert 0.0 < float(weights.sum()) < len(weights)
 
 
+def test_clip_datum_truncated_at_audio_boundary(tmp_path: Path) -> None:
+    from tinker_cookbook.recipes.audio.data import clip_datum
+
+    renderer, _ = _renderer_and_tokenizer()
+    clip = _test_clip(tmp_path)
+    full = clip_datum(renderer, clip, max_length=8192)
+    chunks = full.model_input.chunks
+    dmel = _dmel_chunk_cls()
+    audio_index = next(i for i, chunk in enumerate(chunks) if isinstance(chunk, dmel))
+    prefix_length = sum(chunk.length for chunk in chunks[:audio_index])
+
+    truncated = clip_datum(renderer, clip, max_length=prefix_length + chunks[audio_index].length)
+
+    assert truncated.model_input.length == prefix_length - 1
+    for key in ("target_tokens", "weights"):
+        assert (
+            truncated.loss_fn_inputs[key].data == full.loss_fn_inputs[key].data[: prefix_length - 1]
+        )
+
+
+def test_truncation_leaving_only_audio_raises_data_validation_error(tmp_path: Path) -> None:
+    import tinker
+    import torch
+
+    from tinker_cookbook.exceptions import DataValidationError
+    from tinker_cookbook.recipes.audio.data import clip_datum
+    from tinker_cookbook.supervised.common import datum_from_model_input_weights
+
+    renderer, _ = _renderer_and_tokenizer()
+    full = clip_datum(renderer, _test_clip(tmp_path), max_length=8192)
+    dmel = _dmel_chunk_cls()
+    audio = next(chunk for chunk in full.model_input.chunks if isinstance(chunk, dmel))
+    model_input = tinker.ModelInput(chunks=[audio, tinker.types.EncodedTextChunk(tokens=[1])])
+
+    for limit in (audio.length - 1, audio.length):
+        with pytest.raises(DataValidationError, match="text"):
+            datum_from_model_input_weights(model_input, torch.zeros(model_input.length), limit)
+
+
 def test_group_builder_makes_group_of_single_clip_envs(tmp_path: Path) -> None:
     import tinker
 
