@@ -27,7 +27,7 @@ from dataclasses import dataclass
 from typing import TypeVar
 
 from tinker_cookbook.completers import TokenCompleter
-from tinker_cookbook.exceptions import AllTrajectoriesFailedError, ConfigurationError
+from tinker_cookbook.exceptions import AllTrajectoriesFailedError
 from tinker_cookbook.rl.types import Env, EnvGroupBuilder, RolloutError, Trajectory
 
 logger = logging.getLogger(__name__)
@@ -482,38 +482,3 @@ class MinViableGroup(RolloutStrategy):
             envs=surviving_envs,
             errors=errors,
         )
-
-
-# ---------------------------------------------------------------------------
-# Config mapping
-# ---------------------------------------------------------------------------
-
-
-def rollout_strategy_from_config(
-    rollout_error_tolerance: bool | RolloutStrategy,
-) -> RolloutStrategy:
-    """Convert a ``Config.rollout_error_tolerance`` value to a :class:`RolloutStrategy`.
-
-    - ``False`` -> :class:`FailFast` (crash on any error, the default)
-    - ``True``  -> :class:`RetryOnFailure` with default ``max_retries=3``
-    - A :class:`RolloutStrategy` instance -> passed through as-is
-
-    Args:
-        rollout_error_tolerance (bool | RolloutStrategy): The config value to
-            convert.  ``False`` for fail-fast, ``True`` for retry with
-            defaults, or a pre-built :class:`RolloutStrategy` instance.
-
-    Returns:
-        RolloutStrategy: The resolved strategy instance.
-
-    Raises:
-        ConfigurationError: If the value is not a bool or
-            :class:`RolloutStrategy`.
-    """
-    if isinstance(rollout_error_tolerance, RolloutStrategy):
-        return rollout_error_tolerance
-    if rollout_error_tolerance is False:
-        return FailFast()
-    if rollout_error_tolerance is True:
-        return RetryOnFailure()
-    raise ConfigurationError(f"Invalid rollout_error_tolerance value: {rollout_error_tolerance!r}")

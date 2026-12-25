@@ -27,9 +27,11 @@ from typing import Literal
 import chz
 import tinker
 from termcolor import colored
+from tml_renderers import renderers
+from tml_renderers.renderer import Renderer
 
-from tinker_cookbook import model_info
 from tinker_cookbook.completers import MessageCompleter, TinkerTokenCompleter
+from tinker_cookbook.model_info import get_default_renderer
 from tinker_cookbook.recipes.multiplayer_rl.text_arena.env import (
     STOP_CONDITION,
     TwoPlayerEnvGroupBuilder,
@@ -38,10 +40,8 @@ from tinker_cookbook.recipes.multiplayer_rl.text_arena.tictactoe import (
     OpponentType,
     make_opponent,
 )
-from tinker_cookbook.renderers import Renderer, get_renderer
 from tinker_cookbook.rl.play_w_env import ManualPolicy, print_trajectory_summary
 from tinker_cookbook.rl.rollouts import do_single_rollout
-from tinker_cookbook.tokenizer_utils import get_tokenizer
 
 
 async def play_game(
@@ -64,7 +64,7 @@ async def play_game(
     envs = await builder.make_envs()
     human_env = envs[human_player_id]
     model_env = envs[model_player_id]
-    human_policy = ManualPolicy(renderer.tokenizer, multiline=False, show_observation=True)
+    human_policy = ManualPolicy(renderer, multiline=False, show_observation=True)
 
     print(colored(f"\nYou are Player {human_player_id}.", "cyan", attrs=["bold"]))
     print(colored("Type moves like: [4]", "cyan"))
@@ -125,7 +125,7 @@ async def eval_model(
 class PlayConfig:
     checkpoint_path: str
     model_name: str = "Qwen/Qwen3.5-4B"
-    renderer_name: str | None = "qwen3_5_disable_thinking"
+    renderer: Renderer | None = renderers.Qwen35.disable_thinking()
     game_name: str = "TicTacToe-v0"
     mode: Literal["human_vs_model", "eval"] = "human_vs_model"
     opponent: OpponentType = "random"
@@ -134,10 +134,7 @@ class PlayConfig:
 
 
 async def main(config: PlayConfig) -> None:
-    renderer_name = config.renderer_name or model_info.get_recommended_renderer_name(
-        config.model_name
-    )
-    renderer = get_renderer(renderer_name, get_tokenizer(config.model_name))
+    renderer = config.renderer or get_default_renderer(config.model_name)
 
     service_client = tinker.ServiceClient()
     sampling_client = service_client.create_sampling_client(

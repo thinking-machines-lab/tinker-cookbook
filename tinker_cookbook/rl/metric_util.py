@@ -20,17 +20,14 @@ from tinker_cookbook.rl.rollout_logging import (
     RolloutSummaryExportConfig,
     serialize_rollout_summaries,
 )
-from tinker_cookbook.rl.rollout_strategy import RolloutStrategy
 from tinker_cookbook.rl.rollouts import (
     RolloutErrorCounter,
-    _apply_deprecated_rollout_overrides,
     do_group_rollout,
     do_group_rollout_and_filter_constant_reward,
     get_rollout_executor,
 )
 from tinker_cookbook.rl.types import RLDataset, RolloutLoop, TrajectoryGroup
 from tinker_cookbook.utils import logtree
-from tinker_cookbook.utils.deprecation import warn_deprecated
 from tinker_cookbook.utils.misc_utils import all_same, dict_mean
 
 logger = logging.getLogger(__name__)
@@ -164,16 +161,6 @@ def dataset_to_rollout_loops(dataset: RLDataset) -> list[RolloutLoop]:
     return list(itertools.chain(*[dataset.get_batch(i) for i in range(len(dataset))]))
 
 
-def dataset_to_env_group_builders(dataset: RLDataset) -> list[RolloutLoop]:
-    """Deprecated name for :func:`dataset_to_rollout_loops`; will be removed in 0.9.0."""
-    warn_deprecated(
-        "dataset_to_env_group_builders",
-        removal_version="0.9.0",
-        message="Use dataset_to_rollout_loops instead.",
-    )
-    return dataset_to_rollout_loops(dataset)
-
-
 class RLTestSetEvaluator(SamplingClientEvaluator):
     """Evaluator that runs RL rollouts on a held-out test dataset.
 
@@ -201,12 +188,6 @@ class RLTestSetEvaluator(SamplingClientEvaluator):
             ``"test"``).
         num_groups_to_log (int): Number of leading groups for which full
             logtree logging is enabled (default ``4``).
-        strategy (RolloutStrategy | None): Deprecated; will be removed in
-            0.9.0.  Overrides ``rollout_strategy()`` on every builder and
-            turns on ``catch_group_errors`` if the strategy has
-            ``catches_group_errors``.  Raises ``TypeError`` if the dataset
-            holds a rollout loop that is not an ``EnvGroupBuilder``.  Return
-            the strategy from the builders' ``rollout_strategy()`` instead.
         catch_group_errors (bool): If ``True``, a group whose rollout raises
             is logged and skipped rather than failing the evaluation.
     """
@@ -217,23 +198,10 @@ class RLTestSetEvaluator(SamplingClientEvaluator):
         max_tokens: int,
         name: str = "test",
         num_groups_to_log: int = 4,
-        strategy: RolloutStrategy | None = None,
         *,
         catch_group_errors: bool = False,
     ):
         self.rollout_loops_P: Sequence[RolloutLoop] = dataset_to_rollout_loops(dataset)
-        # TODO(remove in 0.9.0): drop the ``strategy`` parameter.
-        if strategy is not None:
-            warn_deprecated(
-                "RLTestSetEvaluator(strategy=...)",
-                removal_version="0.9.0",
-                message="Configure rollout_strategy() on your EnvGroupBuilder instead.",
-            )
-            self.rollout_loops_P = [
-                _apply_deprecated_rollout_overrides(rollout_loop, strategy, None)
-                for rollout_loop in self.rollout_loops_P
-            ]
-            catch_group_errors = catch_group_errors or strategy.catches_group_errors
         self.max_tokens = max_tokens
         self.name = name
         self.num_groups_to_log = num_groups_to_log

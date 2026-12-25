@@ -55,11 +55,25 @@ def _():
     import tinker
     import torch
     from tinker import TensorData
+    from tml_renderers import renderers
+    from tml_renderers import tinker as tml_tinker
 
-    from tinker_cookbook import tokenizer_utils
-    from tinker_cookbook.renderers import get_renderer, get_text_content
+    from tinker_cookbook.messages import get_text_content
+    from tinker_cookbook.parsing import decoded_reply, parse_reply
+    from tinker_cookbook.third_party.tml_renderers_compat import tinker_messages_to_message_list
 
-    return TensorData, get_renderer, get_text_content, re, tinker, tokenizer_utils, torch
+    return (
+        get_text_content,
+        decoded_reply,
+        parse_reply,
+        re,
+        renderers,
+        TensorData,
+        tinker,
+        tinker_messages_to_message_list,
+        tml_tinker,
+        torch,
+    )
 
 
 @app.cell(hide_code=True)
@@ -80,7 +94,7 @@ def _(mo):
 
 
 @app.cell
-async def _(api_key, get_renderer, mo, tinker, tokenizer_utils):
+async def _(api_key, mo, renderers, tinker):
     import os
 
     mo.stop(
@@ -97,13 +111,11 @@ async def _(api_key, get_renderer, mo, tinker, tokenizer_utils):
     training_client = await service_client.create_lora_training_client(
         base_model=base_model, rank=32
     )
-    # Inkling models need the TML tokenizer, which the cookbook loads; the SDK's get_tokenizer() does not.
-    tokenizer = tokenizer_utils.get_tokenizer(base_model)
-    renderer = get_renderer("inkling2_role_colon", tokenizer)
+    renderer = renderers.Inkling2RoleColon()
 
     sampling_params = tinker.SamplingParams(
         max_tokens=256,
-        stop=renderer.get_stop_sequences(),
+        stop=renderer.stop(),
     )
     adam_params = tinker.AdamParams(learning_rate=4e-5, beta1=0.9, beta2=0.95)
     return adam_params, renderer, sampling_params, training_client
@@ -204,14 +216,18 @@ def _(mo):
 async def _(
     TensorData,
     adam_params,
+    decoded_reply,
     extract_gsm8k_answer,
     fewshot_prefix,
     get_text_content,
     grade_answer,
+    parse_reply,
     question_suffix,
     renderer,
     sampling_params,
     tinker,
+    tinker_messages_to_message_list,
+    tml_tinker,
     torch,
     train_data,
     training_client,
@@ -237,16 +253,19 @@ async def _(
 
         # 3. Submit all sampling requests concurrently
         prompts_P: list[tinker.ModelInput] = []
+        parsers_P = []
         _coros = []
         for question in batch_rows["question"]:
             convo = [*fewshot_prefix, {"role": "user", "content": question + question_suffix}]
-            prompt = renderer.build_generation_prompt(convo)
+            _spans, parser = renderer.render_for_completion(tinker_messages_to_message_list(convo))
+            prompt = tml_tinker.token_spans_to_tinker_model_input(_spans)
             _coros.append(
                 sampling_client.sample(
                     prompt=prompt, num_samples=group_size, sampling_params=sampling_params
                 ).coroutine()
             )
             prompts_P.append(prompt)
+            parsers_P.append(parser)
 
         sample_results_P = await asyncio.gather(*_coros)
 
@@ -255,8 +274,8 @@ async def _(
         rewards_P: list[float] = []
         n_degenerate = 0
 
-        for sample_result, prompt, answer_text in zip(
-            sample_results_P, prompts_P, batch_rows["answer"]
+        for sample_result, prompt, parser, answer_text in zip(
+            sample_results_P, prompts_P, parsers_P, batch_rows["answer"]
         ):
             ground_truth = extract_gsm8k_answer(answer_text)
 
@@ -268,7 +287,10 @@ async def _(
             for sequence in sample_result.sequences:
                 tokens_G_T.append(sequence.tokens)
                 logprobs_G_T.append(sequence.logprobs)
-                parsed_message, _ = renderer.parse_response(sequence.tokens)
+                try:
+                    parsed_message = parse_reply(parser, sequence.tokens)
+                except ValueError:
+                    parsed_message = decoded_reply(renderer, sequence.tokens)
                 content = get_text_content(parsed_message)
                 reward = grade_answer(content, ground_truth)
                 rewards_G.append(reward)

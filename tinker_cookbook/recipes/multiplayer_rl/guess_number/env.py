@@ -5,17 +5,14 @@ from dataclasses import dataclass
 
 import chz
 from tinker import ModelInput
+from tml_renderers import tinker as tml_tinker
+from tml_renderers.renderer import Parser, Renderer
 
 from tinker_cookbook.completers import (
     StopCondition,
 )
-from tinker_cookbook.renderers import (
-    Message,
-    Renderer,
-    ensure_text,
-    get_renderer,
-    get_text_content,
-)
+from tinker_cookbook.messages import Message, ensure_text, get_text_content
+from tinker_cookbook.parsing import decoded_reply, finished_parts, parse_reply
 from tinker_cookbook.rl.types import (
     Action,
     ActionExtra,
@@ -25,7 +22,7 @@ from tinker_cookbook.rl.types import (
     RLDatasetBuilder,
     StepResult,
 )
-from tinker_cookbook.tokenizer_utils import get_tokenizer
+from tinker_cookbook.third_party.tml_renderers_compat import tinker_messages_to_message_list
 
 _UPPER_BOUND = 1024
 SYSTEM_PROMPT = f"""
@@ -42,16 +39,21 @@ class GuessNumberEnv(Env):
         self.renderer: Renderer = renderer
         self.turns: list[Message] = []
         self.gold_answer: int = gold_answer
+        self._parser: Parser | None = None
 
     @property
     def stop_condition(self) -> StopCondition:
-        return self.renderer.get_stop_sequences()
+        return self.renderer.stop()
 
     @property
     def _obs(self) -> ModelInput:
         """Get the observation for the player in tokenized form"""
         convo_for_player = [self.system_prompt] + self.turns
-        return self.renderer.build_generation_prompt(convo_for_player)
+        spans, self._parser = self.renderer.render_for_completion(
+            tinker_messages_to_message_list(convo_for_player)
+        )
+        model_input = tml_tinker.token_spans_to_tinker_model_input(spans)
+        return model_input
 
     async def initial_observation(self) -> tuple[ModelInput, StopCondition]:
         return self._obs, self.stop_condition
@@ -78,7 +80,13 @@ class GuessNumberEnv(Env):
     async def step(self, action: Action, *, extra: ActionExtra | None = None) -> StepResult:
         # step 1: parse the action tokens into a message
         # this step is specific to our library, but usually templated, so you can just copy it.
-        (action_message, _termination) = self.renderer.parse_response(action)
+        assert self._parser is not None, "step() called before initial_observation()"
+        try:
+            action_message = parse_reply(self._parser, action)
+        except ValueError as e:
+            action_message = finished_parts(self.renderer, action, e) or decoded_reply(
+                self.renderer, action
+            )
 
         # step 2: based on the string answer, we compute the reward and the user turn.
         # This part is NOT templated, so you need to implement it. But it is plain python without using special libraries.
@@ -86,7 +94,7 @@ class GuessNumberEnv(Env):
         user_turn, reward = self._get_user_turn(action_content)
 
         # step 3: update the conversation history
-        self.turns.append({"role": "player", "content": action_content})
+        self.turns.append({"role": "assistant", "content": action_content})
         self.turns.append(user_turn)
         episode_done = (reward == 1) or (len(self.turns) // 2 >= MAX_TURNS)
 
@@ -143,26 +151,27 @@ class GuessNumberDataset(RLDataset):
 @chz.chz
 class GuessNumberDatasetBuilder(RLDatasetBuilder):
     batch_size: int
-    renderer_name: str
+    renderer: Renderer
     train_group_size: int
     base_url: str | None = None
-    model_name: str
     train_fraction: float = 0.9
     test_group_size: int = 4
 
+    def get_renderer(self) -> Renderer | None:
+        return self.renderer
+
     async def __call__(self) -> tuple[RLDataset, RLDataset]:
-        player_renderer = get_renderer(self.renderer_name, get_tokenizer(self.model_name))
         train_numbers, test_numbers = self._get_train_and_test_numbers()
         assert self.batch_size <= len(train_numbers)
         training_dataset = GuessNumberDataset(
             answers=train_numbers,
-            renderer=player_renderer,
+            renderer=self.renderer,
             batch_size=self.batch_size,
             group_size=self.train_group_size,
         )
         test_dataset = GuessNumberDataset(
             answers=test_numbers,
-            renderer=player_renderer,
+            renderer=self.renderer,
             batch_size=len(test_numbers),  # test set only contains one batch
             group_size=self.test_group_size,
         )

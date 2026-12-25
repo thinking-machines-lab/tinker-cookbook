@@ -18,11 +18,13 @@ from typing import TYPE_CHECKING, cast
 from uuid import UUID
 
 import chz
+from tml_renderers.renderer import Renderer
 from typing_extensions import override
 
-from tinker_cookbook import cli_utils, model_info
+from tinker_cookbook import cli_utils
 from tinker_cookbook.completers import TinkerTokenCompleter, TokenCompleter
 from tinker_cookbook.exceptions import AllTrajectoriesFailedError
+from tinker_cookbook.model_info import get_default_renderer
 from tinker_cookbook.recipes.harbor_rl.harbor_env import (
     DATASET_DOC,
     HarborDataset,
@@ -93,7 +95,7 @@ class CLIConfig(HarborOptions):
     # Model configuration
     model_name: str = "moonshotai/Kimi-K2.6"
     lora_rank: int = 32
-    renderer_name: str | None = None
+    renderer: Renderer | None = None
     load_checkpoint_path: str | None = None
     max_tokens: int = 8192
     temperature: float = 1.0
@@ -233,9 +235,7 @@ async def cli_main(
 
     Without ``eval_tasks`` the run has no periodic evaluation.
     """
-    renderer_name = cli_config.renderer_name or model_info.get_recommended_renderer_name(
-        cli_config.model_name
-    )
+    renderer = cli_config.renderer or get_default_renderer(cli_config.model_name)
 
     model_tag = cli_config.model_name.replace("/", "-")
     run_name = (
@@ -271,7 +271,7 @@ async def cli_main(
             harbor_organization_id=harbor_organization_id,
             harbor_environment=cli_config.harbor_environment,
             harbor_agent=cli_config.harbor_agent,
-            renderer_name=renderer_name,
+            renderer=renderer,
             max_turns=cli_config.max_turns,
         )
         if cli_config.harbor_hub:
@@ -287,8 +287,7 @@ async def cli_main(
             seed=cli_config.seed,
             batch_size=cli_config.groups_per_batch,
             group_size=cli_config.group_size,
-            model_name=cli_config.model_name,
-            renderer_name=renderer_name,
+            renderer=renderer,
             max_turns=cli_config.max_turns,
             sandbox_timeout=cli_config.sandbox_timeout,
             command_timeout=cli_config.command_timeout,
@@ -365,7 +364,7 @@ class HarborRelayGroupBuilder(RolloutLoop):
 
     task: HarborTask
     model_name: str
-    renderer_name: str | None
+    renderer: Renderer
     max_turns: int
     group_size: int
     harbor_server_url: str
@@ -383,8 +382,7 @@ class HarborRelayGroupBuilder(RolloutLoop):
             temperature=policy.temperature,
             harbor_server_url=self.harbor_server_url,
             model_name=self.model_name,
-            renderer_name=self.renderer_name
-            or model_info.get_recommended_renderer_name(self.model_name),
+            renderer=self.renderer,
             harbor_hub=self.harbor_hub,
         )
         async with (
@@ -455,6 +453,7 @@ class HarborRelayDatasetBuilder(RLDatasetBuilder):
     batch_size: int
     group_size: int
     model_name: str
+    renderer: Renderer
     harbor_server_url: str
     eval_tasks: list[HarborTask] | None = None
     seed: int = 0
@@ -462,7 +461,6 @@ class HarborRelayDatasetBuilder(RLDatasetBuilder):
     harbor_agent: str = "pi"
     harbor_hub: bool = False
     harbor_organization_id: str | None = None
-    renderer_name: str | None = None
     max_turns: int = 10
 
     def _make_group_builders(
@@ -472,7 +470,7 @@ class HarborRelayDatasetBuilder(RLDatasetBuilder):
             HarborRelayGroupBuilder(
                 task=task,
                 model_name=self.model_name,
-                renderer_name=self.renderer_name,
+                renderer=self.renderer,
                 max_turns=self.max_turns,
                 group_size=group_size,
                 harbor_server_url=self.harbor_server_url,
@@ -483,6 +481,9 @@ class HarborRelayDatasetBuilder(RLDatasetBuilder):
             )
             for task in tasks
         ]
+
+    def get_renderer(self) -> Renderer | None:
+        return self.renderer
 
     async def __call__(self) -> tuple[RLDataset, RLDataset | None]:
         train_dataset = HarborDataset(

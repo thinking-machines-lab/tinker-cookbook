@@ -9,9 +9,10 @@ import re
 from typing import Literal
 
 import tinker
+from tml_renderers.renderer import Renderer
 
 from tinker_cookbook.completers import MessageCompleter, StopCondition, TinkerMessageCompleter
-from tinker_cookbook.renderers import Message, Renderer
+from tinker_cookbook.messages import Message
 
 OpponentType = Literal["base_model", "random", "optimal"]
 

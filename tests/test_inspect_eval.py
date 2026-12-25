@@ -24,12 +24,14 @@ from inspect_ai.model import ContentReasoning as InspectAIContentReasoning
 from inspect_ai.model import ContentText as InspectAIContentText
 from inspect_ai.model import GenerateConfig as InspectAIGenerateConfig
 from inspect_ai.model import ModelOutput as InspectAIModelOutput
+from tml_renderers import renderers
+from tml_renderers.renderer import Renderer
 
 from tinker_cookbook.eval.inspect_utils import InspectAPIFromTinkerSampling
 
 MODEL = "Qwen/Qwen3.5-9B"
-THINKING_RENDERER = "qwen3_5"
-NON_THINKING_RENDERER = "qwen3_5_disable_thinking"
+THINKING_RENDERER = renderers.Qwen35()
+NON_THINKING_RENDERER = renderers.Qwen35.disable_thinking()
 
 PROMPT: list[InspectAIChatMessage] = [
     InspectAIChatMessageUser(content="What is 1 + 1? Reply with just the number.")
@@ -38,12 +40,12 @@ GENERATE_CONFIG = InspectAIGenerateConfig(temperature=0.6, max_tokens=1024)
 
 
 def _create_api(
-    model_name: str, renderer_name: str, include_reasoning: bool
+    model_name: str, renderer: Renderer, include_reasoning: bool
 ) -> InspectAPIFromTinkerSampling:
     service_client = tinker.ServiceClient()
     sampling_client = service_client.create_sampling_client(base_model=model_name).result()
     return InspectAPIFromTinkerSampling(
-        renderer_name=renderer_name,
+        renderer=renderer,
         model_name=model_name,
         sampling_client=sampling_client,
         include_reasoning=include_reasoning,

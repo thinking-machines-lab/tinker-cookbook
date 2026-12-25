@@ -1,8 +1,8 @@
-"""Toy audio-ASR SFT recipe (LibriSpeech) via the tml_v0 renderer.
+"""Toy audio-ASR SFT recipe (LibriSpeech) via the Inkling renderer.
 
     HF openslr/librispeech_asr (other/train.500)
       -> local WAV cache -> chat.Message(AudioPointer) (DMel-encoded at render time)
-      -> renderer.build_supervised_example -> cookbook Datum
+      -> renderer.render_for_sft (sft_datum) -> cookbook Datum
       -> supervised.train.main   (NLL down, WER down)
 
 Smoke run (defaults: 64 clips, 5 epochs, a few minutes):
@@ -33,11 +33,12 @@ import asyncio
 
 import chz
 
-from tinker_cookbook import cli_utils, model_info
+from tinker_cookbook import cli_utils
 from tinker_cookbook.recipes.audio.asr.env import (
     AudioASRDatasetBuilder,
     WEREvaluatorBuilder,
 )
+from tinker_cookbook.recipes.audio.data import audio_renderer
 from tinker_cookbook.supervised import train
 from tinker_cookbook.utils.lr_scheduling import LRSchedule
 from tinker_cookbook.utils.session_naming import default_cookbook_session_name
@@ -84,9 +85,10 @@ class Config:
 def cli_main(cfg: Config) -> None:
     # check_log_dir may prompt via input(); run it before entering asyncio.
     cli_utils.check_log_dir(cfg.log_path, behavior_if_exists=cfg.behavior_if_log_dir_exists)
+    renderer = audio_renderer(cfg.model_name)
 
     dataset_builder = AudioASRDatasetBuilder(
-        model_name=cfg.model_name,
+        renderer=renderer,
         batch_size=cfg.batch_size,
         n_train=cfg.n_train,
         n_eval=cfg.n_eval,
@@ -96,7 +98,7 @@ def cli_main(cfg: Config) -> None:
         audio_cache_dir=cfg.audio_cache_dir,
     )
     wer_evaluator_builder = WEREvaluatorBuilder(
-        model_name=cfg.model_name,
+        renderer=renderer,
         log_path=cfg.log_path,
         n_eval=cfg.n_eval,
         seed=cfg.seed,
@@ -110,7 +112,6 @@ def cli_main(cfg: Config) -> None:
         log_path=cfg.log_path,
         model_name=cfg.model_name,
         recipe_name="recipe_audio_asr_sl",
-        renderer_name=model_info.get_recommended_renderer_name(cfg.model_name),
         dataset_builder=dataset_builder,
         evaluator_builders=[wer_evaluator_builder] if cfg.n_eval else [],
         learning_rate=cfg.learning_rate,

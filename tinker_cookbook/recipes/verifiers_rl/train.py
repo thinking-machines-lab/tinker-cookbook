@@ -7,10 +7,13 @@ from datetime import datetime
 from typing import Any, cast
 
 import chz
+from tml_renderers import renderers
+from tml_renderers.renderer import Renderer
 from verifiers.utils.async_utils import maybe_semaphore
 
-from tinker_cookbook import cli_utils, model_info, renderers
+from tinker_cookbook import cli_utils
 from tinker_cookbook.completers import TinkerTokenCompleter, TokenCompleter
+from tinker_cookbook.model_info import get_default_renderer
 from tinker_cookbook.recipes.verifiers_rl.tinker_openai import TinkerAsyncOpenAIClient
 from tinker_cookbook.recipes.verifiers_rl.verifiers_env import (
     VerifiersEnvGroupBuilder,
@@ -30,7 +33,7 @@ class CLIConfig:
     # model configuration
     model_name: str = "Qwen/Qwen3.5-4B"
     lora_rank: int = 32
-    renderer_name: str | None = "qwen3_5_disable_thinking"
+    renderer: Renderer | None = renderers.Qwen35.disable_thinking()
 
     # environment configuration
     vf_env_id: str = "reverse-text"
@@ -75,9 +78,9 @@ async def cli_main(cli_config: CLIConfig, env: Any | None):
     cli_utils.check_log_dir(log_path, behavior_if_exists=cli_config.behavior_if_log_dir_exists)
 
     env_args = json.loads(cli_config.vf_env_args) if cli_config.vf_env_args else {}
+    renderer = cli_config.renderer or get_default_renderer(cli_config.model_name)
 
     shared_client: TinkerAsyncOpenAIClient | None = None
-    shared_renderer: renderers.Renderer | None = None
     local_tokenizer: Tokenizer | None = None
 
     async def custom_do_group_rollout(
@@ -88,22 +91,14 @@ async def cli_main(cli_config: CLIConfig, env: Any | None):
         # `strategy` is accepted for signature compatibility but unused: the
         # verifiers environment runs and scores the whole group itself.
         del strategy
-        nonlocal shared_client, shared_renderer, local_tokenizer
+        nonlocal shared_client, local_tokenizer
 
-        # initialize tokenizer and renderer lazily
         if local_tokenizer is None:
             local_tokenizer = get_tokenizer(cli_config.model_name)
-        if shared_renderer is None:
-            renderer_name = cli_config.renderer_name or model_info.get_recommended_renderer_name(
-                cli_config.model_name
-            )
-            shared_renderer = renderers.get_renderer(renderer_name, local_tokenizer)
 
         sampling_client = cast(TinkerTokenCompleter, policy).sampling_client
         if shared_client is None:
-            shared_client = TinkerAsyncOpenAIClient(
-                sampling_client, shared_renderer, local_tokenizer
-            )
+            shared_client = TinkerAsyncOpenAIClient(sampling_client, renderer, local_tokenizer)
         else:
             shared_client.set_sampling_client(sampling_client)
 
@@ -134,6 +129,7 @@ async def cli_main(cli_config: CLIConfig, env: Any | None):
 
     dataset_builder = VerifiersRLDatasetBuilder(
         vf_env_id=cli_config.vf_env_id,
+        renderer=renderer,
         vf_env_args=env_args,
         groups_per_batch=cli_config.groups_per_batch,
         dataset_n=cli_config.dataset_n,
@@ -148,7 +144,6 @@ async def cli_main(cli_config: CLIConfig, env: Any | None):
         # verifiers_env builds TokensWithLogprobs without sequence_id, which
         # stable_reinforce needs for provenance.
         loss_fn="importance_sampling",
-        renderer_name=cli_config.renderer_name,
         max_tokens=cli_config.max_tokens,
         temperature=cli_config.temperature,
         lora_rank=cli_config.lora_rank,

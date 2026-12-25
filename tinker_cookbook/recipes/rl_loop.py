@@ -21,12 +21,17 @@ import tinker
 import torch
 from tinker import types
 from tinker.types.tensor_data import TensorData
+from tml_renderers import tinker as tml_tinker
+from tml_renderers.renderer import Parser
 from tqdm import tqdm
 
-from tinker_cookbook import checkpoint_utils, cli_utils, model_info, renderers
+from tinker_cookbook import checkpoint_utils, cli_utils
+from tinker_cookbook.messages import get_text_content
+from tinker_cookbook.model_info import get_default_renderer
+from tinker_cookbook.parsing import decoded_reply, finished_parts, parse_reply
 from tinker_cookbook.recipes.math_rl.math_env import extract_gsm8k_final_answer
 from tinker_cookbook.recipes.math_rl.math_grading import extract_boxed, grade_answer
-from tinker_cookbook.tokenizer_utils import get_tokenizer
+from tinker_cookbook.third_party.tml_renderers_compat import tinker_messages_to_message_list
 from tinker_cookbook.utils import ml_log
 from tinker_cookbook.utils.git_rev import recipe_user_metadata
 from tinker_cookbook.utils.session_naming import default_cookbook_session_name
@@ -97,11 +102,8 @@ def main(config: Config):
         do_configure_logging_module=True,
     )
 
-    # Get tokenizer and renderer
-    tokenizer = get_tokenizer(config.model_name)
-    renderer_name = model_info.get_recommended_renderer_name(config.model_name)
-    renderer = renderers.get_renderer(renderer_name, tokenizer)
-    logger.info(f"Using renderer: {renderer_name}")
+    renderer = get_default_renderer(config.model_name)
+    logger.info(f"Using renderer: {renderer!r}")
 
     # Load GSM8K dataset
     logger.info("Loading dataset...")
@@ -147,7 +149,7 @@ def main(config: Config):
 
     sampling_params = tinker.types.SamplingParams(
         max_tokens=config.max_tokens,
-        stop=renderer.get_stop_sequences(),
+        stop=renderer.stop(),
     )
     # Optimizer step
     adam_params = types.AdamParams(
@@ -195,12 +197,14 @@ def main(config: Config):
         rewards_P: list[float] = []
         futures_P: list[tinker.APIFuture[types.SampleResponse]] = []
         prompts_P: list[types.ModelInput] = []
+        parsers_P: list[Parser] = []
         for question in batch_rows["question"]:
             convo = [
                 *convo_prefix,
                 {"role": "user", "content": question + question_suffix},
             ]
-            model_input = renderer.build_generation_prompt(convo)
+            spans, parser = renderer.render_for_completion(tinker_messages_to_message_list(convo))
+            model_input = tml_tinker.token_spans_to_tinker_model_input(spans)
 
             # Generate group_size responses in a single call
             future = sampling_client.sample(
@@ -210,9 +214,10 @@ def main(config: Config):
             )
             futures_P.append(future)
             prompts_P.append(model_input)
+            parsers_P.append(parser)
 
-        for future, prompt, answer in tqdm(
-            zip(futures_P, prompts_P, batch_rows["answer"]),
+        for future, prompt, parser, answer in tqdm(
+            zip(futures_P, prompts_P, parsers_P, batch_rows["answer"]),
             total=len(futures_P),
             desc=f"Sampling batch {batch_idx}",
         ):
@@ -230,8 +235,13 @@ def main(config: Config):
                 logprobs_G_T.append(sampled_logprobs)
                 sequence_ids_G.append(sequence.sequence_id)
 
-                parsed_message, _ = renderer.parse_response(sampled_tokens)
-                content = renderers.get_text_content(parsed_message)
+                try:
+                    message = parse_reply(parser, sampled_tokens)
+                except ValueError as e:
+                    message = finished_parts(renderer, sampled_tokens, e) or decoded_reply(
+                        renderer, sampled_tokens
+                    )
+                content = get_text_content(message)
                 reward = get_reward(content, answer)
                 rewards_G.append(reward)
 

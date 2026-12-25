@@ -50,10 +50,13 @@ import chz
 import tinker
 import torch
 from tinker.types import LossFnType
+from tml_renderers import tinker as tml_tinker
+from tml_renderers.renderer import Renderer
 
-from tinker_cookbook import checkpoint_utils, model_info, renderers
+from tinker_cookbook import checkpoint_utils
 from tinker_cookbook.display import colorize_example
 from tinker_cookbook.eval.evaluators import SamplingClientEvaluator, SamplingClientEvaluatorBuilder
+from tinker_cookbook.messages import Message
 from tinker_cookbook.rl.data_processing import (
     assemble_training_data,
     compute_advantages,
@@ -69,6 +72,7 @@ from tinker_cookbook.rl.types import (
     RLDataset,
     TrajectoryGroup,
 )
+from tinker_cookbook.third_party.tml_renderers_compat import tinker_messages_to_message_list
 from tinker_cookbook.tokenizer_utils import get_tokenizer
 from tinker_cookbook.utils import ml_log, trace
 from tinker_cookbook.utils.git_rev import recipe_user_metadata
@@ -102,7 +106,7 @@ class SDFTBatchProvider(Protocol):
 def build_sdft_teacher_prompt(
     question: str,
     golden_answer: str,
-    renderer: renderers.Renderer,
+    renderer: Renderer,
     system_prompt: str | None = None,
     demo_template: str = DEFAULT_DEMO_TEMPLATE,
 ) -> tinker.ModelInput:
@@ -115,13 +119,15 @@ def build_sdft_teacher_prompt(
     computing logprobs via a SamplingClient.
     """
     teacher_content = demo_template.format(question=question, golden_answer=golden_answer)
-    messages: list[renderers.Message] = []
+    messages: list[Message] = []
     if system_prompt:
-        msg: renderers.Message = {"role": "system", "content": system_prompt}  # type: ignore[typeddict-item]
+        msg: Message = {"role": "system", "content": system_prompt}  # type: ignore[typeddict-item]
         messages.append(msg)
-    user_msg: renderers.Message = {"role": "user", "content": teacher_content}  # type: ignore[typeddict-item]
+    user_msg: Message = {"role": "user", "content": teacher_content}  # type: ignore[typeddict-item]
     messages.append(user_msg)
-    return renderer.build_generation_prompt(messages)
+    spans, _ = renderer.render_for_completion(tinker_messages_to_message_list(messages))
+    model_input = tml_tinker.token_spans_to_tinker_model_input(spans)
+    return model_input
 
 
 def _extract_completion_tokens(
@@ -764,7 +770,7 @@ class Config:
     # Model
     model_name: str
     recipe_name: str
-    renderer_name: str | None = None
+    renderer: Renderer
     lora_rank: int = 128
     base_url: str | None = None
 
@@ -868,20 +874,19 @@ async def main(
     user_metadata: dict[str, str] = {}
     if wandb_link := ml_logger.get_logger_url():
         user_metadata["wandb_link"] = wandb_link
-    checkpoint_utils.add_renderer_name_to_user_metadata(user_metadata, cfg.renderer_name)
-    model_info.warn_if_renderer_not_recommended(cfg.model_name, cfg.renderer_name)
+    checkpoint_utils.add_renderer_to_user_metadata(user_metadata, cfg.renderer)
 
     if resume_info:
-        await checkpoint_utils.check_renderer_name_for_checkpoint_async(
-            service_client, resume_info.state_path, cfg.renderer_name
+        await checkpoint_utils.check_renderer_for_checkpoint_async(
+            service_client, resume_info.state_path, cfg.renderer
         )
         training_client = await service_client.create_training_client_from_state_with_optimizer(
             resume_info.state_path, user_metadata=user_metadata
         )
         logger.info(f"Resumed training from {resume_info.state_path}")
     elif cfg.load_checkpoint_path:
-        await checkpoint_utils.check_renderer_name_for_checkpoint_async(
-            service_client, cfg.load_checkpoint_path, cfg.renderer_name
+        await checkpoint_utils.check_renderer_for_checkpoint_async(
+            service_client, cfg.load_checkpoint_path, cfg.renderer
         )
         training_client = await service_client.create_training_client_from_state(
             cfg.load_checkpoint_path, user_metadata=user_metadata
@@ -893,8 +898,7 @@ async def main(
         )
 
     tokenizer = get_tokenizer(cfg.model_name)
-    assert cfg.renderer_name is not None, "renderer_name must be set (resolve before calling main)"
-    renderer = renderers.get_renderer(cfg.renderer_name, tokenizer=tokenizer)
+    renderer = cfg.renderer
 
     num_batches = len(sdft_dataset)
     if cfg.max_steps is not None:

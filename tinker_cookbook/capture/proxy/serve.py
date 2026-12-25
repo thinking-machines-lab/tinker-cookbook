@@ -4,6 +4,7 @@ Run as::
 
     python -m tinker_cookbook.capture.proxy.serve --port 7462 \\
         --base-model Qwen/Qwen3.5-9B [--model-path tinker://...] \\
+        [--renderer tml_renderers.renderers:Qwen35.disable_thinking] \\
         [--store-data-dir DIR]
 
 Startup wires the capture pipeline end to end: ``ensure_daemon`` spawns (or reuses) the
@@ -22,16 +23,16 @@ import os
 from pathlib import Path
 from typing import cast
 
+import chz
 import tinker
 from aiohttp import web
+from tml_renderers.renderer import Renderer
 
 from tinker_cookbook.capture.exporter import CaptureExporter
 from tinker_cookbook.capture.instrument import instrument_tinker, uninstrument_tinker
 from tinker_cookbook.capture.proxy.app import ProxyDeps, SamplingClientLike, make_app
 from tinker_cookbook.capture.store.client import StoreSink, ensure_daemon
-from tinker_cookbook.model_info import get_recommended_renderer_name
-from tinker_cookbook.renderers import get_renderer
-from tinker_cookbook.tokenizer_utils import get_tokenizer
+from tinker_cookbook.model_info import get_default_renderer
 
 _DEFAULT_DATA_DIR = Path("~/.cache/tinker-capture").expanduser()
 _DRAIN_TIMEOUT_SEC = 5.0
@@ -74,18 +75,42 @@ def validate_bind(host: str, auth_token: str | None) -> str | None:
     return normalized
 
 
+@chz.chz
+class _RendererArgument:
+    renderer: Renderer
+
+
+def parse_renderer(values: list[str]) -> Renderer:
+    """Build a renderer from a chz factory and optional ``key=value`` arguments.
+
+    ``["tml_renderers.renderers:Inkling2", "effort=0.5"]`` gives ``Inkling2(effort=0.5)``.
+    """
+    factory, *arguments = values
+    argv = [f"renderer={factory}", *(f"renderer.{argument}" for argument in arguments)]
+    return chz.entrypoint(_RendererArgument, argv=argv).renderer
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Anthropic/OpenAI-compatible capture proxy")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=7462)
-    parser.add_argument("--base-model", required=True, help="Base model (renderer + tokenizer)")
+    parser.add_argument(
+        "--base-model",
+        required=True,
+        help="Base model. Sets the default renderer, and the weights when --model-path is not set",
+    )
     parser.add_argument(
         "--model-path", default=None, help="tinker:// weights path (defaults to the base model)"
     )
     parser.add_argument(
-        "--renderer-name",
+        "--renderer",
+        nargs="+",
         default=None,
-        help="Renderer override (default: the base model's recommended renderer)",
+        metavar=("FACTORY", "KEY=VALUE"),
+        help="Renderer factory and optional KEY=VALUE arguments, for example "
+        "'tml_renderers.renderers:Qwen35.disable_thinking' or "
+        "'tml_renderers.renderers:Inkling2 effort=0.5' "
+        "(default: the base model's default renderer)",
     )
     parser.add_argument("--default-max-tokens", type=int, default=1024)
     parser.add_argument(
@@ -110,10 +135,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     instrument_tinker(exporter)
 
-    renderer_name = args.renderer_name or get_recommended_renderer_name(args.base_model)
-    renderer = get_renderer(
-        renderer_name, get_tokenizer(args.base_model), model_name=args.base_model
-    )
+    if args.renderer is not None:
+        renderer = parse_renderer(args.renderer)
+    else:
+        renderer = get_default_renderer(args.base_model)
     service_client = tinker.ServiceClient()
     if args.model_path is not None:
         sampling_client = service_client.create_sampling_client(model_path=args.model_path).result()
@@ -140,7 +165,7 @@ def main(argv: list[str] | None = None) -> int:
 
     app.on_cleanup.append(_drain)
     print(
-        f"capture proxy for {deps.model_label} (renderer {renderer_name}) "
+        f"capture proxy for {deps.model_label} (renderer {renderer!r}) "
         f"on http://{args.host}:{args.port}, store {store_url}",
         flush=True,
     )

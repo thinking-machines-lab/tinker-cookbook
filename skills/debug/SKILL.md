@@ -328,9 +328,12 @@ Even with correct weights, different inference engines may tokenize or render pr
 
 ```python
 # Compare token IDs between Tinker and external engine
+from tinker_cookbook.messages import TrainOnWhat
+from tinker_cookbook.supervised.data import build_supervised_examples
+
 # Tinker side:
-model_input = renderer.build_supervised_example(messages)[0]
-tinker_tokens = [chunk.tokens for chunk in model_input.chunks if hasattr(chunk, 'tokens')]
+[(model_input, _)] = build_supervised_examples(messages, renderer, TrainOnWhat.LAST_ASSISTANT_MESSAGE)
+tinker_tokens = model_input.to_ints()
 
 # External engine side:
 external_tokens = tokenizer.apply_chat_template(messages, tokenize=True)
@@ -436,30 +439,30 @@ The renderer converts chat-style messages into model-specific token sequences. I
 ### Step 1: Verify you're using the right renderer
 
 ```python
-from tinker_cookbook import model_info
+from tinker_cookbook.model_info import get_default_renderer
 
-renderer_name = model_info.get_recommended_renderer_name("Qwen/Qwen3.5-9B")
-print(f"Recommended renderer: {renderer_name}")
+print(f"Default renderer: {get_default_renderer('Qwen/Qwen3.5-9B')!r}")
 ```
 
-Never hardcode renderer names. Each model family has specific token formats, and using the wrong renderer silently produces incorrect training data.
+Each model family has specific token formats, and using the wrong renderer silently produces incorrect training data. Start from the model default. Build another renderer only from the model's own class in `tml_renderers.renderers`, for example `renderers.Qwen35.disable_thinking()` for Qwen3.5. A run records its renderer with its checkpoints; `checkpoint_utils.get_renderer_from_checkpoint` returns it.
+
+For Inkling models, the model default is `renderers.Inkling()` or `renderers.Inkling2()`. These constructors default to `effort=0.9`. With `effort=None` (see the `inkling` skill), the prompt is off distribution for the post-trained Inklings.
 
 **Hybrid models (thinking + non-thinking)** are especially tricky. These models support both reasoning (`<think>` blocks) and direct responses. Using the wrong variant causes token-level mismatches:
 
 | Model family | Thinking renderer | Non-thinking renderer | Notes |
 |-------------|-------------------|----------------------|-------|
-| Qwen3 | `qwen3` | `qwen3_disable_thinking` | Default is thinking-enabled. `qwen3_instruct` for instruction-only. |
-| Qwen3.5 | `qwen3_5` | `qwen3_5_disable_thinking` | Hybrid attention; also has VL variants. |
-| Qwen4 | `qwen4_high_reasoning` | `qwen4_disable_thinking` | Default reasoning effort is high; `qwen4_xhigh_reasoning`/`qwen4_low_reasoning` select other efforts. Renders through `tml-renderers`, not the `qwen3_5` renderer. |
-| DeepSeek V3 | `deepseekv3_thinking` | `deepseekv3` | Default is non-thinking. Thinking adds `<think>` prefill. |
-| DeepSeek V4.1 | `deepseekv4_1` | `deepseekv4_1_disable_thinking` | Default is thinking, reasoning effort high; `deepseekv4_1_low_reasoning`/`deepseekv4_1_max_reasoning` select other efforts. |
-| Kimi K2.6 | `kimi_k26` | `kimi_k26_disable_thinking` | Vision-capable. |
-| Kimi K3.1-Pro | `kimi_k31_pro_max_reasoning` | `kimi_k31_pro_disable_thinking` | Default reasoning effort is max; `kimi_k31_pro_high_reasoning`/`_low_reasoning` select lower efforts. Renders through `tml-renderers`. |
-| GLM-5.3 / GLM-5.3-Flash | `glm5_3_max_reasoning` | — | Thinking cannot be disabled; `glm5_3_low_reasoning`/`glm5_3_high_reasoning` select lower efforts. |
-| Nemotron3 | `nemotron3` | `nemotron3_disable_thinking` | |
+| Qwen3 | `renderers.Qwen3()` | `renderers.Qwen3.disable_thinking()` | Default is thinking-enabled. `renderers.Qwen3.instruct()` for the Instruct-2507 models. |
+| Qwen3.5 | `renderers.Qwen35()` | `renderers.Qwen35.disable_thinking()` | Hybrid attention; also has VL variants. |
+| Qwen4 | `renderers.Qwen4()` | `renderers.Qwen4.disable_thinking()` | Default reasoning effort is high; `renderers.Qwen4.xhigh()`/`renderers.Qwen4.low()` select other efforts. |
+| DeepSeek V4.1 | `renderers.DeepSeekV41()` | `renderers.DeepSeekV41.chat()` | Default is thinking; `renderers.DeepSeekV41(reasoning_effort="low")`/`(reasoning_effort="max")` select other efforts. |
+| Kimi K2.6 | `renderers.KimiK25()` | `renderers.KimiK25.disable_thinking()` | Vision-capable. Kimi K2.6 uses the Kimi K2.5 renderer class. |
+| Kimi K3.1-Pro | `renderers.KimiK31Pro(reasoning_effort="max")` | `renderers.KimiK31Pro(support_thinking=False)` | Default reasoning effort is max; `reasoning_effort="high"`/`"low"` select lower efforts. |
+| GLM-5.3 / GLM-5.3-Flash | `renderers.Glm53(reasoning_effort="max")` (`renderers.Glm53Flash` for Flash) | — | Thinking cannot be disabled; `reasoning_effort="low"`/`"high"` select lower efforts. |
+| Nemotron3 | `renderers.Nemotron3()` | `renderers.Nemotron3.disable_thinking()` | |
 
 **Common hybrid model mistakes:**
-- Training on data with `<think>` blocks using a `_disable_thinking` renderer → Thinking tokens treated as regular text
+- Training on data with `<think>` blocks using a renderer with thinking disabled → Thinking tokens treated as regular text
 - Using a thinking renderer but testing with `temperature=0` and short `max_tokens` → Model spends all tokens thinking, never produces an answer
 - Comparing against HF template without passing `thinking=True` → Token mismatch that looks like a renderer bug but is a test setup issue
 
@@ -468,14 +471,15 @@ Never hardcode renderer names. Each model family has specific token formats, and
 The ground truth is the model's HuggingFace tokenizer with `apply_chat_template`. Compare your renderer's output against it:
 
 ```python
-from tinker_cookbook.renderers import get_renderer
+from tinker_cookbook.model_info import get_default_renderer
+from tml_renderers import tinker as tml_tinker
+
+from tinker_cookbook.third_party.tml_renderers_compat import tinker_messages_to_message_list
 from tinker_cookbook.tokenizer_utils import get_tokenizer
-from tinker_cookbook.model_info import get_recommended_renderer_name
 
 model_name = "Qwen/Qwen3.5-9B"
 tokenizer = get_tokenizer(model_name)
-renderer_name = get_recommended_renderer_name(model_name)
-renderer = get_renderer(renderer_name, tokenizer)
+renderer = get_default_renderer(model_name)
 
 # Test conversation
 messages = [
@@ -484,7 +488,8 @@ messages = [
 ]
 
 # Cookbook tokens
-cookbook_mi = renderer.build_generation_prompt(messages)
+spans, _ = renderer.render_for_completion(tinker_messages_to_message_list(messages))
+cookbook_mi = tml_tinker.token_spans_to_tinker_model_input(spans)
 cookbook_tokens = cookbook_mi.to_ints()
 
 # HuggingFace tokens
@@ -506,16 +511,17 @@ else:
     print(f"  Cookbook length: {len(cookbook_tokens)}, HF length: {len(hf_tokens)}")
 ```
 
-**Models rendered by `tml-renderers`** (Inkling, Kimi K3.1-Pro, and Qwen4; `tokenizer_utils.is_tml_renderers_model` returns `True`): `get_tokenizer` returns a `TmlRenderersTokenizerAdapter`, which has no `apply_chat_template`. Compare against the `tml-renderers` wheel instead:
+**Models rendered by `tml-renderers`** (Inkling, Kimi K3.1-Pro, and Qwen4; `model_info.is_tml_renderers_model` returns `True`): `get_tokenizer` returns a `TmlRenderersTokenizerAdapter`, which has no `apply_chat_template`. Render with the `tml-renderers` renderer directly instead:
 
 ```python
-from importlib import import_module
+from tml_renderers import renderers
+from tml_renderers import tinker as tml_tinker
 
 from tinker_cookbook.third_party.tml_renderers_compat import tinker_messages_to_message_list
 
-wheel = import_module("tml_renderers.renderers").KimiK31Pro()  # same as kimi_k31_pro_max_reasoning
-spans, _ = wheel.render_for_completion(tinker_messages_to_message_list(messages))
-wheel_tokens = import_module("tml_renderers.tinker").token_spans_to_tinker_model_input(spans).to_ints()
+renderer = renderers.KimiK31Pro()  # the model default: reasoning effort max
+spans, _ = renderer.render_for_completion(tinker_messages_to_message_list(messages))
+renderer_tokens = tml_tinker.token_spans_to_tinker_model_input(spans).to_ints()
 ```
 
 **If tokens match:** The renderer is correct. The issue is elsewhere (training config, data quality, etc.).
@@ -538,7 +544,7 @@ For models with thinking capabilities (Qwen3, Qwen3.5/Qwen3.6, Qwen4, DeepSeek V
 Tool call formats vary significantly across models. If tool calling quality is poor after training:
 
 1. Check that the renderer's tool format matches what the model was pre-trained on
-2. Verify `parse_response()` correctly extracts tool calls from model output
+2. Verify `parse_reply()` correctly extracts tool calls from model output
 3. Compare tool call rendering against HF's `apply_chat_template(..., tools=tool_specs)`
 
 For the full renderer reference (all models, formats, edge cases), read `references/renderer-debugging.md`.
@@ -571,8 +577,7 @@ Tinker errors can be opaque. This section maps common error messages to root cau
 | `Unknown model: {name}` | Model name not in cookbook's registry | Check spelling; use `model_info.get_model_attributes()` to list known models |
 | `tokens and weights must be the same length` | Mismatch between token sequence and loss weight array | Check your `datum_from_model_input_weights()` call — usually means `max_length` truncated tokens but not weights |
 | `Expected X tokens, got Y from image` | VLM image token count mismatch — usually a `transformers` version issue | Upgrade `transformers>=5.0` or install `torchvision`. HuggingFace `Qwen2VLImageProcessor` had a bug in older versions. |
-| `RendererError: Unknown renderer` | Invalid renderer name | Use `model_info.get_recommended_renderer_name(model_name)` |
-| `image_processor is required to render image content` | VL renderer needs image processor for image inputs | Pass `image_processor` to `get_renderer()`. Use `get_image_processor(model_name)`. |
+| `ValueError: No renderer is registered for model '...'` | `get_default_renderer` got a model that `tml-renderers` has no default for (a misspelled or retired model) | Check the model name, or pass a renderer from `tml_renderers.renderers` as `renderer=` |
 | `DataFormatError: Each line must contain a 'messages' field` | JSONL data file has wrong format | Each line must be a JSON object with a `messages` key containing a list of message dicts |
 | `StreamingSupervisedDatasetFromHFDataset only supports forward iteration` | Tried to seek backward in streaming dataset | Streaming datasets are forward-only; don't try to restart from an earlier batch |
 
@@ -657,7 +662,11 @@ Training quality is poor (high KL, bad outputs)
 **Key imports for debugging:**
 ```python
 from tinker_cookbook import model_info, weights
-from tinker_cookbook.renderers import get_renderer, get_registered_renderer_names
+from tinker_cookbook.model_info import get_default_renderer
+from tml_renderers import tinker as tml_tinker
+
+from tinker_cookbook.third_party.tml_renderers_compat import tinker_messages_to_message_list
+from tinker_cookbook.parsing import parse_reply
 from tinker_cookbook.tokenizer_utils import get_tokenizer
 from tinker_cookbook.utils import trace, ml_log
 import tinker

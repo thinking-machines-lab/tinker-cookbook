@@ -9,8 +9,8 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, NotRequired, TypedDict
 
 import tinker
+from tml_renderers.renderer import Renderer
 
-from tinker_cookbook.renderers.base import Renderer
 from tinker_cookbook.rl.types import Env
 
 # ---------------------------------------------------------------------------

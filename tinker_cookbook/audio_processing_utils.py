@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
 
-from tinker_cookbook.renderers.base import AudioPart
+from tinker_cookbook.messages import AudioPart
 
 _AUDIO_FORMAT_BY_MIME = {
     "audio/wav": "wav",
@@ -54,7 +54,7 @@ def _read_local_audio(source: str, explicit_format: str | None) -> tuple[bytes, 
         path = Path(unquote(parsed.path)).expanduser()
     else:
         raise ValueError(
-            f"tml_v0 does not fetch remote audio URLs (scheme {parsed.scheme!r}); "
+            f"cannot read a remote audio URL (scheme {parsed.scheme!r}); "
             "provide encoded bytes, a local path, or a base64 data: URI"
         )
 

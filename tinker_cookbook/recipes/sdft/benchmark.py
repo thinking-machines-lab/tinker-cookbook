@@ -43,9 +43,10 @@ from typing import Literal
 
 import chz
 import tinker
+from tml_renderers.renderer import Renderer
 
-from tinker_cookbook import checkpoint_utils, cli_utils, renderers
-from tinker_cookbook.tokenizer_utils import get_tokenizer
+from tinker_cookbook import checkpoint_utils, cli_utils
+from tinker_cookbook.model_info import get_default_renderer
 from tinker_cookbook.utils.git_rev import recipe_user_metadata
 
 logger = logging.getLogger(__name__)
@@ -60,7 +61,7 @@ class BenchmarkConfig:
     # Model
     model_name: str = "Qwen/Qwen3.6-35B-A3B"
     lora_rank: int = 64
-    renderer_name: str | None = None
+    renderer: Renderer | None = None
 
     # Benchmark dataset: "science" or "tooluse" (matching paper's naming)
     dataset: str = "science"
@@ -114,12 +115,8 @@ def _make_log_path(config: BenchmarkConfig, phase: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-async def run_base_eval(config: BenchmarkConfig) -> dict[str, float]:
+async def run_base_eval(config: BenchmarkConfig, renderer: Renderer) -> dict[str, float]:
     """Evaluate the base model (no training)."""
-    renderer_name = await _resolve_renderer(config)
-    tokenizer = get_tokenizer(config.model_name)
-    renderer = renderers.get_renderer(renderer_name, tokenizer=tokenizer)
-
     log_path = _make_log_path(config, "base-eval")
 
     logger.info(f"=== Phase: Base model eval on {config.dataset} ===")
@@ -144,13 +141,12 @@ async def run_base_eval(config: BenchmarkConfig) -> dict[str, float]:
 # ---------------------------------------------------------------------------
 
 
-async def run_sft(config: BenchmarkConfig) -> str | None:
+async def run_sft(config: BenchmarkConfig, renderer: Renderer) -> str | None:
     """Run SFT training from the base model and return checkpoint path."""
     from tinker_cookbook.recipes.sdft.datasets import ScienceArrowSFTBuilder
     from tinker_cookbook.supervised import train as sl_train
     from tinker_cookbook.supervised.types import ChatDatasetBuilderCommonConfig
 
-    renderer_name = await _resolve_renderer(config)
     expanded_data_dir = str(Path(config.data_dir).expanduser())
 
     log_path = _make_log_path(config, "sft")
@@ -159,8 +155,7 @@ async def run_sft(config: BenchmarkConfig) -> str | None:
     logger.info(f"=== Phase: SFT training on {config.dataset} ===")
 
     common_config = ChatDatasetBuilderCommonConfig(
-        model_name_for_tokenizer=config.model_name,
-        renderer_name=renderer_name,
+        renderer=renderer,
         max_length=2048,
         batch_size=config.sft_batch_size,
     )
@@ -176,7 +171,6 @@ async def run_sft(config: BenchmarkConfig) -> str | None:
     sl_config = sl_train.Config(
         model_name=config.model_name,
         recipe_name="benchmark_sdft_sft",
-        renderer_name=renderer_name,
         learning_rate=config.sft_learning_rate,
         lora_rank=config.lora_rank,
         log_path=log_path,
@@ -206,14 +200,11 @@ async def run_sft(config: BenchmarkConfig) -> str | None:
 # ---------------------------------------------------------------------------
 
 
-async def run_sdft(config: BenchmarkConfig) -> str | None:
+async def run_sdft(config: BenchmarkConfig, renderer: Renderer) -> str | None:
     """Run SDFT training from the base model and return checkpoint path."""
     from tinker_cookbook.distillation import sdft
     from tinker_cookbook.recipes.sdft.datasets import SDFTDataset, load_science_from_arrow
 
-    renderer_name = await _resolve_renderer(config)
-    tokenizer = get_tokenizer(config.model_name)
-    renderer = renderers.get_renderer(renderer_name, tokenizer=tokenizer)
     expanded_data_dir = str(Path(config.data_dir).expanduser())
 
     log_path = _make_log_path(config, "sdft")
@@ -238,7 +229,7 @@ async def run_sdft(config: BenchmarkConfig) -> str | None:
     sdft_config = sdft.Config(
         model_name=config.model_name,
         recipe_name="benchmark_sdft",
-        renderer_name=renderer_name,
+        renderer=renderer,
         lora_rank=config.lora_rank,
         base_url=config.base_url,
         learning_rate=config.learning_rate,
@@ -268,12 +259,8 @@ async def run_sdft(config: BenchmarkConfig) -> str | None:
 # ---------------------------------------------------------------------------
 
 
-async def run_eval_checkpoint(config: BenchmarkConfig) -> dict[str, float]:
+async def run_eval_checkpoint(config: BenchmarkConfig, renderer: Renderer) -> dict[str, float]:
     """Evaluate a specific checkpoint."""
-    renderer_name = await _resolve_renderer(config)
-    tokenizer = get_tokenizer(config.model_name)
-    renderer = renderers.get_renderer(renderer_name, tokenizer=tokenizer)
-
     if not config.checkpoint_path:
         raise ValueError("checkpoint_path must be set for eval_checkpoint phase")
 
@@ -305,7 +292,7 @@ async def run_eval_checkpoint(config: BenchmarkConfig) -> dict[str, float]:
 
 def _build_evaluator(
     config: BenchmarkConfig,
-    renderer: renderers.Renderer,
+    renderer: Renderer,
 ):  # type: ignore[return]
     """Build the appropriate evaluator for the dataset using the paper's eval data."""
     from tinker_cookbook.recipes.sdft.datasets import load_science_from_arrow
@@ -321,15 +308,6 @@ def _build_evaluator(
         return SciKnowEvalEvaluator(eval_prompts, eval_answers, renderer, max_tokens=2048)
     else:
         raise ValueError(f"Eval not yet implemented for dataset: {config.dataset}")
-
-
-async def _resolve_renderer(config: BenchmarkConfig) -> str:
-    return await checkpoint_utils.resolve_renderer_name_from_checkpoint_or_default_async(
-        model_name=config.model_name,
-        explicit_renderer_name=config.renderer_name,
-        load_checkpoint_path=None,
-        base_url=config.base_url,
-    )
 
 
 def _print_metrics(label: str, metrics: dict[str, float]) -> None:
@@ -371,29 +349,30 @@ async def cli_main(config: BenchmarkConfig) -> None:
     """Run the configured benchmark phase(s)."""
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 
+    renderer = config.renderer or get_default_renderer(config.model_name)
     results: dict[str, dict[str, float]] = {}
 
     if config.phase in ("all", "base_eval"):
-        results["base"] = await run_base_eval(config)
+        results["base"] = await run_base_eval(config, renderer)
 
     if config.phase in ("all", "sft"):
-        sft_path = await run_sft(config)
+        sft_path = await run_sft(config, renderer)
         if sft_path:
             sft_eval_config = BenchmarkConfig(
                 **{**chz.asdict(config), "checkpoint_path": sft_path, "phase": "eval_checkpoint"}  # type: ignore[arg-type]
             )
-            results["sft"] = await run_eval_checkpoint(sft_eval_config)
+            results["sft"] = await run_eval_checkpoint(sft_eval_config, renderer)
 
     if config.phase in ("all", "sdft"):
-        sdft_path = await run_sdft(config)
+        sdft_path = await run_sdft(config, renderer)
         if sdft_path:
             sdft_eval_config = BenchmarkConfig(
                 **{**chz.asdict(config), "checkpoint_path": sdft_path, "phase": "eval_checkpoint"}  # type: ignore[arg-type]
             )
-            results["sdft"] = await run_eval_checkpoint(sdft_eval_config)
+            results["sdft"] = await run_eval_checkpoint(sdft_eval_config, renderer)
 
     if config.phase == "eval_checkpoint":
-        results["checkpoint"] = await run_eval_checkpoint(config)
+        results["checkpoint"] = await run_eval_checkpoint(config, renderer)
 
     # Summary
     if len(results) > 1:

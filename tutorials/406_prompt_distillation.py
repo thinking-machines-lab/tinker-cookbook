@@ -40,11 +40,21 @@ def _():
 
     import tinker
     from tinker import types
+    from tml_renderers import renderers
+    from tml_renderers import tinker as tml_tinker
 
-    from tinker_cookbook import renderers
+    from tinker_cookbook.third_party.tml_renderers_compat import tinker_messages_to_message_list
     from tinker_cookbook.tokenizer_utils import get_tokenizer
 
-    return get_tokenizer, re, renderers, tinker, types
+    return (
+        renderers,
+        get_tokenizer,
+        re,
+        tinker,
+        tinker_messages_to_message_list,
+        tml_tinker,
+        types,
+    )
 
 
 @app.cell(hide_code=True)
@@ -152,14 +162,16 @@ def _(mo):
 
 @app.cell
 async def _(
-    CLASSIFICATION_PROMPT,
-    SENTENCES,
     api_key,
+    CLASSIFICATION_PROMPT,
+    renderers,
     get_tokenizer,
     mo,
     re,
-    renderers,
+    SENTENCES,
     tinker,
+    tinker_messages_to_message_list,
+    tml_tinker,
     types,
 ):
     import os
@@ -174,7 +186,7 @@ async def _(
 
     MODEL_NAME = "Qwen/Qwen3.5-4B"
     tokenizer = get_tokenizer(MODEL_NAME)
-    renderer = renderers.get_renderer("qwen3_5_disable_thinking", tokenizer)
+    renderer = renderers.Qwen35.disable_thinking()
 
     service_client = tinker.ServiceClient()
     sampling_client = await service_client.create_sampling_client(base_model=MODEL_NAME)
@@ -186,7 +198,10 @@ async def _(
             {"role": "system", "content": CLASSIFICATION_PROMPT},
             {"role": "user", "content": _text},
         ]
-        _prompt = renderer.build_generation_prompt(_teacher_messages)
+        _spans, _ = renderer.render_for_completion(
+            tinker_messages_to_message_list(_teacher_messages)
+        )
+        _prompt = tml_tinker.token_spans_to_tinker_model_input(_spans)
         _result = await sampling_client.sample(
             prompt=_prompt,
             sampling_params=types.SamplingParams(max_tokens=50, temperature=0.0),
@@ -216,7 +231,7 @@ def _(mo):
 
 @app.cell
 def _(SENTENCES, renderer, teacher_labels):
-    from tinker_cookbook.supervised.data import conversation_to_datum
+    from tinker_cookbook.supervised.data import conversation_to_datums
 
     student_data = []
     for (_text, _expected), _label in zip(SENTENCES, teacher_labels):
@@ -224,8 +239,7 @@ def _(SENTENCES, renderer, teacher_labels):
             {"role": "user", "content": _text},
             {"role": "assistant", "content": f"Final Answer: {_label}"},
         ]
-        _datum = conversation_to_datum(_student_messages, renderer, max_length=512)
-        student_data.append(_datum)
+        student_data.extend(conversation_to_datums(_student_messages, renderer, max_length=512))
 
     print(f"Built {len(student_data)} training examples")
     for i, _datum in enumerate(student_data):
@@ -277,7 +291,9 @@ def _(mo):
 
 
 @app.cell
-async def _(re, renderer, tokenizer, training_client, types):
+async def _(
+    re, renderer, tinker_messages_to_message_list, tml_tinker, tokenizer, training_client, types
+):
     TEST_SENTENCES = [
         ("The train to the city leaves every morning at seven o'clock.", "en"),
         ("Demain, nous préparerons un gâteau au chocolat pour la fête.", "fr"),
@@ -303,7 +319,10 @@ async def _(re, renderer, tokenizer, training_client, types):
 
     for _text, _expected in TEST_SENTENCES:
         _student_messages = [{"role": "user", "content": _text}]
-        _prompt = renderer.build_generation_prompt(_student_messages)
+        _spans, _ = renderer.render_for_completion(
+            tinker_messages_to_message_list(_student_messages)
+        )
+        _prompt = tml_tinker.token_spans_to_tinker_model_input(_spans)
         _result = await student_client.sample(
             prompt=_prompt,
             sampling_params=types.SamplingParams(max_tokens=20, temperature=0.0),

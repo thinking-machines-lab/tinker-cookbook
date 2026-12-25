@@ -14,6 +14,7 @@ from unittest.mock import MagicMock
 import chz
 import pytest
 import tinker
+from tml_renderers.renderer import Renderer
 
 from tinker_cookbook import checkpoint_utils
 from tinker_cookbook.completers import (
@@ -36,7 +37,6 @@ from tinker_cookbook.rl.interleaved import InterleavedRLDatasetBuilder
 from tinker_cookbook.rl.metric_util import (
     RLTestSetEvaluator,
     compute_trajectory_metrics,
-    dataset_to_env_group_builders,
     dataset_to_rollout_loops,
 )
 from tinker_cookbook.rl.rollout_error_metrics_test import (
@@ -50,7 +50,7 @@ from tinker_cookbook.rl.rollout_settings import (
     with_default_rollout_settings,
     with_rollout_settings,
 )
-from tinker_cookbook.rl.rollout_strategy import MinViableGroup, RetryOnFailure
+from tinker_cookbook.rl.rollout_strategy import MinViableGroup
 from tinker_cookbook.rl.rollouts import (
     RolloutErrorCounter,
     do_group_rollout,
@@ -514,48 +514,10 @@ class TestRolloutSettingsSkipOtherLoops:
         assert got_env.rollout_strategy() is default_strategy
         assert got_env.termination_policy() == agentic().termination
 
-    def test_deprecated_overrides_with_another_loop_raise(self):
-        """strategy / termination cannot apply to a loop that runs its own
-        rollouts, so the deprecated arguments fail loudly instead of being ignored."""
-        loop = _ExternalRolloutLoop(
-            TrajectoryGroup(
-                trajectories_G=[_external_trajectory(1.0)], final_rewards_G=[0.0], metrics_G=[{}]
-            )
-        )
-        with (
-            pytest.warns(DeprecationWarning, match=r"do_group_rollout\(strategy="),
-            pytest.raises(TypeError, match="apply only to an EnvGroupBuilder"),
-        ):
-            asyncio.run(
-                do_group_rollout(loop, _DummyPolicy(), strategy=RetryOnFailure(max_retries=1))
-            )
-        with (
-            pytest.warns(DeprecationWarning),
-            pytest.raises(TypeError, match="apply only to an EnvGroupBuilder"),
-        ):
-            asyncio.run(
-                do_group_rollout_and_filter_constant_reward(
-                    MagicMock(spec=tinker.SamplingClient),
-                    loop,
-                    max_tokens=8,
-                    temperature=1.0,
-                    do_remove_constant_reward_groups=False,
-                    termination=TerminationRewardPolicy(zero_reward_on_limit=True),
-                )
-            )
-        with (
-            pytest.warns(DeprecationWarning, match=r"RLTestSetEvaluator\(strategy="),
-            pytest.raises(TypeError, match="apply only to an EnvGroupBuilder"),
-        ):
-            RLTestSetEvaluator(_ListDataset([[loop]]), max_tokens=8, strategy=MinViableGroup())
-        assert loop.received_policies == []
-
-    def test_deprecated_dataset_to_env_group_builders_alias(self):
+    def test_dataset_to_rollout_loops(self):
         loops = [_PickleableLoop(rewards=(1.0,)), _SimpleEnvGroupBuilder([1.0])]
         dataset = _ListDataset([loops[:1], loops[1:]])
         assert dataset_to_rollout_loops(dataset) == loops
-        with pytest.warns(DeprecationWarning, match="dataset_to_env_group_builders"):
-            assert dataset_to_env_group_builders(dataset) == loops
 
 
 # ---------------------------------------------------------------------------
@@ -723,6 +685,9 @@ class TestDatasetAndEvaluatorIntegration:
                 ]
                 return _ListDataset([builders[:2], builders[2:]]), None
 
+            def get_renderer(self) -> Renderer | None:
+                return None
+
         @chz.chz
         class _ExternalSourceBuilder(RLDatasetBuilder):
             async def __call__(self) -> tuple[RLDataset, RLDataset | None]:
@@ -730,6 +695,9 @@ class TestDatasetAndEvaluatorIntegration:
                     _PickleableLoop(rewards=(1.0, 0.0), tags=("harbor",)) for _ in range(4)
                 ]
                 return _ListDataset([builders[:2], builders[2:]]), None
+
+            def get_renderer(self) -> Renderer | None:
+                return None
 
         interleaved_builder = InterleavedRLDatasetBuilder(
             sources=[_EnvSourceBuilder(), _ExternalSourceBuilder()],
@@ -973,7 +941,6 @@ class TestTrainingLoopsWithRolloutLoop:
                     AsyncConfig(
                         groups_per_batch=2,
                         sampling_steps_ahead=0,
-                        loss_fn="stable_reinforce",
                         inflight_weight_updates=False,
                     )
                     if mode == "async"

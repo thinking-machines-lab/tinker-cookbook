@@ -48,8 +48,8 @@ uses token-id stop conditions, since the sampling API cannot mix the two),
 
 **Tools** ride the renderer's own machinery, so agent harnesses like Claude
 Code and opencode work end-to-end: the catalog is rendered into the prompt
-via `create_conversation_prefix_with_tools` (the system text rides inside
-it), `tool_use`/`tool_result` blocks (Anthropic) and `tool_calls`/`tool`
+via `conversation_prefix_with_tools`, which also holds the system prompt,
+`tool_use`/`tool_result` blocks (Anthropic) and `tool_calls`/`tool`
 messages (OpenAI) are converted to the renderer's `Message` forms, and tool
 calls parsed from the completion come back as `tool_use` blocks with
 `stop_reason: "tool_use"` (OpenAI: `tool_calls` with `finish_reason:
@@ -107,7 +107,7 @@ which requires streaming.
 ```bash
 python -m tinker_cookbook.capture.proxy.serve --port 7462 \
     --base-model Qwen/Qwen3.5-9B [--model-path tinker://...] \
-    [--store-data-dir DIR] [--renderer-name qwen3_5] \
+    [--store-data-dir DIR] [--renderer tml_renderers.renderers:Qwen35.disable_thinking] \
     [--flush-interval-sec 1.0] [--max-queue-size 4096] [--max-batch-size 256]
 ```
 

@@ -1,6 +1,7 @@
 """Tests for provenance and stable_reinforce support in the RL training loop."""
 
 import asyncio
+import json
 import logging
 from concurrent.futures import Future
 from types import SimpleNamespace
@@ -12,8 +13,10 @@ import pytest
 import tinker
 from tinker.lib.public_interfaces.api_future import AwaitableConcurrentFuture
 from tinker.types import LossFnType, SamplingClientKind
+from tml_renderers import renderers
+from tml_renderers.renderer import Renderer
 
-from tinker_cookbook.checkpoint_utils import CheckpointRecord
+from tinker_cookbook.checkpoint_utils import RENDERER_CONFIG_METADATA_KEY, CheckpointRecord
 from tinker_cookbook.completers import TokensWithLogprobs
 from tinker_cookbook.exceptions import ConfigurationError
 from tinker_cookbook.preference.preference_datasets import ComparisonDatasetBuilder
@@ -91,6 +94,9 @@ def test_stable_reinforce_without_provenance_is_a_clear_error():
 class _UnusedDatasetBuilder(RLDatasetBuilder):
     async def __call__(self) -> tuple[RLDataset, RLDataset | None]:
         raise NotImplementedError
+
+    def get_renderer(self) -> Renderer | None:
+        return None
 
 
 def _config(**kwargs: Any) -> Config:
@@ -368,18 +374,6 @@ def test_config_importance_sampling_is_used_and_warned_in_async_runs(
     assert any("off-policy" in r.getMessage() for r in caplog.records)
 
 
-def test_deprecated_async_config_loss_fn_overrides_and_warns(monkeypatch: pytest.MonkeyPatch):
-    _stop_after_config_checks(monkeypatch)
-    async_config = AsyncConfig(sampling_steps_ahead=1, groups_per_batch=2, loss_fn="ppo")
-    config = _config(async_config=async_config)
-    assert config.training_loss_fn() == "ppo"
-    with (
-        pytest.warns(DeprecationWarning, match=r"AsyncConfig\.loss_fn"),
-        pytest.raises(_PastConfigChecks),
-    ):
-        asyncio.run(main(config))
-
-
 # ---------------------------------------------------------------------------
 # AsyncConfig.sampling_steps_ahead and the deprecated max_steps_off_policy
 # ---------------------------------------------------------------------------
@@ -464,114 +458,45 @@ def test_zero_groups_per_batch_is_rejected():
 
 
 # ---------------------------------------------------------------------------
-# Config.effective_renderer_name and dataset_builder fallback
+# RLDatasetBuilder.get_renderer
 # ---------------------------------------------------------------------------
 
 
 @chz.chz
 class _RendererDatasetBuilder(RLDatasetBuilder):
-    renderer_name: str | None = None
+    renderer: Renderer | None = None
+
+    def get_renderer(self) -> Renderer | None:
+        return self.renderer
 
     async def __call__(self) -> tuple[RLDataset, RLDataset | None]:
         raise NotImplementedError
 
 
-def test_effective_renderer_name_resolves_from_config_or_dataset_builder():
-    assert _config(dataset_builder=_UnusedDatasetBuilder()).effective_renderer_name() is None
-    assert (
-        _config(
-            dataset_builder=_RendererDatasetBuilder(renderer_name=None)
-        ).effective_renderer_name()
-        is None
-    )
-    assert (
-        _config(
-            dataset_builder=_RendererDatasetBuilder(renderer_name="qwen3_5")
-        ).effective_renderer_name()
-        == "qwen3_5"
-    )
-    assert (
-        _config(
-            dataset_builder=_RendererDatasetBuilder(renderer_name=None),
-            renderer_name="qwen3_5_disable_thinking",
-        ).effective_renderer_name()
-        == "qwen3_5_disable_thinking"
-    )
-    assert (
-        _config(
-            dataset_builder=_RendererDatasetBuilder(renderer_name="qwen3_5"),
-            renderer_name="qwen3_5",
-        ).effective_renderer_name()
-        == "qwen3_5"
-    )
-
+def test_get_renderer_comes_from_the_dataset_builder():
     pref_builder = PairwisePreferenceRLDatasetBuilder(
         comparison_builder=cast(ComparisonDatasetBuilder, object()),
         batch_size=1,
-        policy_renderer_name="llama3",
-        policy_model_name="meta-llama/Llama-3.1-8B-Instruct",
+        policy_renderer=renderers.Qwen3(),
         group_size=2,
         preference_model_builder=cast(Any, object()),
     )
-    assert _config(dataset_builder=pref_builder).effective_renderer_name() == "llama3"
+    assert pref_builder.get_renderer() == renderers.Qwen3()
 
-    interleaved_same = InterleavedRLDatasetBuilder(
-        sources=[
-            _RendererDatasetBuilder(renderer_name="qwen3_5"),
-            _RendererDatasetBuilder(renderer_name="qwen3_5"),
-        ],
-        weights=[0.5, 0.5],
-        groups_per_batch=2,
+    def interleaved(*sources: RLDatasetBuilder) -> Renderer | None:
+        builder = InterleavedRLDatasetBuilder(
+            sources=list(sources), weights=[1.0] * len(sources), groups_per_batch=2
+        )
+        return builder.get_renderer()
+
+    qwen = _RendererDatasetBuilder(renderer=renderers.Qwen35())
+    # Equal renderers that are separate instances collapse to one.
+    assert interleaved(qwen, _RendererDatasetBuilder(renderer=renderers.Qwen35())) == (
+        renderers.Qwen35()
     )
-    assert _config(dataset_builder=interleaved_same).effective_renderer_name() == "qwen3_5"
-
-    interleaved_mixed = InterleavedRLDatasetBuilder(
-        sources=[
-            _RendererDatasetBuilder(renderer_name="qwen3_5"),
-            _RendererDatasetBuilder(renderer_name="llama3"),
-        ],
-        weights=[0.5, 0.5],
-        groups_per_batch=2,
-    )
-    assert _config(dataset_builder=interleaved_mixed).effective_renderer_name() is None
-
-    interleaved_partial = InterleavedRLDatasetBuilder(
-        sources=[
-            _RendererDatasetBuilder(renderer_name="qwen3_5"),
-            _UnusedDatasetBuilder(),
-        ],
-        weights=[0.5, 0.5],
-        groups_per_batch=2,
-    )
-    assert _config(dataset_builder=interleaved_partial).effective_renderer_name() is None
-
-    interleaved_empty = InterleavedRLDatasetBuilder(sources=[], weights=[], groups_per_batch=2)
-    assert _config(dataset_builder=interleaved_empty).effective_renderer_name() is None
-
-
-def test_conflicting_config_and_dataset_builder_renderer_name_is_rejected(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    config = _config(
-        dataset_builder=_RendererDatasetBuilder(renderer_name="qwen3_5"),
-        renderer_name="qwen3_5_disable_thinking",
-    )
-    with pytest.raises(
-        ConfigurationError,
-        match=r"Config\.renderer_name='qwen3_5_disable_thinking'.*dataset_builder\.get_renderer_name\(\)='qwen3_5'",
-    ):
-        config.effective_renderer_name()
-
-    def fail_if_called(*args: Any, **kwargs: Any) -> Any:
-        raise AssertionError("main() should reject renderer mismatch before setup")
-
-    monkeypatch.setattr(train_module.ml_log, "setup_logging", fail_if_called)
-    monkeypatch.setattr(train_module.tinker, "ServiceClient", fail_if_called)
-    with pytest.raises(
-        ConfigurationError,
-        match=r"Config\.renderer_name='qwen3_5_disable_thinking'.*dataset_builder\.get_renderer_name\(\)='qwen3_5'",
-    ):
-        asyncio.run(main(config))
+    assert interleaved(qwen, _RendererDatasetBuilder(renderer=renderers.Qwen3())) is None
+    assert interleaved(qwen, _UnusedDatasetBuilder()) is None
+    assert interleaved() is None
 
 
 class _PastClientSetup(Exception):
@@ -580,30 +505,15 @@ class _PastClientSetup(Exception):
 
 @pytest.mark.parametrize("startup_mode", ["fresh", "load_checkpoint", "resume"])
 @pytest.mark.parametrize(
-    "config_renderer, builder_renderer, expected",
-    [
-        ("qwen3_5_disable_thinking", None, "qwen3_5_disable_thinking"),
-        ("qwen3_5", "qwen3_5", "qwen3_5"),
-        (None, "qwen3_5", "qwen3_5"),
-        (None, None, None),
-    ],
-    ids=[
-        "explicit_only",
-        "matching_config_and_builder",
-        "falls_back_to_builder",
-        "none_when_both_unset",
-    ],
+    "renderer", [renderers.Qwen35.disable_thinking(), None], ids=["builder_renderer", "none"]
 )
-def test_main_passes_resolved_renderer_name_to_metadata_warnings_and_checkpoint_checks(
+def test_main_passes_the_builder_renderer_to_metadata_and_checkpoint_checks(
     monkeypatch: pytest.MonkeyPatch,
     startup_mode: str,
-    config_renderer: str | None,
-    builder_renderer: str | None,
-    expected: str | None,
+    renderer: Renderer | None,
 ):
     recorded_metadata: list[dict[str, str]] = []
-    warn_calls: list[tuple[str, str | None]] = []
-    check_calls: list[tuple[str, str | None]] = []
+    check_calls: list[tuple[str, Renderer | None]] = []
 
     class _ServiceClient:
         def __init__(self, **kwargs: Any) -> None:
@@ -633,8 +543,8 @@ def test_main_passes_resolved_renderer_name_to_metadata_warnings_and_checkpoint_
             recorded_metadata.append(dict(user_metadata))
             raise _PastClientSetup
 
-    async def fake_check(service_client: Any, checkpoint_path: str, expected_name: str | None):
-        check_calls.append((checkpoint_path, expected_name))
+    async def fake_check(service_client: Any, checkpoint_path: str, renderer: Renderer | None):
+        check_calls.append((checkpoint_path, renderer))
 
     monkeypatch.setattr(
         train_module.ml_log,
@@ -653,42 +563,34 @@ def test_main_passes_resolved_renderer_name_to_metadata_warnings_and_checkpoint_
     )
     monkeypatch.setattr(train_module.tinker, "ServiceClient", _ServiceClient)
     monkeypatch.setattr(
-        train_module.model_info,
-        "warn_if_renderer_not_recommended",
-        lambda model_name, renderer_name: warn_calls.append((model_name, renderer_name)),
-    )
-    monkeypatch.setattr(
         train_module.checkpoint_utils,
-        "check_renderer_name_for_checkpoint_async",
+        "check_renderer_for_checkpoint_async",
         fake_check,
     )
 
     config = _config(
         model_name="Qwen/Qwen3.5-9B",
-        dataset_builder=_RendererDatasetBuilder(renderer_name=builder_renderer),
-        renderer_name=config_renderer,
+        dataset_builder=_RendererDatasetBuilder(renderer=renderer),
         load_checkpoint_path="tinker://init/state" if startup_mode == "load_checkpoint" else None,
     )
     with pytest.raises(_PastClientSetup):
         asyncio.run(main(config))
 
-    assert len(recorded_metadata) == 1
-    if expected is not None:
-        assert recorded_metadata[0] == {"renderer_name": expected}
+    if renderer is None:
+        assert recorded_metadata == [{}]
     else:
-        assert "renderer_name" not in recorded_metadata[0]
-
-    assert warn_calls == [("Qwen/Qwen3.5-9B", expected)]
+        stored = json.dumps(renderer.to_config(), sort_keys=True)
+        assert recorded_metadata == [{RENDERER_CONFIG_METADATA_KEY: stored}]
 
     if startup_mode == "resume":
-        assert check_calls == [("tinker://resume/state", expected)]
+        assert check_calls == [("tinker://resume/state", renderer)]
     elif startup_mode == "load_checkpoint":
-        assert check_calls == [("tinker://init/state", expected)]
+        assert check_calls == [("tinker://init/state", renderer)]
     else:
         assert check_calls == []
 
 
-def test_main_renderer_consumers_noop_when_both_config_and_builder_are_none(
+def test_main_renderer_consumers_noop_when_the_builder_has_no_renderer(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ):
     recorded_metadata: list[dict[str, str]] = []
@@ -707,7 +609,7 @@ def test_main_renderer_consumers_noop_when_both_config_and_builder_are_none(
         def create_rest_client(self) -> Any:
             nonlocal rest_client_calls
             rest_client_calls += 1
-            raise AssertionError("REST client should not be called when renderer_name is None")
+            raise AssertionError("REST client should not be called when the renderer is None")
 
         async def create_training_client_from_state(
             self, path: str, user_metadata: dict[str, str]
@@ -727,7 +629,6 @@ def test_main_renderer_consumers_noop_when_both_config_and_builder_are_none(
     config = _config(
         model_name="Qwen/Qwen3.5-9B",
         dataset_builder=_UnusedDatasetBuilder(),
-        renderer_name=None,
         load_checkpoint_path="tinker://init/state",
     )
     with caplog.at_level(logging.WARNING), pytest.raises(_PastClientSetup):

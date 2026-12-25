@@ -6,28 +6,36 @@ import json
 import logging
 import math
 from collections.abc import Callable
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import blobfile
 import chz
 import datasets
 import numpy as np
 import tinker
+import torch
+from tml_renderers import tinker as tml_tinker
+from tml_renderers.renderer import Renderer
 
 from tinker_cookbook.exceptions import DataFormatError, DataValidationError
-from tinker_cookbook.renderers import Message, Renderer, TrainOnWhat
-from tinker_cookbook.renderers.tml_renderers_adapter import TmlRenderersRenderer
+from tinker_cookbook.messages import Message, TrainOnWhat
 from tinker_cookbook.supervised.common import datum_from_model_input_weights
 from tinker_cookbook.supervised.types import ChatDatasetBuilder, SupervisedDataset
+from tinker_cookbook.third_party.tml_renderers_compat import tinker_messages_to_sft_message_list
+from tinker_cookbook.utils.deprecation import warn_deprecated
+
+if TYPE_CHECKING:
+    from tinker_cookbook.renderers import Renderer as LegacyRenderer
+    from tinker_cookbook.renderers._legacy import TrainOnWhat as LegacyTrainOnWhat
 
 logger = logging.getLogger(__name__)
 
 
 def conversation_to_datum(
     conversation: list[Message],
-    renderer: Renderer,
+    renderer: "LegacyRenderer",
     max_length: int | None,
-    train_on_what: TrainOnWhat = TrainOnWhat.ALL_ASSISTANT_MESSAGES,
+    train_on_what: "LegacyTrainOnWhat | None" = None,
     reduction: Literal["none", "mean"] = "mean",
 ) -> tinker.Datum:
     """Convert a chat conversation into a training Datum.
@@ -40,11 +48,12 @@ def conversation_to_datum(
     Args:
         conversation (list[Message]): Chat messages (each a dict with
             ``"role"`` and ``"content"`` keys).
-        renderer (Renderer): Renderer that tokenises the conversation.
+        renderer (LegacyRenderer): Renderer that tokenises the conversation.
         max_length (int | None): Optional maximum sequence length.  The
             resulting datum is truncated to this many tokens.
-        train_on_what (TrainOnWhat): Which tokens receive non-zero loss
-            weight.  Default ``TrainOnWhat.ALL_ASSISTANT_MESSAGES``.
+        train_on_what (TrainOnWhat | None): Which tokens get loss weight, as a
+            ``tinker_cookbook.renderers.TrainOnWhat``. ``None`` means
+            ``ALL_ASSISTANT_MESSAGES``.
         reduction (Literal["none", "mean"]): How to reduce per-token loss
             weights.  ``"mean"`` (default for SFT) normalizes weights to
             sum to 1.0 per example, producing consistent gradient
@@ -68,8 +77,16 @@ def conversation_to_datum(
         ]
         datum = conversation_to_datum(messages, renderer, max_length=2048)
     """
+    warn_deprecated(
+        "conversation_to_datum",
+        removal_version="0.10.0",
+        message="Use conversation_to_datums.",
+        stacklevel=3,
+    )
+    from tinker_cookbook.renderers._legacy import TrainOnWhat as LegacyTrainOnWhat
+
     model_input, weights = renderer.build_supervised_example(
-        conversation, train_on_what=train_on_what
+        conversation, train_on_what=train_on_what or LegacyTrainOnWhat.ALL_ASSISTANT_MESSAGES
     )
     return datum_from_model_input_weights(model_input, weights, max_length, reduction=reduction)
 
@@ -81,23 +98,41 @@ def conversation_to_datums(
     train_on_what: TrainOnWhat = TrainOnWhat.ALL_ASSISTANT_MESSAGES,
     reduction: Literal["none", "mean"] = "mean",
 ) -> list[tinker.Datum]:
-    """Convert a chat conversation into training Datums, one per SFT example.
+    """Render a conversation into training datums.
 
-    A renderer backed by tml-renderers can give several examples for one conversation, for
-    example when two assistant messages follow each other: each sampled turn ends with its own
-    stop, so the next turn does not extend it. Each example becomes its own Datum. Other
-    renderers give one Datum, as ``conversation_to_datum`` does. With ``reduction="mean"``,
-    the weights of each Datum sum to 1, so a conversation that splits into N Datums counts N
-    times.
+    ``train_on_what`` picks the assistant turns to train. A renderer that writes history as
+    it was sampled (for example ``renderers.Qwen35(strip_thinking_from_history=False)``) gives
+    one datum for the whole conversation. A renderer that rewrites history (for example
+    ``renderers.Qwen35()``, which strips thinking) gives one datum for each trained turn, ending
+    at that turn. With ``reduction="mean"``, the weights of each datum sum to 1.
     """
-    if not isinstance(renderer, TmlRenderersRenderer):
-        return [conversation_to_datum(conversation, renderer, max_length, train_on_what, reduction)]
     return [
         datum_from_model_input_weights(model_input, weights, max_length, reduction=reduction)
-        for model_input, weights in renderer.build_supervised_examples(
-            conversation, train_on_what=train_on_what
-        )
+        for model_input, weights in build_supervised_examples(conversation, renderer, train_on_what)
     ]
+
+
+def build_supervised_examples(
+    conversation: list[Message],
+    renderer: Renderer,
+    train_on_what: TrainOnWhat,
+) -> list[tuple[tinker.ModelInput, torch.Tensor]]:
+    """Render a conversation into ``(model_input, weights)`` pairs.
+
+    The pairs follow the same rule as ``conversation_to_datums``: one pair for the whole
+    conversation, or one for each trained turn. The tokens are not yet split into input and
+    target, and nothing is truncated. ``weights`` holds one float per token, and the trained
+    tokens have weight 1. Use the pairs to inspect or edit tokens before
+    ``datum_from_model_input_weights``.
+    """
+    examples = []
+    sft_input = tinker_messages_to_sft_message_list(conversation, train_on_what)
+    for example in renderer.render_for_sft(sft_input):
+        model_input, weights = tml_tinker.training_example_to_tinker_model_input_and_weights(
+            example
+        )
+        examples.append((model_input, torch.tensor(weights)))
+    return examples
 
 
 def _one_of(a: Any, b: Any) -> bool:
@@ -276,8 +311,7 @@ class FromConversationFileBuilder(ChatDatasetBuilder):
             file_path="data/conversations.jsonl",
             test_size=50,
             common_config=ChatDatasetBuilderCommonConfig(
-                model_name_for_tokenizer="Qwen/Qwen3.5-9B",
-                renderer_name="qwen3_5",
+                renderer=renderers.Qwen35(),
                 max_length=2048,
                 batch_size=8,
             ),
@@ -328,14 +362,13 @@ class FromConversationFileBuilder(ChatDatasetBuilder):
 
         # Use train_on_what from common_config if provided, otherwise use default
         train_on_what = (
-            TrainOnWhat(self.common_config.train_on_what)
+            self.common_config.train_on_what
             if self.common_config.train_on_what
             else TrainOnWhat.ALL_ASSISTANT_MESSAGES
         )
 
         renderer = self.renderer
 
-        # Define mapping function
         def flatmap_fn(row: dict) -> list[tinker.Datum]:
             return conversation_to_datums(
                 row["messages"], renderer, self.common_config.max_length, train_on_what
@@ -524,7 +557,7 @@ class InterleavedChatDatasetBuilder(ChatDatasetBuilder):
         train_ds = interleaved
 
         train_on_what = (
-            TrainOnWhat(self.common_config.train_on_what)
+            self.common_config.train_on_what
             if self.common_config.train_on_what
             else TrainOnWhat.ALL_ASSISTANT_MESSAGES
         )

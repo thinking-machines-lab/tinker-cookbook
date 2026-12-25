@@ -39,19 +39,24 @@ def _():
     warnings.filterwarnings("ignore", message="IProgress not found")
 
     import tinker
+    from tml_renderers import renderers
+    from tml_renderers import tinker as tml_tinker
 
     from tinker_cookbook.completers import (
         TinkerMessageCompleter,
         TinkerTokenCompleter,
     )
-    from tinker_cookbook.renderers import get_renderer, get_text_content
+    from tinker_cookbook.messages import get_text_content
+    from tinker_cookbook.third_party.tml_renderers_compat import tinker_messages_to_message_list
 
     return (
+        get_text_content,
+        renderers,
+        tinker,
+        tinker_messages_to_message_list,
         TinkerMessageCompleter,
         TinkerTokenCompleter,
-        get_renderer,
-        get_text_content,
-        tinker,
+        tml_tinker,
     )
 
 
@@ -94,7 +99,7 @@ def _(mo):
 
 
 @app.cell
-def _(api_key, get_renderer, mo, tinker):
+def _(api_key, mo, renderers, tinker):
     import os
 
     mo.stop(
@@ -110,7 +115,7 @@ def _(api_key, get_renderer, mo, tinker):
     service_client = tinker.ServiceClient()
     sampling_client = service_client.create_sampling_client(base_model=MODEL_NAME).result()
     tokenizer = sampling_client.get_tokenizer()
-    renderer = get_renderer("qwen3_5_disable_thinking", tokenizer)
+    renderer = renderers.Qwen35.disable_thinking()
 
     print(f"Sampling client ready for {MODEL_NAME}")
     return renderer, sampling_client, tokenizer
@@ -150,13 +155,14 @@ def _(mo):
 
 
 @app.cell
-async def _(renderer, token_completer, tokenizer):
+async def _(renderer, tinker_messages_to_message_list, tml_tinker, token_completer, tokenizer):
     # Build a prompt from messages
     messages_for_tokens = [
         {"role": "user", "content": "What is 7 * 8?"},
     ]
-    model_input = renderer.build_generation_prompt(messages_for_tokens)
-    stop_sequences = renderer.get_stop_sequences()
+    _spans, _ = renderer.render_for_completion(tinker_messages_to_message_list(messages_for_tokens))
+    model_input = tml_tinker.token_spans_to_tinker_model_input(_spans)
+    stop_sequences = renderer.stop()
 
     # Generate tokens
     token_result = await token_completer(model_input, stop=stop_sequences)

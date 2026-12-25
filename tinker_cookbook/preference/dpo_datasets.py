@@ -3,14 +3,14 @@ import logging
 import chz
 import tinker
 
+from tinker_cookbook.messages import TrainOnWhat
 from tinker_cookbook.preference.preference_datasets import (
     ComparisonDatasetBuilder,
 )
 from tinker_cookbook.preference.types import (
     LabeledComparison,
 )
-from tinker_cookbook.supervised.common import datum_from_model_input_weights
-from tinker_cookbook.supervised.data import SupervisedDatasetFromHFDataset
+from tinker_cookbook.supervised.data import SupervisedDatasetFromHFDataset, conversation_to_datums
 from tinker_cookbook.supervised.types import ChatDatasetBuilder, SupervisedDataset
 
 logger = logging.getLogger(__name__)
@@ -34,8 +34,7 @@ class DPODatasetBuilderFromComparisons(ChatDatasetBuilder):
         builder = DPODatasetBuilderFromComparisons(
             comparison_builder=my_comparison_builder,
             common_config=ChatDatasetBuilderCommonConfig(
-                model_name_for_tokenizer="Qwen/Qwen3.5-9B",
-                renderer_name="qwen3_5_disable_thinking",
+                renderer=renderers.Qwen35.disable_thinking(),
                 max_length=2048,
                 batch_size=8,
             ),
@@ -80,25 +79,24 @@ class DPODatasetBuilderFromComparisons(ChatDatasetBuilder):
                 *rejected_completion,
             ]
 
-            chosen_tokens, chosen_weights = renderer.build_supervised_example(chosen_convo)
-            rejected_tokens, rejected_weights = renderer.build_supervised_example(rejected_convo)
-
             # DPO uses sequence log-probability (token-sum), so reduction
             # must be "none" to avoid implicit length bias.
-            return [
-                datum_from_model_input_weights(
-                    chosen_tokens,
-                    chosen_weights,
-                    self.common_config.max_length,
-                    reduction="none",
-                ),
-                datum_from_model_input_weights(
-                    rejected_tokens,
-                    rejected_weights,
-                    self.common_config.max_length,
-                    reduction="none",
-                ),
-            ]
+            chosen = conversation_to_datums(
+                chosen_convo,
+                renderer,
+                self.common_config.max_length,
+                TrainOnWhat.LAST_ASSISTANT_MESSAGE,
+                reduction="none",
+            )
+            rejected = conversation_to_datums(
+                rejected_convo,
+                renderer,
+                self.common_config.max_length,
+                TrainOnWhat.LAST_ASSISTANT_MESSAGE,
+                reduction="none",
+            )
+            [chosen_datum], [rejected_datum] = chosen, rejected
+            return [chosen_datum, rejected_datum]
 
         def example_to_data(example: dict[str, str]) -> list[tinker.Datum]:
             labeled_comparison = self.comparison_builder.example_to_labeled_comparison(example)

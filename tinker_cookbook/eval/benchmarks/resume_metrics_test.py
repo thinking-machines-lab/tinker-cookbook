@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 import tinker
 from tinker.lib.public_interfaces.api_future import AwaitableConcurrentFuture
+from tml_renderers.renderer import Renderer
 
 from tinker_cookbook.completers import StopCondition
 from tinker_cookbook.eval.benchmarks import (
@@ -28,7 +29,6 @@ from tinker_cookbook.eval.benchmarks._types import (
     ExampleId,
     Logs,
 )
-from tinker_cookbook.renderers.base import Renderer
 from tinker_cookbook.rl.types import Action, ActionExtra, Env, Observation, StepResult
 from tinker_cookbook.stores.eval_store import EvalStore
 

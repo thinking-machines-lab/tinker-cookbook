@@ -145,25 +145,6 @@ strategy (skip for `thinkingmachines/Inkling*` models except the base model `Ink
 out of retries (`AllTrajectoriesFailedError`) is skipped either way. A group dropped by the
 constant-reward filter is not counted as a skipped group.
 
-## Deprecated call-site arguments
-
-These still work and emit a `DeprecationWarning` until they are removed in 0.9.0:
-
-| Deprecated | Replacement |
-| --- | --- |
-| `do_group_rollout(..., strategy=, termination=)` | the builder's `rollout_strategy()` / `termination_policy()` |
-| `do_group_rollout_and_filter_constant_reward(..., strategy=, termination=)` | the builder's methods, plus `catch_group_errors=` |
-| `RLTestSetEvaluator(..., strategy=)` | the builders' `rollout_strategy()`, plus `catch_group_errors=` |
-| `Config.rollout_error_tolerance` | the builders' `rollout_strategy()`, plus `Config.catch_group_errors` |
-| `Config.termination` | the builders' `termination_policy()` |
-| `Config.effective_rollout_strategy()` / `Config.effective_termination()` | `default_rollout_strategy_for_model()` / `default_rollout_config_for_model().termination` |
-| `metric_util.dataset_to_env_group_builders()` | `metric_util.dataset_to_rollout_loops()` |
-
-The per-call arguments override the builder's own settings, as they did before, and raise
-`TypeError` when used with a `RolloutLoop` that is not an `EnvGroupBuilder`, since they could
-not take effect. The two `Config` fields act as the default for builders that set nothing,
-taking the place of the model default; a builder's own setting wins over them.
-
 ## Naming
 
 Values that can be any `RolloutLoop` are named `rollout_loop` / `rollout_loops_P`

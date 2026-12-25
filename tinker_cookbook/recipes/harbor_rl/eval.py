@@ -21,10 +21,12 @@ from typing import TypeAlias
 
 import chz
 import tinker
+from tml_renderers.renderer import Renderer
 
-from tinker_cookbook import model_info, tokenizer_utils
+from tinker_cookbook import tokenizer_utils
 from tinker_cookbook.completers import TinkerTokenCompleter
 from tinker_cookbook.display import format_trajectory
+from tinker_cookbook.model_info import get_default_renderer
 from tinker_cookbook.recipes.harbor_rl.harbor_env import (
     DATASET_DOC,
     HarborTask,
@@ -41,8 +43,6 @@ from tinker_cookbook.recipes.harbor_rl.train import (
     _reject_direct_mode_options,
     _resolve_harbor,
 )
-from tinker_cookbook.renderers import get_renderer
-from tinker_cookbook.renderers.base import Renderer
 from tinker_cookbook.rl.rollouts import do_single_rollout
 from tinker_cookbook.rl.types import Metrics, Trajectory
 from tinker_cookbook.tool_use import build_agent_tool_env
@@ -67,7 +67,7 @@ class EvalConfig(HarborOptions):
     max_tasks: int | None = None
     checkpoint_url: str | None = None
     base_url: str | None = None
-    renderer_name: str | None = None
+    renderer: Renderer | None = None
 
 
 @chz.chz
@@ -117,7 +117,7 @@ async def _sandbox_rollout(
         env = build_agent_tool_env(
             renderer=renderer,
             tools=[bash_tool.bash],
-            initial_messages=_initial_messages(task, renderer, bash_tool),
+            initial_messages=_initial_messages(task, bash_tool),
             reward_fn=reward_fn,
             max_turns=config.max_turns,
         )
@@ -253,9 +253,7 @@ async def run_eval(
     if config.max_tasks is not None:
         tasks = random.sample(tasks, min(config.max_tasks, len(tasks)))
 
-    renderer_name = config.renderer_name or model_info.get_recommended_renderer_name(
-        config.model_name
-    )
+    renderer = config.renderer or get_default_renderer(config.model_name)
     harbor_server_url, harbor_organization_id = await _resolve_harbor(config, tasks)
     groups: list[HarborRelayGroupBuilder] = []
     if harbor_server_url:
@@ -264,7 +262,7 @@ async def run_eval(
             HarborRelayGroupBuilder(
                 task=task,
                 model_name=config.model_name,
-                renderer_name=renderer_name,
+                renderer=renderer,
                 max_turns=config.max_turns,
                 group_size=1,
                 harbor_server_url=harbor_server_url,
@@ -309,7 +307,6 @@ async def run_eval(
     if harbor_server_url:
         rollouts = [partial(_harbor_rollout, group, policy) for group in groups]
     else:
-        renderer = get_renderer(renderer_name, tokenizer)
         rollouts = [
             partial(
                 _sandbox_rollout,

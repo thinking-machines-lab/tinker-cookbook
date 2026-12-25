@@ -18,7 +18,7 @@ python -m tinker_cookbook.chat_app.tinker_chat_cli \
 
 * **model_path**: Path to the trained Tinker sampler checkpoint. Example: `tinker://<unique_id>/sampler_weights/final`. Note that the Tinker chat CLI will not work with training weights which look like `tinker://<unique_id>/weights/final`. Make sure the checkpoint contains `sampler_weights`.
 * **base_model**: Hugging Face base model to use for inference. Example: `thinkingmachines/Inkling-2-Mini-Base`
-* **renderer_name** (optional): Renderer the checkpoint was trained with. Defaults to the recommended renderer for `base_model`. Example: `tml_v0` for a Mini-Base checkpoint from `sl_basic`, `sl_loop`, `chat_sl` or the RLHF policy.
+* **renderer** (optional): Renderer to chat with. Defaults to the renderer stored with the checkpoint, else the default renderer for `base_model`. Example: `renderer=tml_renderers.renderers:Inkling2` for a Mini-Base checkpoint from `sl_basic`, `sl_loop`, `chat_sl` or the RLHF policy.
 
 ---
 

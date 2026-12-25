@@ -11,8 +11,8 @@ import logging
 
 import chz
 
+from tinker_cookbook.messages import Message
 from tinker_cookbook.recipes.harbor_rl.harbor_env import HarborDatasetBuilder
-from tinker_cookbook.renderers.base import Message
 
 logger = logging.getLogger(__name__)
 

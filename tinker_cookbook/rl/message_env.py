@@ -11,17 +11,61 @@ from __future__ import annotations
 import asyncio
 import logging
 from abc import ABC, abstractmethod
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 import tinker
+from tml_renderers import chat
+from tml_renderers import tinker as tml_tinker
+from tml_renderers.renderer import Parser, Renderer
 
 from tinker_cookbook.completers import StopCondition
-from tinker_cookbook.renderers import Renderer
-from tinker_cookbook.renderers.base import Message, ParseTermination, classify_parse_failure
+from tinker_cookbook.messages import Message
+from tinker_cookbook.parsing import (
+    ParseTermination,
+    decoded_reply,
+    finished_parts,
+    parse_reply,
+    with_end_token,
+)
 from tinker_cookbook.rl import types
-from tinker_cookbook.rl.rollout_limits import ParseErrorPolicy, RolloutLimits
+from tinker_cookbook.rl.rollout_limits import (
+    ParseErrorPolicy,
+    RolloutLimits,
+    classify_parse_failure,
+)
+from tinker_cookbook.third_party.tml_renderers_compat import tinker_messages_to_message_list
 
 logger = logging.getLogger(__name__)
+
+
+def _render_prompt(renderer: Renderer, messages: list[Message]) -> tuple[tinker.ModelInput, Parser]:
+    spans, parser = renderer.render_for_completion(tinker_messages_to_message_list(messages))
+    return tml_tinker.token_spans_to_tinker_model_input(spans), parser
+
+
+def _bridge_prompt(
+    renderer: Renderer,
+    observation: tinker.ModelInput,
+    action: Sequence[int],
+    history: list[Message],
+    next_messages: list[Message],
+) -> tuple[tinker.ModelInput, Parser]:
+    """Continue a sampled turn with the next messages; the prompt extends ``observation + action``.
+
+    ``history`` holds the messages of ``observation`` and the parsed ``action``.
+    """
+    _, suffix, parser = renderer.bridge_to_next_turn(
+        [chat.TokenSpan(chat.EncodedTextTokenSpan(list(action)))],
+        tinker_messages_to_message_list(history),
+        tinker_messages_to_message_list(next_messages),
+    )
+    chunks = [
+        *observation.chunks,
+        tinker.EncodedTextChunk(tokens=list(action)),
+        *tml_tinker.token_spans_to_tinker_chunks(suffix),
+    ]
+    return tinker.ModelInput(chunks=chunks), parser
 
 
 @dataclass
@@ -115,21 +159,47 @@ class EnvFromMessageEnv(types.Env):
         # so envs built from a RolloutConfig keep their token budgets in the
         # training loop, which calls run_rollout with no configuration.
         self.rollout_limits = rollout_limits
-        self._base_stop_condition = renderer.get_stop_sequences()
+        self._base_stop_condition = renderer.stop()
+        # The stop for the current reply: the MessageEnv's next_stop_condition, or the base stop.
+        self._stop_condition = self._base_stop_condition
+        self._parser: Parser | None = None
+        self._observation = tinker.ModelInput.empty()
+        self._messages: list[Message] = []
 
         # Forward example_id from the inner MessageEnv for trajectory storage.
         # This ensures truncated examples (where MessageEnv.step() never runs)
         # still get the correct example_id in stored trajectories.
         self.example_id: str | int | None = getattr(message_env, "example_id", None)
 
-    async def _render_in_thread(self, messages: list[Message], **kwargs) -> tinker.ModelInput:
-        """Run build_generation_prompt in a thread to avoid blocking the event loop.
+    async def _render_in_thread(self, messages: list[Message]) -> tinker.ModelInput:
+        """Render the prompt in a thread to avoid blocking the event loop.
 
         Tokenization is CPU-bound. With many concurrent tasks on the same event
-        loop, running it synchronously starves other coroutines. HuggingFace
-        tokenizers release the GIL, so threads give true parallelism.
+        loop, running it synchronously starves other coroutines. The parser for
+        the reply to this prompt is kept for the next ``step``.
         """
-        return await asyncio.to_thread(self.renderer.build_generation_prompt, messages, **kwargs)
+        model_input, self._parser = await asyncio.to_thread(_render_prompt, self.renderer, messages)
+        self._observation, self._messages = model_input, list(messages)
+        return model_input
+
+    async def _bridge_in_thread(
+        self, action: types.Action, history: list[Message], next_messages: list[Message]
+    ) -> tinker.ModelInput:
+        model_input, self._parser = await asyncio.to_thread(
+            _bridge_prompt, self.renderer, self._observation, action, history, next_messages
+        )
+        self._observation, self._messages = model_input, [*history, *next_messages]
+        return model_input
+
+    def _parse(self, action: types.Action) -> tuple[Message, ParseTermination]:
+        assert self._parser is not None, "step() called before initial_observation()"
+        try:
+            return parse_reply(self._parser, action), ParseTermination.STOP_SEQUENCE
+        except ValueError as e:
+            partial = finished_parts(self.renderer, action, e)
+            if partial is not None:
+                return partial, ParseTermination.STOP_SEQUENCE
+            return decoded_reply(self.renderer, action), ParseTermination.MALFORMED
 
     def _exceeds_context_limit(self, observation_length: int) -> bool:
         """Check if the observation + generation budget exceeds the context limit."""
@@ -167,6 +237,7 @@ class EnvFromMessageEnv(types.Env):
                 },
             )
 
+        self._stop_condition = self._base_stop_condition
         return model_input, self._base_stop_condition
 
     async def step(
@@ -179,6 +250,7 @@ class EnvFromMessageEnv(types.Env):
         # runner enforcing cumulative budgets), the truncated turn is kept and the
         # episode continues instead.
         stop_reason = (extra or {}).get("stop_reason", "stop")
+        turn_stop, self._stop_condition = self._stop_condition, self._base_stop_condition
         if stop_reason == "length":
             if not self.terminate_on_length:
                 continue_result = await self._continue_after_truncation(action)
@@ -197,9 +269,12 @@ class EnvFromMessageEnv(types.Env):
                 },
             )
 
-        assistant_message, termination = self.renderer.parse_response(action)
+        reply = list(action)
+        if stop_reason == "stop" and turn_stop != self._base_stop_condition:
+            reply = with_end_token(self.renderer, reply)
+        assistant_message, termination = self._parse(reply)
 
-        if not termination.is_clean:
+        if not termination.is_stop_sequence:
             # STRUCTURAL parse failure: the response never produced its stop
             # signal, so the message boundary is unknown and the conversation
             # state is corrupted. Never retried (unlike content failures):
@@ -219,8 +294,16 @@ class EnvFromMessageEnv(types.Env):
             )
 
         msg_step = await self.message_env.step(assistant_message)
-        next_observation = await self._render_in_thread(msg_step.next_messages)
+        history = [*self._messages, assistant_message]
+        if msg_step.next_messages[: len(history)] == history:
+            next_observation = await self._bridge_in_thread(
+                action, history, msg_step.next_messages[len(history) :]
+            )
+        else:
+            # The env rewrote the history, so the sampled tokens cannot be continued.
+            next_observation = await self._render_in_thread(msg_step.next_messages)
         next_stop_condition = msg_step.next_stop_condition or self._base_stop_condition
+        self._stop_condition = next_stop_condition
 
         # Check if the full trajectory + generation budget fits in the context window.
         # next_observation is the entire rendered conversation so far, which becomes
@@ -306,13 +389,12 @@ class EnvFromMessageEnv(types.Env):
     async def _continue_after_truncation(self, action: types.Action) -> types.StepResult | None:
         """LENGTH-continue: keep the truncated turn and let the episode proceed.
 
-        The truncated response is parsed leniently (a truncated action rarely
-        parses cleanly, so the parse termination is deliberately ignored) and
-        recorded in the conversation without tool execution or a completion
-        check.  Returns ``None`` when the inner :class:`MessageEnv` does not
-        support recording truncated responses.
+        A truncated reply has no end token, so ``_parse`` returns ``decoded_reply``: an
+        assistant message with the decoded tokens as text. That turn is recorded in the
+        conversation, without tool execution or a completion check. Returns ``None`` when
+        the inner :class:`MessageEnv` does not support recording truncated responses.
         """
-        assistant_message, _termination = self.renderer.parse_response(action)
+        assistant_message, _termination = self._parse(action)
         updated_messages = await self.message_env.observe_truncated_response(assistant_message)
         if updated_messages is None:
             return None

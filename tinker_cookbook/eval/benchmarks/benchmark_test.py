@@ -2,7 +2,9 @@
 
 import numpy as np
 import pytest
+from tml_renderers import renderers
 
+from tinker_cookbook.eval.benchmarks._common import decode_response
 from tinker_cookbook.eval.benchmarks._runner import (
     _choose_k_values,
     _compute_pass_at_k,
@@ -17,6 +19,7 @@ from tinker_cookbook.eval.benchmarks._types import (
     StoredTrajectory,
     StoredTurn,
 )
+from tinker_cookbook.third_party.tml_renderers_compat import tinker_messages_to_message_list
 
 
 class TestBenchmarkResult:
@@ -664,3 +667,14 @@ class TestTokenTurnSummary:
         )
         assert result["total_turns"] == 0
         assert "ac_tokens_per_turn" not in result
+
+
+def test_decode_response_keeps_the_text_of_a_cut_off_reply():
+    renderer = renderers.Qwen35.disable_thinking()
+    _, parser = renderer.render_for_completion(
+        tinker_messages_to_message_list([{"role": "user", "content": "What is 2+2?"}])
+    )
+    # No end token: the reply hit max_tokens.
+    action = renderer.tokenizer.encode_ordinary("The answer is 4")
+
+    assert decode_response(action, renderer, parser) == "The answer is 4"

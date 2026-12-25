@@ -5,7 +5,7 @@ To run this task, use:
 python -m tinker_cookbook.eval.run_inspect_evals \
     model_path=tinker://your-model-path \
     tasks=tinker_cookbook.eval.custom_inspect_task:example_lm_as_judge \
-    renderer_name=tml_v0 \
+    renderer=tml_renderers.renderers:Inkling2 renderer.effort=0.5 \
     model_name=thinkingmachines/Inkling-2-Mini-Base
 """
 
@@ -16,6 +16,7 @@ from inspect_ai.model import GenerateConfig as InspectAIGenerateConfig
 from inspect_ai.model import Model as InspectAIModel
 from inspect_ai.scorer import model_graded_qa
 from inspect_ai.solver import generate
+from tml_renderers import renderers
 
 from tinker_cookbook.eval.inspect_utils import InspectAPIFromTinkerSampling
 
@@ -37,7 +38,7 @@ service_client = tinker.ServiceClient()
 sampling_client = service_client.create_sampling_client(base_model="Qwen/Qwen3.5-9B").result()
 
 api = InspectAPIFromTinkerSampling(
-    renderer_name="qwen3_5_disable_thinking",  # pyright: ignore[reportCallIssue]
+    renderer=renderers.Qwen35.disable_thinking(),  # pyright: ignore[reportCallIssue]
     model_name="Qwen/Qwen3.5-9B",
     sampling_client=sampling_client,  # pyright: ignore[reportCallIssue]
     verbose=False,  # pyright: ignore[reportCallIssue]

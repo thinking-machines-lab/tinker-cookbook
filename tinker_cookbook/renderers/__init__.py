@@ -1,9 +1,4 @@
-"""
-Renderers for converting message lists into training and sampling prompts.
-
-Use viz_sft_dataset to visualize the output of different renderers. E.g.,
-    python -m tinker_cookbook.supervised.viz_sft_dataset dataset_path=Tulu3Builder renderer_name=role_colon
-"""
+"""Renderers for converting message lists into training and sampling prompts."""
 
 from collections.abc import Callable
 from typing import Any
@@ -44,6 +39,16 @@ from tinker_cookbook.renderers.base import (
     parse_content_blocks,
 )
 from tinker_cookbook.tokenizer_utils import Tokenizer
+from tinker_cookbook.utils.deprecation import warn_deprecated
+
+warn_deprecated(
+    "tinker_cookbook.renderers",
+    removal_version="0.10.0",
+    message="Use tml_renderers (renderer presets), tinker_cookbook.model_info.get_default_renderer "
+    "and tinker_cookbook.messages.",
+    # Point at the module that imports this package.
+    stacklevel=3,
+)
 
 # Global registry for custom renderer factories
 _CUSTOM_RENDERER_REGISTRY: dict[str, Callable[[Tokenizer, Any], Renderer]] = {}
@@ -138,6 +143,9 @@ def get_renderer(
             - ``"qwen3_5_disable_thinking"``: Qwen3.5 VL with thinking disabled
             - ``"qwen3_5_preserve_thinking"``: Qwen3.5 VL with thinking, keeping earlier
               reasoning in history so multi-turn episodes have the sequence extension property
+            - ``"qwen3_6"``, ``"qwen3_6_disable_thinking"``, ``"qwen3_6_preserve_thinking"``:
+              Qwen3.6. This registry renders them with the Qwen3.5 renderers;
+              ``tml_renderers.get_default_renderer`` returns ``renderers.Qwen36``
             - ``"qwen3_8_xhigh_reasoning"``: Qwen3.8 with thinking (reasoning effort xhigh, the HF default)
             - ``"qwen3_8_medium_reasoning"``: Qwen3.8 with thinking, reasoning effort medium
             - ``"qwen3_8_low_reasoning"``: Qwen3.8 with thinking, reasoning effort low
@@ -281,11 +289,11 @@ def get_renderer(
         renderer = Qwen3DisableThinkingRenderer(tokenizer)
     elif name == "qwen3_instruct":
         renderer = Qwen3InstructRenderer(tokenizer)
-    elif name == "qwen3_5":
+    elif name in ("qwen3_5", "qwen3_6"):
         renderer = Qwen3_5Renderer(tokenizer, image_processor=image_processor)
-    elif name == "qwen3_5_disable_thinking":
+    elif name in ("qwen3_5_disable_thinking", "qwen3_6_disable_thinking"):
         renderer = Qwen3_5DisableThinkingRenderer(tokenizer, image_processor=image_processor)
-    elif name == "qwen3_5_preserve_thinking":
+    elif name in ("qwen3_5_preserve_thinking", "qwen3_6_preserve_thinking"):
         renderer = Qwen3_5Renderer(
             tokenizer, image_processor=image_processor, strip_thinking_from_history=False
         )

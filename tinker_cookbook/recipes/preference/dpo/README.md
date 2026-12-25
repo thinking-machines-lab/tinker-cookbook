@@ -7,7 +7,7 @@ Here is an example command:
 python -m tinker_cookbook.recipes.preference.dpo.train \
     model_name=thinkingmachines/Inkling-2-Mini-Base \
     dataset=hhh \
-    renderer_name=inkling2_role_colon \
+    renderer=tml_renderers.renderers:Inkling2RoleColon \
     learning_rate=1e-5 \
     dpo_beta=0.1
 ```

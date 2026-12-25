@@ -11,6 +11,7 @@ from tinker_cookbook.renderers import (
     format_content_as_string,
     parse_content_blocks,
 )
+from tinker_cookbook.renderers._legacy import get_tokenizer
 from tinker_cookbook.renderers.base import (
     ToolCall,
     UnparsedToolCall,
@@ -29,7 +30,6 @@ from tinker_cookbook.renderers.qwen3 import Qwen3Renderer
 from tinker_cookbook.renderers.qwen3_5 import Qwen3_5DisableThinkingRenderer, Qwen3_5Renderer
 from tinker_cookbook.renderers.qwen3_8 import Qwen3_8DisableThinkingRenderer, Qwen3_8Renderer
 from tinker_cookbook.renderers.testing_utils import skip_if_deepseek_tokenizer_bug
-from tinker_cookbook.tokenizer_utils import get_tokenizer
 
 # =============================================================================
 # parse_content_blocks Tests

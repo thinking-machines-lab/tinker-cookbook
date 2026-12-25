@@ -26,7 +26,8 @@ import asyncio
 
 import chz
 
-from tinker_cookbook import cli_utils, model_info
+from tinker_cookbook import cli_utils
+from tinker_cookbook.recipes.audio.data import audio_renderer
 from tinker_cookbook.recipes.audio.emotion.env import (
     DEFAULT_DATA_DIR,
     ExpressoRLDatasetBuilder,
@@ -85,9 +86,10 @@ class Config:
 def cli_main(cfg: Config) -> None:
     # check_log_dir may prompt via input(); run it before entering asyncio.
     cli_utils.check_log_dir(cfg.log_path, behavior_if_exists=cfg.behavior_if_log_dir_exists)
+    renderer = audio_renderer(cfg.model_name)
 
     dataset_builder = ExpressoRLDatasetBuilder(
-        model_name=cfg.model_name,
+        renderer=renderer,
         data_dir=cfg.data_dir,
         batch_size=cfg.groups_per_batch,
         group_size=cfg.group_size,
@@ -97,7 +99,7 @@ def cli_main(cfg: Config) -> None:
         wer_coef=cfg.wer_coef,
     )
     evaluator_builder = ExpressoEvaluatorBuilder(
-        model_name=cfg.model_name,
+        renderer=renderer,
         log_path=cfg.log_path,
         data_dir=cfg.data_dir,
         split="dev",
@@ -110,7 +112,6 @@ def cli_main(cfg: Config) -> None:
         log_path=cfg.log_path,
         model_name=cfg.model_name,
         recipe_name="recipe_audio_emotion_rl",
-        renderer_name=model_info.get_recommended_renderer_name(cfg.model_name),
         dataset_builder=dataset_builder,
         evaluator_builders=[evaluator_builder] if cfg.eval_every and cfg.n_eval != 0 else [],
         load_checkpoint_path=cfg.load_checkpoint_path,

@@ -8,16 +8,16 @@ from typing import Literal, TypedDict, cast
 import chz
 import pandas as pd
 from huggingface_hub import hf_hub_download
+from tml_renderers.renderer import Renderer
 
-from tinker_cookbook import model_info, tokenizer_utils
+from tinker_cookbook.messages import Message
 from tinker_cookbook.recipes.search_tool.tools import (
     ChromaTool,
     RetrievalConfig,
     TextAnswerReward,
 )
-from tinker_cookbook.renderers import get_renderer
-from tinker_cookbook.renderers.base import Message, Renderer
 from tinker_cookbook.rl.types import Env, EnvGroupBuilder, RLDataset, RLDatasetBuilder
+from tinker_cookbook.third_party.tml_renderers_compat import conversation_prefix_with_tools
 from tinker_cookbook.tool_use import build_agent_tool_env
 
 SEARCH_TASK_INSTRUCTIONS = """You are an expert assistant who solves tasks using a Wikipedia search tool.
@@ -106,12 +106,11 @@ def download_search_r1_dataset(split: Literal["train", "test"]) -> list[SearchR1
 
 def _initial_messages(
     datum: SearchR1Datum,
-    renderer: Renderer,
     chroma_tool: ChromaTool,
 ) -> list[Message]:
     """Build initial messages with tool schemas and task question."""
     tool_schemas = [chroma_tool.search.to_spec()]
-    prefix = renderer.create_conversation_prefix_with_tools(
+    prefix = conversation_prefix_with_tools(
         tools=tool_schemas,
         system_prompt=SEARCH_TASK_INSTRUCTIONS,
     )
@@ -124,8 +123,7 @@ class SearchEnvGroupBuilder(EnvGroupBuilder):
     def __init__(
         self,
         datum: SearchR1Datum,
-        model_name: str,
-        renderer_name: str | None,
+        renderer: Renderer,
         max_turns: int,
         group_size: int,
         chroma_tool: ChromaTool,
@@ -135,8 +133,7 @@ class SearchEnvGroupBuilder(EnvGroupBuilder):
         context_overflow_reward: float = -0.1,
     ):
         self.datum = datum
-        self.model_name = model_name
-        self.renderer_name = renderer_name
+        self.renderer = renderer
         self.max_turns = max_turns
         self.group_size = group_size
         self.chroma_tool = chroma_tool
@@ -146,21 +143,15 @@ class SearchEnvGroupBuilder(EnvGroupBuilder):
         self.context_overflow_reward = context_overflow_reward
 
     async def make_envs(self) -> Sequence[Env]:
-        tokenizer = tokenizer_utils.get_tokenizer(self.model_name)
-        renderer_name = self.renderer_name or model_info.get_recommended_renderer_name(
-            self.model_name
-        )
-        renderer = get_renderer(renderer_name, tokenizer)
-
         # Tool, initial_messages, reward_fn are all stateless - can share
-        initial_messages = _initial_messages(self.datum, renderer, self.chroma_tool)
+        initial_messages = _initial_messages(self.datum, self.chroma_tool)
         reward_fn = TextAnswerReward(
             gold_answers=self.datum["answer"], format_coef=self.format_coef
         )
 
         return [
             build_agent_tool_env(
-                renderer=renderer,
+                renderer=self.renderer,
                 tools=[self.chroma_tool.search],
                 initial_messages=initial_messages,
                 reward_fn=reward_fn,
@@ -200,7 +191,6 @@ class SearchRLDataset(RLDataset):
 class SearchR1DatasetBuilder(RLDatasetBuilder):
     """Build an RL dataset over SearchR1 tasks with ChromaTool."""
 
-    model_name_for_tokenizer: str
     # ChromaTool connection params
     chroma_host: str
     chroma_port: int
@@ -209,13 +199,16 @@ class SearchR1DatasetBuilder(RLDatasetBuilder):
     # Dataset params
     batch_size: int
     group_size: int
-    renderer_name: str | None = None
+    renderer: Renderer
     max_turns: int = 5
     format_coef: float = 0.1
     max_trajectory_tokens: int = 32 * 1024
     max_generation_tokens: int | None = None
     context_overflow_reward: float = -0.1
     seed: int = 0
+
+    def get_renderer(self) -> Renderer | None:
+        return self.renderer
 
     async def __call__(self) -> tuple[RLDataset, RLDataset | None]:
         # Create shared ChromaTool
@@ -233,8 +226,7 @@ class SearchR1DatasetBuilder(RLDatasetBuilder):
         env_builders = [
             SearchEnvGroupBuilder(
                 datum=datum,
-                model_name=self.model_name_for_tokenizer,
-                renderer_name=self.renderer_name,
+                renderer=self.renderer,
                 max_turns=self.max_turns,
                 group_size=self.group_size,
                 chroma_tool=chroma_tool,

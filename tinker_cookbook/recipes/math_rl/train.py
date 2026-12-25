@@ -5,6 +5,7 @@ from typing import Any
 
 import chz
 from tinker.types import LossFnType
+from tml_renderers.renderer import Renderer
 
 from tinker_cookbook import checkpoint_utils, cli_utils
 from tinker_cookbook.recipes.math_rl import (
@@ -24,7 +25,7 @@ class CLIConfig:
     # Model configuration
     model_name: str = "Qwen/Qwen3.5-9B"
     lora_rank: int = 32
-    renderer_name: str | None = None
+    renderer: Renderer | None = None
     load_checkpoint_path: str | None = None
 
     # Environment configuration
@@ -83,16 +84,14 @@ class CLIConfig:
 def get_dataset_builder(
     env: str,
     batch_size: int,
-    model_name: str,
-    renderer_name: str,
+    renderer: Renderer,
     group_size: int,
     seed: int = 0,
 ) -> RLDatasetBuilder:
     if env == "arithmetic":
         return arithmetic_env.ArithmeticDatasetBuilder(
             batch_size=batch_size,
-            model_name_for_tokenizer=model_name,
-            renderer_name=renderer_name,
+            renderer=renderer,
             n_batches=100,
             include_fewshot=True,
             group_size=group_size,
@@ -101,8 +100,7 @@ def get_dataset_builder(
         return math_env.get_math_dataset_builder(
             dataset_name=env,
             batch_size=batch_size,
-            model_name_for_tokenizer=model_name,
-            renderer_name=renderer_name,
+            renderer=renderer,
             group_size=group_size,
             seed=seed,
         )
@@ -113,10 +111,9 @@ def get_dataset_builder(
 async def cli_main(cli_config: CLIConfig):
     """Convert CLI config to full config and run training."""
 
-    # Get tokenizer for stop sequences
-    renderer_name = await checkpoint_utils.resolve_renderer_name_from_checkpoint_or_default_async(
+    renderer = await checkpoint_utils.resolve_renderer_async(
         model_name=cli_config.model_name,
-        explicit_renderer_name=cli_config.renderer_name,
+        renderer=cli_config.renderer,
         load_checkpoint_path=cli_config.load_checkpoint_path,
         base_url=cli_config.base_url,
     )
@@ -138,14 +135,12 @@ async def cli_main(cli_config: CLIConfig):
         dataset_builder=get_dataset_builder(
             env=cli_config.env,
             batch_size=cli_config.groups_per_batch,
-            model_name=cli_config.model_name,
-            renderer_name=renderer_name,
+            renderer=renderer,
             group_size=cli_config.group_size,
             seed=cli_config.seed,
         ),
         model_name=cli_config.model_name,
         recipe_name="recipe_math_rl",
-        renderer_name=renderer_name,
         lora_rank=cli_config.lora_rank,
         max_tokens=cli_config.max_tokens,
         temperature=cli_config.temperature,

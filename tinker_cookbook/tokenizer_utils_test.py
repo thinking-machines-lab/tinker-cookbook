@@ -1,9 +1,9 @@
-import sys
 from unittest.mock import MagicMock, patch
 
 import pytest
+from tml_renderers import tokenizers
 
-from tinker_cookbook import tokenizer_utils
+from tinker_cookbook import model_info, tokenizer_utils
 from tinker_cookbook.tokenizer_utils import _get_hf_tokenizer
 
 
@@ -82,24 +82,6 @@ def test_env_var_falsy_values_do_not_enable(
     )
 
 
-def test_tml_renderers_source_dir_rolls_back_failed_sys_path_insert(
-    monkeypatch: pytest.MonkeyPatch, tmp_path
-) -> None:
-    # Temporary regression coverage for the TML_RENDERERS_SOURCE_DIR import shim.
-    # Delete with ensure_tml_renderers_importable once tml-renderers is a normal dependency.
-    source_dir = tmp_path / "tml-renderers"
-    (source_dir / "tml_renderers").mkdir(parents=True)
-    source_str = str(source_dir)
-    monkeypatch.setenv("TML_RENDERERS_SOURCE_DIR", source_str)
-    monkeypatch.setattr(tokenizer_utils.importlib.util, "find_spec", lambda _name: None)
-    original_sys_path = list(sys.path)
-
-    with pytest.raises(ModuleNotFoundError):
-        tokenizer_utils.ensure_tml_renderers_importable()
-
-    assert sys.path == original_sys_path
-
-
 @pytest.mark.parametrize(
     ("model_name", "expected"),
     [
@@ -114,7 +96,27 @@ def test_tml_renderers_source_dir_rolls_back_failed_sys_path_insert(
     ],
 )
 def test_is_tml_renderers_model(model_name: str, expected: bool) -> None:
-    assert tokenizer_utils.is_tml_renderers_model(model_name) is expected
+    assert model_info.is_tml_renderers_model(model_name) is expected
+
+
+@pytest.mark.parametrize(
+    ("model_name", "tokenizer_class"),
+    [
+        ("thinkingmachines/Inkling", tokenizers.O200kBaseChatTokenizer),
+        ("thinkingmachines/Inkling-2-Small:peft:262144", tokenizers.H200kBaseChatTokenizer),
+        ("thinkingmachines/Inkling-2-Mini", tokenizers.H200kBaseChatTokenizer),
+        ("moonshotai/Kimi-K3.1-Pro", tokenizers.KimiK3Tokenizer),
+        ("Qwen/Qwen4-35B-A3B", tokenizers.Qwen4Tokenizer),
+    ],
+)
+def test_tml_renderers_models_use_their_renderer_tokenizer(
+    model_name: str, tokenizer_class: type
+) -> None:
+    tokenizer = tokenizer_utils.get_tokenizer(model_name)
+
+    assert isinstance(tokenizer, tokenizer_utils.TmlRenderersTokenizerAdapter)
+    assert type(tokenizer.tml_tokenizer) is tokenizer_class
+    assert tokenizer.decode(tokenizer.encode("Hello world")) == "Hello world"
 
 
 def test_encode_without_special_tokens_uses_native_surface() -> None:

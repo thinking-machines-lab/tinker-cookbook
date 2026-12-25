@@ -5,6 +5,8 @@ import json
 import pickle
 from pathlib import Path
 
+from tml_renderers import renderers
+
 from tinker_cookbook.recipes.harbor_rl.harbor_env import HarborEnvGroupBuilder, HarborTask
 from tinker_cookbook.recipes.harbor_rl.harbor_tools import (
     MAX_OUTPUT_CHARS,
@@ -213,8 +215,7 @@ class TestHarborEnvGroupBuilderPickle:
         """HarborEnvGroupBuilder survives pickle/unpickle with default sandbox_factory."""
         builder = HarborEnvGroupBuilder(
             task=self._make_task(tmp_path),
-            model_name="Qwen/Qwen3.5-9B",
-            renderer_name="qwen3_5_disable_thinking",
+            renderer=renderers.Qwen35.disable_thinking(),
             max_turns=5,
             group_size=2,
         )
@@ -222,8 +223,7 @@ class TestHarborEnvGroupBuilderPickle:
         restored = pickle.loads(pickle.dumps(builder))
 
         assert restored.task == builder.task
-        assert restored.model_name == builder.model_name
-        assert restored.renderer_name == builder.renderer_name
+        assert restored.renderer == builder.renderer
         assert restored.max_turns == builder.max_turns
         assert restored.group_size == builder.group_size
         assert restored.sandbox_timeout == builder.sandbox_timeout
@@ -236,8 +236,7 @@ class TestHarborEnvGroupBuilderPickle:
         """Non-default scalar parameters survive pickle roundtrip."""
         builder = HarborEnvGroupBuilder(
             task=self._make_task(tmp_path),
-            model_name="Qwen/Qwen3.5-9B",
-            renderer_name="qwen3_5_disable_thinking",
+            renderer=renderers.Qwen35.disable_thinking(),
             max_turns=5,
             group_size=2,
             sandbox_timeout=300,

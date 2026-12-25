@@ -17,6 +17,7 @@ import chz
 import httpx
 import pytest
 import tinker
+from tml_renderers import renderers
 
 from tinker_cookbook.capture import capture
 from tinker_cookbook.completers import TinkerTokenCompleter
@@ -75,7 +76,7 @@ async def test_cli_main_async_config_enables_stable_reinforce_and_inflight_weigh
     await cli_main(
         CLIConfig(
             model_name="Qwen/Qwen3.5-4B",
-            renderer_name="qwen3_5",
+            renderer=renderers.Qwen35(),
             harbor_server_url="http://127.0.0.1:8390",
             group_size=2,
             groups_per_batch=2,
@@ -92,7 +93,7 @@ async def test_cli_main_async_config_enables_stable_reinforce_and_inflight_weigh
     await cli_main(
         CLIConfig(
             model_name="Qwen/Qwen3.5-4B",
-            renderer_name="qwen3_5",
+            renderer=renderers.Qwen35(),
             harbor_server_url="http://127.0.0.1:8390",
             group_size=2,
             groups_per_batch=2,
@@ -119,7 +120,7 @@ async def test_cli_main_async_config_enables_stable_reinforce_and_inflight_weigh
     expected_group_builder = HarborRelayGroupBuilder(
         task=task,
         model_name="Qwen/Qwen3.5-4B",
-        renderer_name="qwen3_5",
+        renderer=renderers.Qwen35(),
         max_turns=10,
         group_size=2,
         harbor_server_url="http://127.0.0.1:8390",
@@ -231,7 +232,7 @@ async def test_harbor_relay_group_builder_async_session_sharing_concurrency_and_
     group = HarborRelayGroupBuilder(
         task=HarborTask(task_name="t", instruction="do it", task_dir=tmp_path),
         model_name="Qwen/Qwen3.5-4B",
-        renderer_name="qwen3_5",
+        renderer=renderers.Qwen35(),
         max_turns=2,
         group_size=2,
         harbor_server_url="http://127.0.0.1:8390",
@@ -283,7 +284,7 @@ async def test_harbor_relay_group_builder_async_session_sharing_concurrency_and_
 
 
 @pytest.mark.asyncio
-async def test_cli_main_renderer_name_reaches_rl_config_through_dataset_builder(
+async def test_cli_main_renderer_reaches_rl_config_through_dataset_builder(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     captured_configs: list[Config] = []
@@ -297,19 +298,19 @@ async def test_cli_main_renderer_name_reaches_rl_config_through_dataset_builder(
     )
     task = HarborTask(task_name="task-0", instruction="Solve it", task_dir=tmp_path)
 
-    # (renderer_name, harbor_server_url): explicit and model-default renderers in relay
+    # (renderer, harbor_server_url): explicit and model-default renderers in relay
     # mode, then an explicit renderer in direct sandbox mode.
-    for i, (renderer_name, harbor_server_url) in enumerate(
+    for i, (renderer, harbor_server_url) in enumerate(
         [
-            ("qwen3_5_disable_thinking", "http://127.0.0.1:8390"),
+            (renderers.Qwen35.disable_thinking(), "http://127.0.0.1:8390"),
             (None, "http://127.0.0.1:8390"),
-            ("qwen3_5_disable_thinking", None),
+            (renderers.Qwen35.disable_thinking(), None),
         ]
     ):
         await cli_main(
             CLIConfig(
                 model_name="Qwen/Qwen3.5-4B",
-                renderer_name=renderer_name,
+                renderer=renderer,
                 harbor_server_url=harbor_server_url,
                 log_path=str(tmp_path / f"run_{i}"),
                 behavior_if_log_dir_exists="delete",
@@ -320,11 +321,9 @@ async def test_cli_main_renderer_name_reaches_rl_config_through_dataset_builder(
     relay_explicit_cfg, relay_default_cfg, direct_cfg = captured_configs
     assert isinstance(relay_explicit_cfg.dataset_builder, HarborRelayDatasetBuilder)
     assert isinstance(direct_cfg.dataset_builder, HarborDatasetBuilder)
-    # cli_main leaves Config.renderer_name unset; the dataset builder is the single source.
-    assert [cfg.renderer_name for cfg in captured_configs] == [None, None, None]
-    assert relay_explicit_cfg.effective_renderer_name() == "qwen3_5_disable_thinking"
-    assert relay_default_cfg.effective_renderer_name() == "qwen3_5"
-    assert direct_cfg.effective_renderer_name() == "qwen3_5_disable_thinking"
+    assert relay_explicit_cfg.dataset_builder.get_renderer() == renderers.Qwen35.disable_thinking()
+    assert relay_default_cfg.dataset_builder.get_renderer() == renderers.Qwen35()
+    assert direct_cfg.dataset_builder.get_renderer() == renderers.Qwen35.disable_thinking()
 
 
 class _FakeHarborJob:
@@ -419,7 +418,7 @@ def _relay_group(tmp_path: Path) -> HarborRelayGroupBuilder:
     return HarborRelayGroupBuilder(
         task=HarborTask(task_name="t", instruction="do it", task_dir=tmp_path),
         model_name="Qwen/Qwen3.5-4B",
-        renderer_name="qwen3_5",
+        renderer=renderers.Qwen35(),
         max_turns=2,
         group_size=2,
         harbor_server_url="http://127.0.0.1:8390",
@@ -577,22 +576,15 @@ async def test_cancelled_group_cancels_the_job_and_stays_cancelled(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("renderer_name", "relay_renderer_name"),
-    [("qwen3_5_disable_thinking", "qwen3_5_disable_thinking"), (None, "qwen3_5")],
-)
 async def test_group_runs_without_cli_main_and_closes_the_relay_session_it_opened(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    renderer_name: str | None,
-    relay_renderer_name: str,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     async def poll() -> str:
         return "finished"
 
     harbor = _FakeHarborJob(_summaries([1.0, 0.0]), poll)
     policy = _install_fake_harbor(monkeypatch, harbor)
-    group = replace(_relay_group(tmp_path), renderer_name=renderer_name)
+    group = _relay_group(tmp_path)
 
     trajectory_group = await group.run(policy)
 
@@ -604,7 +596,7 @@ async def test_group_runs_without_cli_main_and_closes_the_relay_session_it_opene
         temperature=1.0,
         harbor_server_url="http://127.0.0.1:8390",
         model_name="Qwen/Qwen3.5-4B",
-        renderer_name=relay_renderer_name,
+        renderer=renderers.Qwen35(),
     )
     (connector,) = harbor.relay.connectors.values()
     assert connector.ready.is_set()
@@ -660,7 +652,7 @@ _DIRECT_MODE_OVERRIDES: dict[str, int | float] = {
 def _relay_cli_config(tmp_path: Path) -> CLIConfig:
     return CLIConfig(
         model_name="Qwen/Qwen3.5-4B",
-        renderer_name="qwen3_5",
+        renderer=renderers.Qwen35(),
         harbor_server_url="http://127.0.0.1:8390",
         log_path=str(tmp_path / "run"),
         behavior_if_log_dir_exists="delete",
@@ -899,6 +891,7 @@ def test_logged_config_records_each_task_by_name_and_folder(tmp_path: Path, rela
             batch_size=1,
             group_size=1,
             model_name="Qwen/Qwen3.5-4B",
+            renderer=renderers.Qwen35(),
             harbor_server_url="http://127.0.0.1:8390",
         )
     else:
@@ -907,7 +900,7 @@ def test_logged_config_records_each_task_by_name_and_folder(tmp_path: Path, rela
             eval_tasks=[task],
             batch_size=1,
             group_size=1,
-            model_name="Qwen/Qwen3.5-4B",
+            renderer=renderers.Qwen35(),
         )
 
     logged = dump_config(builder)

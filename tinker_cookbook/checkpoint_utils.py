@@ -12,15 +12,21 @@ if TYPE_CHECKING:
     from tinker_cookbook.stores.training_store import TrainingRunStore
 
 import tinker
+from tml_renderers import renderers
+from tml_renderers.renderer import Renderer
 
-from tinker_cookbook import model_info
+from tinker_cookbook.exceptions import ConfigurationError
+from tinker_cookbook.model_info import get_default_renderer
 from tinker_cookbook.utils import trace
+from tinker_cookbook.utils.deprecation import make_deprecated_module_getattr
 from tinker_cookbook.utils.file_utils import read_jsonl
 
 CHECKPOINTS_BASE_NAME = "checkpoints.jsonl"
 
 logger = logging.getLogger(__name__)
-RENDERER_NAME_METADATA_KEY = "renderer_name"
+RENDERER_CONFIG_METADATA_KEY = "renderer_config"
+# Older runs store only a renderer name under this key.
+_OLD_RENDERER_NAME_METADATA_KEY = "renderer_name"
 
 
 _MISSING = object()  # sentinel for distinguishing "not set" from None
@@ -148,238 +154,212 @@ _CHECKPOINT_RECORD_KNOWN_KEYS = frozenset(
 )
 
 
-def add_renderer_name_to_user_metadata(
-    user_metadata: dict[str, str], renderer_name: str | None
-) -> None:
-    """Attach renderer name to training-run metadata when available.
-
-    Args:
-        user_metadata (dict[str, str]): Mutable metadata dict to update
-            in-place.
-        renderer_name (str | None): Renderer name to store, or ``None``
-            to skip.
-    """
-    if renderer_name:
-        user_metadata[RENDERER_NAME_METADATA_KEY] = renderer_name
-
-
-def _handle_checkpoint_renderer_check_result(
-    checkpoint_path: str,
-    expected_renderer_name: str,
-    checkpoint_renderer_name: str | None,
-) -> None:
-    if checkpoint_renderer_name is None:
-        logger.info("Checkpoint %s has no renderer metadata.", checkpoint_path)
-    elif checkpoint_renderer_name != expected_renderer_name:
-        logger.warning(
-            "Renderer mismatch for checkpoint %s: checkpoint=%s current=%s",
-            checkpoint_path,
-            checkpoint_renderer_name,
-            expected_renderer_name,
+def add_renderer_to_user_metadata(user_metadata: dict[str, str], renderer: Renderer | None) -> None:
+    """Store ``renderer.to_config()`` as JSON in training-run metadata. ``None`` skips it."""
+    if renderer is not None:
+        user_metadata[RENDERER_CONFIG_METADATA_KEY] = json.dumps(
+            renderer.to_config(), sort_keys=True
         )
-    else:
-        logger.info(
-            "Renderer metadata matches for checkpoint %s: %s",
-            checkpoint_path,
-            expected_renderer_name,
-        )
+
+
+@dataclass(frozen=True)
+class _OldRendererName:
+    """A renderer name stored without a renderer config."""
+
+    name: str
+
+
+@dataclass(frozen=True)
+class _UnreadableRendererConfig:
+    """A stored renderer config that ``renderers.from_config`` cannot rebuild."""
+
+    reason: str
+
+
+_StoredRenderer = Renderer | _OldRendererName | _UnreadableRendererConfig | None
+
+
+def _renderer_from_user_metadata(user_metadata: dict[str, str] | None) -> _StoredRenderer:
+    metadata = user_metadata or {}
+    if (config := metadata.get(RENDERER_CONFIG_METADATA_KEY)) is not None:
+        try:
+            loaded = json.loads(config)
+            if not isinstance(loaded, dict):
+                return _UnreadableRendererConfig(f"expected a JSON object, got {config!r}")
+            return renderers.from_config(loaded)
+        except (ValueError, TypeError, KeyError) as e:
+            return _UnreadableRendererConfig(f"{type(e).__name__}: {e}")
+    if (name := metadata.get(_OLD_RENDERER_NAME_METADATA_KEY)) is not None:
+        return _OldRendererName(name)
     return None
 
 
-def get_renderer_name_from_checkpoint(
+def _fetch_stored_renderer(
     service_client: tinker.ServiceClient, checkpoint_path: str
-) -> str | None:
-    """Read renderer_name metadata from the training run referenced by a checkpoint path.
-
-    Args:
-        service_client (tinker.ServiceClient): Tinker service client for
-            API access.
-        checkpoint_path (str): Tinker checkpoint path
-            (e.g. ``"tinker://run-id/sampler_weights/final"``).
-
-    Returns:
-        str | None: The renderer name if present in the run metadata,
-            otherwise ``None``.
-    """
+) -> _StoredRenderer:
     try:
         rest_client = service_client.create_rest_client()
         training_run = rest_client.get_training_run_by_tinker_path(checkpoint_path).result()
-        return (training_run.user_metadata or {}).get(RENDERER_NAME_METADATA_KEY)
     except (tinker.TinkerError, ValueError) as e:
         logger.warning(
-            "Could not fetch renderer metadata for checkpoint %s: %s",
-            checkpoint_path,
-            e,
+            "Could not fetch renderer metadata for checkpoint %s: %s", checkpoint_path, e
         )
         return None
+    return _renderer_from_user_metadata(training_run.user_metadata)
 
 
-async def get_renderer_name_from_checkpoint_async(
+async def _fetch_stored_renderer_async(
     service_client: tinker.ServiceClient, checkpoint_path: str
-) -> str | None:
-    """Async version of :func:`get_renderer_name_from_checkpoint`.
-
-    Args:
-        service_client (tinker.ServiceClient): Tinker service client for
-            API access.
-        checkpoint_path (str): Tinker checkpoint path.
-
-    Returns:
-        str | None: The renderer name if present, otherwise ``None``.
-    """
+) -> _StoredRenderer:
     try:
         rest_client = service_client.create_rest_client()
         training_run = await rest_client.get_training_run_by_tinker_path(checkpoint_path)
-        return (training_run.user_metadata or {}).get(RENDERER_NAME_METADATA_KEY)
     except (tinker.TinkerError, ValueError) as e:
         logger.warning(
-            "Could not fetch renderer metadata for checkpoint %s: %s",
+            "Could not fetch renderer metadata for checkpoint %s: %s", checkpoint_path, e
+        )
+        return None
+    return _renderer_from_user_metadata(training_run.user_metadata)
+
+
+def get_renderer_from_checkpoint(
+    service_client: tinker.ServiceClient, checkpoint_path: str
+) -> Renderer | None:
+    """Rebuild the renderer stored in the metadata of a checkpoint's training run.
+
+    Returns ``None`` when the run has no renderer config that ``renderers.from_config``
+    rebuilds, or the lookup fails.
+    """
+    stored = _fetch_stored_renderer(service_client, checkpoint_path)
+    return None if isinstance(stored, (_OldRendererName, _UnreadableRendererConfig)) else stored
+
+
+async def get_renderer_from_checkpoint_async(
+    service_client: tinker.ServiceClient, checkpoint_path: str
+) -> Renderer | None:
+    """Async version of :func:`get_renderer_from_checkpoint`."""
+    stored = await _fetch_stored_renderer_async(service_client, checkpoint_path)
+    return None if isinstance(stored, (_OldRendererName, _UnreadableRendererConfig)) else stored
+
+
+def _accept_stored_renderer(
+    model_name: str, stored: _StoredRenderer, checkpoint_path: str
+) -> Renderer | None:
+    if stored is None:
+        return None
+    if isinstance(stored, _OldRendererName):
+        raise ConfigurationError(
+            f"Checkpoint {checkpoint_path} stores only a renderer name ({stored.name!r}), "
+            "not a renderer config. Pass renderer= to choose a renderer."
+        )
+    if isinstance(stored, _UnreadableRendererConfig):
+        raise ConfigurationError(
+            f"Checkpoint {checkpoint_path} stores a renderer config that cannot be rebuilt "
+            f"({stored.reason}). Pass renderer= to choose one."
+        )
+    try:
+        expected = type(get_default_renderer(model_name).tokenizer)
+    except ValueError:
+        # The model has no registered default, so there is no tokenizer to compare.
+        logger.info("Using the renderer from %s: %r", checkpoint_path, stored)
+        return stored
+    if type(stored.tokenizer) is not expected:
+        raise ConfigurationError(
+            f"Checkpoint {checkpoint_path} stores {stored!r}, whose tokenizer "
+            f"{type(stored.tokenizer).__name__} is not {model_name}'s {expected.__name__}."
+        )
+    logger.info("Using the renderer from %s: %r", checkpoint_path, stored)
+    return stored
+
+
+def resolve_renderer(
+    *,
+    model_name: str,
+    renderer: Renderer | None,
+    load_checkpoint_path: str | None,
+    base_url: str | None = None,
+) -> Renderer:
+    """Return ``renderer``, else the checkpoint's stored renderer, else the model default.
+
+    Raises ``ConfigurationError`` when the stored renderer's tokenizer class differs from the
+    model default's, or when the checkpoint stores only an old renderer name or a config that
+    cannot be rebuilt.
+    """
+    if renderer is not None:
+        return renderer
+    if load_checkpoint_path is not None:
+        service_client = tinker.ServiceClient(base_url=base_url)
+        stored = _fetch_stored_renderer(service_client, load_checkpoint_path)
+        accepted = _accept_stored_renderer(model_name, stored, load_checkpoint_path)
+        if accepted is not None:
+            return accepted
+    return get_default_renderer(model_name)
+
+
+async def resolve_renderer_async(
+    *,
+    model_name: str,
+    renderer: Renderer | None,
+    load_checkpoint_path: str | None,
+    base_url: str | None = None,
+) -> Renderer:
+    """Async version of :func:`resolve_renderer`."""
+    if renderer is not None:
+        return renderer
+    if load_checkpoint_path is not None:
+        service_client = tinker.ServiceClient(base_url=base_url)
+        stored = await _fetch_stored_renderer_async(service_client, load_checkpoint_path)
+        accepted = _accept_stored_renderer(model_name, stored, load_checkpoint_path)
+        if accepted is not None:
+            return accepted
+    return get_default_renderer(model_name)
+
+
+def _warn_on_renderer_mismatch(
+    checkpoint_path: str, stored: _StoredRenderer, renderer: Renderer
+) -> None:
+    if stored is None:
+        return
+    if isinstance(stored, _OldRendererName):
+        logger.info(
+            "Checkpoint %s stores only a renderer name (%r); skipping the renderer check.",
             checkpoint_path,
-            e,
+            stored.name,
         )
-        return None
-
-
-def resolve_renderer_name_from_checkpoint_or_default(
-    *,
-    model_name: str,
-    explicit_renderer_name: str | None,
-    load_checkpoint_path: str | None,
-    base_url: str | None = None,
-) -> str:
-    """Resolve renderer name for training/eval setup.
-
-    Precedence:
-        1. ``explicit_renderer_name``, if provided.
-        2. Renderer metadata from ``load_checkpoint_path``, if available.
-        3. Recommended renderer for ``model_name``.
-
-    Args:
-        model_name (str): HuggingFace model identifier.
-        explicit_renderer_name (str | None): User-specified renderer, or
-            ``None`` to auto-detect.
-        load_checkpoint_path (str | None): Tinker checkpoint path to read
-            renderer metadata from, or ``None``.
-        base_url (str | None): Custom Tinker service URL. Defaults to the
-            standard endpoint.
-
-    Returns:
-        str: Resolved renderer name.
-    """
-    if explicit_renderer_name is not None:
-        return explicit_renderer_name
-
-    if load_checkpoint_path is not None:
-        service_client = tinker.ServiceClient(base_url=base_url)
-        renderer_name = get_renderer_name_from_checkpoint(service_client, load_checkpoint_path)
-        if renderer_name is not None:
-            logger.info(
-                "Using renderer from checkpoint metadata for %s: %s",
-                load_checkpoint_path,
-                renderer_name,
-            )
-            return renderer_name
-
-    return model_info.get_recommended_renderer_name(model_name)
-
-
-async def resolve_renderer_name_from_checkpoint_or_default_async(
-    *,
-    model_name: str,
-    explicit_renderer_name: str | None,
-    load_checkpoint_path: str | None,
-    base_url: str | None = None,
-) -> str:
-    """Async version of :func:`resolve_renderer_name_from_checkpoint_or_default`.
-
-    Args:
-        model_name (str): HuggingFace model identifier.
-        explicit_renderer_name (str | None): User-specified renderer, or
-            ``None`` to auto-detect.
-        load_checkpoint_path (str | None): Tinker checkpoint path to read
-            renderer metadata from, or ``None``.
-        base_url (str | None): Custom Tinker service URL.
-
-    Returns:
-        str: Resolved renderer name.
-    """
-    if explicit_renderer_name is not None:
-        return explicit_renderer_name
-
-    if load_checkpoint_path is not None:
-        service_client = tinker.ServiceClient(base_url=base_url)
-        renderer_name = await get_renderer_name_from_checkpoint_async(
-            service_client, load_checkpoint_path
+        return
+    if isinstance(stored, _UnreadableRendererConfig):
+        logger.warning(
+            "Checkpoint %s stores a renderer config that cannot be rebuilt (%s); "
+            "skipping the renderer check.",
+            checkpoint_path,
+            stored.reason,
         )
-        if renderer_name is not None:
-            logger.info(
-                "Using renderer from checkpoint metadata for %s: %s",
-                load_checkpoint_path,
-                renderer_name,
-            )
-            return renderer_name
+        return
+    if stored != renderer:
+        logger.warning(
+            "Renderer mismatch for checkpoint %s: checkpoint=%r current=%r",
+            checkpoint_path,
+            stored,
+            renderer,
+        )
 
-    return model_info.get_recommended_renderer_name(model_name)
 
-
-def check_renderer_name_for_checkpoint(
-    service_client: tinker.ServiceClient,
-    checkpoint_path: str,
-    expected_renderer_name: str | None,
+def check_renderer_for_checkpoint(
+    service_client: tinker.ServiceClient, checkpoint_path: str, renderer: Renderer | None
 ) -> None:
-    """Inspect a checkpoint's training run metadata and compare renderer name.
-
-    Logs info if the renderer matches or metadata is missing, and logs a
-    warning on mismatch. No-ops if ``expected_renderer_name`` is ``None``.
-
-    Args:
-        service_client (tinker.ServiceClient): Tinker service client.
-        checkpoint_path (str): Tinker checkpoint path.
-        expected_renderer_name (str | None): Expected renderer name, or
-            ``None`` to skip the check.
-    """
-    if expected_renderer_name is None:
-        return None
-
-    checkpoint_renderer_name = get_renderer_name_from_checkpoint(service_client, checkpoint_path)
-
-    _handle_checkpoint_renderer_check_result(
-        checkpoint_path, expected_renderer_name, checkpoint_renderer_name
-    )
-    return None
+    """Warn when ``renderer`` differs from the renderer stored with a checkpoint."""
+    if renderer is not None:
+        stored = _fetch_stored_renderer(service_client, checkpoint_path)
+        _warn_on_renderer_mismatch(checkpoint_path, stored, renderer)
 
 
-async def check_renderer_name_for_checkpoint_async(
-    service_client: tinker.ServiceClient,
-    checkpoint_path: str,
-    expected_renderer_name: str | None,
+async def check_renderer_for_checkpoint_async(
+    service_client: tinker.ServiceClient, checkpoint_path: str, renderer: Renderer | None
 ) -> None:
-    """Async version of :func:`check_renderer_name_for_checkpoint`.
-
-    Compares an expected renderer with renderer metadata attached to a
-    checkpoint's training run.
-
-    - If ``expected_renderer_name`` is ``None``, returns immediately.
-    - Logs info if metadata is missing or matches.
-    - Logs warning if the checkpoint renderer differs from expected.
-
-    Args:
-        service_client (tinker.ServiceClient): Tinker service client.
-        checkpoint_path (str): Tinker checkpoint path.
-        expected_renderer_name (str | None): Expected renderer name, or
-            ``None`` to skip the check.
-    """
-    if expected_renderer_name is None:
-        return None
-
-    checkpoint_renderer_name = await get_renderer_name_from_checkpoint_async(
-        service_client, checkpoint_path
-    )
-
-    _handle_checkpoint_renderer_check_result(
-        checkpoint_path, expected_renderer_name, checkpoint_renderer_name
-    )
-    return None
+    """Async version of :func:`check_renderer_for_checkpoint`."""
+    if renderer is not None:
+        stored = await _fetch_stored_renderer_async(service_client, checkpoint_path)
+        _warn_on_renderer_mismatch(checkpoint_path, stored, renderer)
 
 
 @trace.scope
@@ -910,3 +890,51 @@ class CheckpointManager:
                 exc_info=True,
             )
         self._prev_state_path = None
+
+
+# Deprecated aliases.
+__getattr__ = make_deprecated_module_getattr(
+    __name__,
+    {
+        "RENDERER_NAME_METADATA_KEY": (
+            "tinker_cookbook.renderers._legacy_checkpoint.RENDERER_NAME_METADATA_KEY",
+            "0.10.0",
+            "Use tinker_cookbook.checkpoint_utils.RENDERER_CONFIG_METADATA_KEY. Checkpoints store the renderer config, not a name.",
+        ),
+        "add_renderer_name_to_user_metadata": (
+            "tinker_cookbook.renderers._legacy_checkpoint.add_renderer_name_to_user_metadata",
+            "0.10.0",
+            "Use tinker_cookbook.checkpoint_utils.add_renderer_to_user_metadata.",
+        ),
+        "check_renderer_name_for_checkpoint": (
+            "tinker_cookbook.renderers._legacy_checkpoint.check_renderer_name_for_checkpoint",
+            "0.10.0",
+            "Use tinker_cookbook.checkpoint_utils.check_renderer_for_checkpoint.",
+        ),
+        "check_renderer_name_for_checkpoint_async": (
+            "tinker_cookbook.renderers._legacy_checkpoint.check_renderer_name_for_checkpoint_async",
+            "0.10.0",
+            "Use tinker_cookbook.checkpoint_utils.check_renderer_for_checkpoint_async.",
+        ),
+        "get_renderer_name_from_checkpoint": (
+            "tinker_cookbook.renderers._legacy_checkpoint.get_renderer_name_from_checkpoint",
+            "0.10.0",
+            "Use tinker_cookbook.checkpoint_utils.get_renderer_from_checkpoint. It returns a renderer, not a name.",
+        ),
+        "get_renderer_name_from_checkpoint_async": (
+            "tinker_cookbook.renderers._legacy_checkpoint.get_renderer_name_from_checkpoint_async",
+            "0.10.0",
+            "Use tinker_cookbook.checkpoint_utils.get_renderer_from_checkpoint_async. It returns a renderer, not a name.",
+        ),
+        "resolve_renderer_name_from_checkpoint_or_default": (
+            "tinker_cookbook.renderers._legacy_checkpoint.resolve_renderer_name_from_checkpoint_or_default",
+            "0.10.0",
+            "Use tinker_cookbook.checkpoint_utils.resolve_renderer. It returns a renderer, not a name.",
+        ),
+        "resolve_renderer_name_from_checkpoint_or_default_async": (
+            "tinker_cookbook.renderers._legacy_checkpoint.resolve_renderer_name_from_checkpoint_or_default_async",
+            "0.10.0",
+            "Use tinker_cookbook.checkpoint_utils.resolve_renderer_async. It returns a renderer, not a name.",
+        ),
+    },
+)

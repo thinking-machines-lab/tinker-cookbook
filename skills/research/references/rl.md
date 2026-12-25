@@ -7,13 +7,16 @@ Complete reference for RL environments, multi-turn training, and core types.
 Envs are **single-use** (no reset). Each env handles one episode.
 
 ```python
+from tml_renderers import tinker as tml_tinker
+
 from tinker_cookbook.rl.types import Env, StepResult, Observation, Action, ActionExtra, StopCondition
+from tinker_cookbook.third_party.tml_renderers_compat import tinker_messages_to_message_list
 
 class MyEnv(Env):
     async def initial_observation(self) -> tuple[Observation, StopCondition]:
         """Return the initial prompt (ModelInput) and stop condition."""
-        model_input = renderer.build_generation_prompt(messages)
-        return model_input, renderer.get_stop_sequences()
+        spans, self.parser = renderer.render_for_completion(tinker_messages_to_message_list(messages))
+        return tml_tinker.token_spans_to_tinker_model_input(spans), renderer.stop()
 
     async def step(self, action: Action, *, extra: ActionExtra | None = None) -> StepResult:
         """Process model output and return reward + next state."""
@@ -21,7 +24,7 @@ class MyEnv(Env):
             reward=1.0,
             episode_done=True,
             next_observation=tinker.ModelInput.empty(),
-            next_stop_condition=renderer.get_stop_sequences(),
+            next_stop_condition=renderer.stop(),
             metrics={"accuracy": 1.0},
             logs={"detail": "..."},
         )
@@ -154,14 +157,14 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 import chz
+from tinker_cookbook.model_info import get_default_renderer
+from tml_renderers.renderer import Renderer
 
-from tinker_cookbook import cli_utils, model_info
-from tinker_cookbook.renderers import get_renderer
-from tinker_cookbook.renderers.base import Message
+from tinker_cookbook import cli_utils
+from tinker_cookbook.messages import Message
 from tinker_cookbook.rl.message_env import EnvFromMessageEnv, MessageEnv, MessageStepResult
 from tinker_cookbook.rl.train import Config, main
 from tinker_cookbook.rl.types import EnvGroupBuilder, RLDataset, RLDatasetBuilder
-from tinker_cookbook.tokenizer_utils import get_tokenizer
 
 
 class CalculatorEnv(MessageEnv):
@@ -211,15 +214,12 @@ class CalculatorEnvGroupBuilder(EnvGroupBuilder):
     question: str
     answer: float
     group_size: int
-    renderer_name: str
-    model_name: str
+    renderer: Renderer
 
     async def make_envs(self) -> Sequence[EnvFromMessageEnv]:
-        tokenizer = get_tokenizer(self.model_name)
-        renderer = get_renderer(self.renderer_name, tokenizer)
         return [
             EnvFromMessageEnv(
-                renderer=renderer,
+                renderer=self.renderer,
                 message_env=CalculatorEnv(self.question, self.answer),
                 max_trajectory_tokens=4096,
             )
@@ -231,35 +231,38 @@ class CalculatorEnvGroupBuilder(EnvGroupBuilder):
 
 
 class CalculatorDataset(RLDataset):
-    def __init__(self, problems, batch_size, group_size, renderer_name, model_name):
+    def __init__(self, problems, batch_size, group_size, renderer):
         self.problems = problems
         self.batch_size = batch_size
         self.group_size = group_size
-        self.renderer_name, self.model_name = renderer_name, model_name
+        self.renderer = renderer
 
     def __len__(self): return max(1, len(self.problems) // self.batch_size)
 
     def get_batch(self, batch_idx):
         start = (batch_idx * self.batch_size) % len(self.problems)
         batch = self.problems[start:start + self.batch_size]
-        return [CalculatorEnvGroupBuilder(q, a, self.group_size, self.renderer_name, self.model_name) for q, a in batch]
+        return [CalculatorEnvGroupBuilder(q, a, self.group_size, self.renderer) for q, a in batch]
 
 
 @chz.chz
 class CalculatorDatasetBuilder(RLDatasetBuilder):
+    renderer: Renderer
     batch_size: int = 2
     group_size: int = 4
-    renderer_name: str = "qwen3_5"
-    model_name: str = "thinkingmachines/Inkling-2-Mini-Base"
+
+    def get_renderer(self) -> Renderer | None:
+        return self.renderer  # the trainer records it with checkpoints
 
     async def __call__(self):
         problems = [("What is 123 * 456?", 56088), ("What is 789 + 321?", 1110)]
-        return CalculatorDataset(problems, self.batch_size, self.group_size, self.renderer_name, self.model_name), None
+        return CalculatorDataset(problems, self.batch_size, self.group_size, self.renderer), None
 
 
 @chz.chz
 class CLIConfig:
     model_name: str = "thinkingmachines/Inkling-2-Mini-Base"
+    renderer: Renderer | None = None
     group_size: int = 4
     groups_per_batch: int = 8
     learning_rate: float = 1e-5
@@ -272,17 +275,15 @@ class CLIConfig:
 
 
 async def cli_main(cli_config: CLIConfig):
-    renderer_name = model_info.get_recommended_renderer_name(cli_config.model_name)
+    renderer = cli_config.renderer or get_default_renderer(cli_config.model_name)
     cli_utils.check_log_dir(cli_config.log_path, behavior_if_exists=cli_config.behavior_if_log_dir_exists)
     config = Config(
         learning_rate=cli_config.learning_rate,
         dataset_builder=CalculatorDatasetBuilder(
             group_size=cli_config.group_size,
-            renderer_name=renderer_name,
-            model_name=cli_config.model_name,
+            renderer=renderer,
         ),
         model_name=cli_config.model_name,
-        renderer_name=renderer_name,
         lora_rank=cli_config.lora_rank,
         max_tokens=cli_config.max_tokens,
         kl_penalty_coef=cli_config.kl_penalty_coef,
@@ -310,7 +311,7 @@ config = Config(
     # groups_per_batch * (sampling_steps_ahead + 1) trajectory GROUPS are started but not
     # yet trained (sampling or waiting); each step trains the oldest groups_per_batch
     # finished ones.
-    # Nothing is discarded; AsyncConfig.loss_fn (default "stable_reinforce") stays stable
+    # Nothing is discarded; Config.loss_fn (default "stable_reinforce") stays stable
     # on the stale data.
     async_config=AsyncConfig(sampling_steps_ahead=1, groups_per_batch=8),
 )

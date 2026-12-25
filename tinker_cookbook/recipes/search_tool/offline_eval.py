@@ -5,8 +5,10 @@ from typing import Literal, TypedDict
 
 import chz
 import tinker
+from tml_renderers import renderers
+from tml_renderers.renderer import Renderer
 
-from tinker_cookbook import checkpoint_utils, tokenizer_utils
+from tinker_cookbook import checkpoint_utils
 from tinker_cookbook.completers import TinkerTokenCompleter
 from tinker_cookbook.recipes.search_tool.search_env import (
     SEARCH_TASK_INSTRUCTIONS,
@@ -19,8 +21,8 @@ from tinker_cookbook.recipes.search_tool.tools import (
     RetrievalConfig,
     TextAnswerReward,
 )
-from tinker_cookbook.renderers import Renderer, get_renderer
 from tinker_cookbook.rl.rollouts import do_single_rollout
+from tinker_cookbook.third_party.tml_renderers_compat import conversation_prefix_with_tools
 from tinker_cookbook.tool_use import build_agent_tool_env
 from tinker_cookbook.utils.git_rev import recipe_user_metadata
 
@@ -38,10 +40,9 @@ class CLIConfig:
     split: Literal["train", "test"] = chz.field(default="test", doc="Dataset split to use")
 
     # Model parameters
-    base_model: str = chz.field(default="Qwen/Qwen3.5-4B", doc="Base model to use")
-    renderer_name: str = chz.field(
-        default="qwen3_5_disable_thinking",
-        doc="Renderer to use if the checkpoint does not record one",
+    renderer: Renderer | None = chz.field(
+        default=None,
+        doc="Renderer override. None uses the checkpoint's renderer, else Qwen35 with thinking off",
     )
     tinker_checkpoint_url: str = chz.field(doc="Tinker checkpoint URL (required)")
     max_tokens: int = chz.field(default=1024, doc="Maximum number of tokens to generate")
@@ -94,7 +95,7 @@ async def evaluate_single_item(
     max_trajectory_tokens: int | None = None,
 ) -> EvaluationResult:
     tool_schemas = [chroma_tool.search.to_spec()]
-    initial_messages = renderer.create_conversation_prefix_with_tools(
+    initial_messages = conversation_prefix_with_tools(
         tools=tool_schemas,
         system_prompt=SEARCH_TASK_INSTRUCTIONS,
     ) + [{"role": "user", "content": item["question"]}]
@@ -118,6 +119,19 @@ async def evaluate_single_item(
     return {"question": item["question"], "correct_score": correct_score, "trajectory": trajectory}
 
 
+async def _renderer(config: CLIConfig, service_client: tinker.ServiceClient) -> Renderer:
+    if config.renderer is not None:
+        return config.renderer
+    stored = await checkpoint_utils.get_renderer_from_checkpoint_async(
+        service_client, config.tinker_checkpoint_url
+    )
+    if stored is not None:
+        return stored
+    # search_tool/train.py trains with thinking off, so a checkpoint without renderer
+    # metadata gets the same renderer.
+    return renderers.Qwen35.disable_thinking()
+
+
 async def evaluate_one_dataset(data: list[SearchR1Datum], config: CLIConfig):
     # Load model
     service_client = tinker.ServiceClient(
@@ -128,14 +142,8 @@ async def evaluate_one_dataset(data: list[SearchR1Datum], config: CLIConfig):
     ).result()
     policy = TinkerTokenCompleter(sampling_client, max_tokens=config.max_tokens)
 
-    tokenizer = tokenizer_utils.get_tokenizer(config.base_model)
-    renderer_name = await checkpoint_utils.get_renderer_name_from_checkpoint_async(
-        service_client, config.tinker_checkpoint_url
-    )
-    if renderer_name is None:
-        renderer_name = config.renderer_name
-    print(f"Using renderer: {renderer_name}")
-    renderer = get_renderer(renderer_name, tokenizer)
+    renderer = await _renderer(config, service_client)
+    print(f"Using renderer: {renderer!r}")
 
     chroma_tool = await ChromaTool.build(
         chroma_host="localhost",

@@ -1,11 +1,8 @@
-import pytest
+from tml_renderers import renderers
 
 from tinker_cookbook.recipes.sl_basic import build_config_blueprint
 
 
-@pytest.mark.parametrize(
-    ("model_name", "expected"),
-    [("thinkingmachines/Inkling-2-Mini-Base", "tml_v0"), ("Qwen/Qwen3.5-9B", "qwen3_5")],
-)
-def test_default_renderer(model_name: str, expected: str):
-    assert build_config_blueprint(model_name).make().renderer_name == expected
+def test_mini_base_gets_the_inkling_chat_format():
+    blueprint = build_config_blueprint("thinkingmachines/Inkling-2-Mini-Base")
+    assert blueprint.make().dataset_builder.get_renderer() == renderers.Inkling2()

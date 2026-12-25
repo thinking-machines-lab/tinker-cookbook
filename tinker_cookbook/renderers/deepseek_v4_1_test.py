@@ -36,13 +36,13 @@ from tinker_cookbook.renderers import (
     TrainOnWhat,
     get_renderer,
 )
+from tinker_cookbook.renderers._legacy import get_tokenizer
 from tinker_cookbook.renderers.base import (
     StreamingMessageHeader,
     StreamingTextDelta,
     StreamingThinkingDelta,
 )
 from tinker_cookbook.renderers.testing_utils import extract_token_ids
-from tinker_cookbook.tokenizer_utils import get_tokenizer
 
 MODEL = "deepseek-ai/DeepSeek-V4.1-Flash"
 EOS = "<｜end▁of▁sentence｜>"

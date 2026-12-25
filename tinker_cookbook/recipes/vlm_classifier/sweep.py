@@ -5,7 +5,7 @@
 Launcher for training image classifiers based on VLMs.
 
 ```bash
-python -m tinker_cookbook.recipes.vlm_classifier.sweep experiment_dir=./sweep model_name=Qwen/Qwen3.6-35B-A3B
+python -m tinker_cookbook.recipes.vlm_classifier.sweep experiment_dir=./sweep model_name=Qwen/Qwen3.6-35B-A3B renderer=tml_renderers.renderers:Qwen36.disable_thinking
 ```
 
 """
@@ -18,11 +18,14 @@ from itertools import product
 from pathlib import Path
 
 import chz
+from tml_renderers import renderers
+from tml_renderers.renderer import Renderer
 
 from tinker_cookbook import cli_utils
+from tinker_cookbook.messages import TrainOnWhat
+from tinker_cookbook.model_info import get_default_renderer
 from tinker_cookbook.recipes.vlm_classifier.data import get_dataset_builder
 from tinker_cookbook.recipes.vlm_classifier.eval import get_evaluator_builder
-from tinker_cookbook.renderers import TrainOnWhat
 from tinker_cookbook.supervised import train
 from tinker_cookbook.utils.lr_scheduling import LRSchedule
 
@@ -36,7 +39,7 @@ class ExperimentConfig:
     experiment_dir: str
 
     dataset: str = "caltech101"
-    renderer_name: str = "qwen3_5_disable_thinking"
+    renderer: Renderer | None = renderers.Qwen35.disable_thinking()
     model_name: str = "Qwen/Qwen3.5-397B-A17B"
 
     # Infrastructure parameters
@@ -101,11 +104,11 @@ def run_experiment(experiment_config: ExperimentConfig):
 
     experiment_path = str(Path(experiment_config.experiment_dir) / experiment_name)
     cli_utils.check_log_dir(experiment_path, behavior_if_exists="delete")
+    renderer = experiment_config.renderer or get_default_renderer(experiment_config.model_name)
 
     dataset_builder = get_dataset_builder(
         dataset=experiment_config.dataset,
-        model_name_for_tokenizer=experiment_config.model_name,
-        renderer_name=experiment_config.renderer_name,
+        renderer=renderer,
         num_repeats=experiment_config.num_repeats,
         batch_size=experiment_config.batch_size,
         max_length=experiment_config.max_length,
@@ -120,8 +123,7 @@ def run_experiment(experiment_config: ExperimentConfig):
         evaluator_builders = [
             get_evaluator_builder(
                 dataset=experiment_config.dataset,
-                model_name_for_tokenizer=experiment_config.model_name,
-                renderer_name=experiment_config.renderer_name,
+                renderer=renderer,
                 temperature=experiment_config.temperature,
                 max_tokens=experiment_config.max_tokens,
                 top_p=experiment_config.top_p,
@@ -134,7 +136,6 @@ def run_experiment(experiment_config: ExperimentConfig):
         log_path=experiment_path,
         model_name=experiment_config.model_name,
         recipe_name="recipe_vlm_classifier_sweep",
-        renderer_name=experiment_config.renderer_name,
         dataset_builder=dataset_builder,
         evaluator_builders=evaluator_builders,
         infrequent_evaluator_builders=[],
@@ -163,7 +164,7 @@ class SweepConfig:
 
     experiment_dir: str
 
-    renderer_name: str = "qwen3_5_disable_thinking"
+    renderer: Renderer | None = renderers.Qwen35.disable_thinking()
     model_name: str = "Qwen/Qwen3.5-397B-A17B"
 
     datasets: list[str] = chz.field(default_factory=lambda: ["caltech101"])
@@ -205,7 +206,7 @@ def run_sweep(sweep_config: SweepConfig):
         ExperimentConfig(
             experiment_dir=sweep_config.experiment_dir,
             model_name=sweep_config.model_name,
-            renderer_name=sweep_config.renderer_name,
+            renderer=sweep_config.renderer,
             dataset=target_dataset,
             learning_rate=sweep_config.learning_rate,
             num_epochs=sweep_config.num_epochs,

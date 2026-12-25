@@ -4,11 +4,11 @@ from functools import partial
 
 import chz
 import numpy as np
+from tml_renderers.renderer import Renderer
 
-from tinker_cookbook import renderers
+from tinker_cookbook.messages import Message
 from tinker_cookbook.rl.problem_env import ProblemEnv, ProblemGroupBuilder
 from tinker_cookbook.rl.types import EnvGroupBuilder, RLDataset, RLDatasetBuilder
-from tinker_cookbook.tokenizer_utils import get_tokenizer
 
 _INTEGER_PATTERN = re.compile(r"-?\d+")
 
@@ -29,16 +29,14 @@ class ArithmeticEnv(ProblemEnv):
         self,
         x: int,
         y: int,
-        renderer: renderers.Renderer,
-        convo_prefix: list[renderers.Message] | None = None,
+        renderer: Renderer,
+        convo_prefix: list[Message] | None = None,
         format_coef: float = 0.1,
-        require_stop_sequence_for_format: bool = True,
     ):
         super().__init__(
             renderer,
             convo_prefix,
             format_coef=format_coef,
-            require_stop_sequence_for_format=require_stop_sequence_for_format,
         )
         self.x = x
         self.y = y
@@ -59,7 +57,7 @@ class ArithmeticEnv(ProblemEnv):
         return str(self.x + self.y)
 
     @staticmethod
-    def standard_fewshot_prefix() -> list[renderers.Message]:
+    def standard_fewshot_prefix() -> list[Message]:
         return [
             {"role": "user", "content": "What is 4 + 5?"},
             {"role": "assistant", "content": "9"},
@@ -70,7 +68,7 @@ class ArithmeticDataset(RLDataset):
     def __init__(
         self,
         batch_size: int,
-        renderer: renderers.Renderer,
+        renderer: Renderer,
         group_size: int,
         n_batches: int = 100,
         include_fewshot: bool = True,
@@ -104,17 +102,18 @@ class ArithmeticDataset(RLDataset):
 @chz.chz
 class ArithmeticDatasetBuilder(RLDatasetBuilder):
     batch_size: int
-    model_name_for_tokenizer: str
-    renderer_name: str
+    renderer: Renderer
     n_batches: int
     group_size: int
     include_fewshot: bool = True
 
+    def get_renderer(self) -> Renderer | None:
+        return self.renderer
+
     async def __call__(self) -> tuple[ArithmeticDataset, None]:
-        tokenizer = get_tokenizer(self.model_name_for_tokenizer)
         return ArithmeticDataset(
             batch_size=self.batch_size,
-            renderer=renderers.get_renderer(self.renderer_name, tokenizer=tokenizer),
+            renderer=self.renderer,
             n_batches=self.n_batches,
             include_fewshot=self.include_fewshot,
             group_size=self.group_size,

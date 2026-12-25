@@ -6,7 +6,7 @@ import chz
 import datasets
 import pandas as pd
 
-from tinker_cookbook import renderers
+from tinker_cookbook.messages import Message
 from tinker_cookbook.preference.preference_datasets import ComparisonDatasetBuilder
 from tinker_cookbook.preference.types import (
     Comparison,
@@ -21,7 +21,7 @@ logger = logging.getLogger(__name__)
 # ============================================================================
 
 
-def _hhh_parse_conversation(text: str) -> list[renderers.Message]:
+def _hhh_parse_conversation(text: str) -> list[Message]:
     """Parse conversation text into message list format."""
     messages = []
 
@@ -68,7 +68,7 @@ def hhh_example_to_comparison(example: dict[str, str]) -> LabeledComparison | No
     return LabeledComparison(comparison=comparison, label="A")
 
 
-def _arena_parse_conversation(conversation: list) -> list[renderers.Message] | None:
+def _arena_parse_conversation(conversation: list) -> list[Message] | None:
     """Parse arena conversation to message format."""
     messages = []
     for msg in conversation:
@@ -120,7 +120,7 @@ class Tulu38BComparisonBuilder(ComparisonDatasetBuilder):
         chosen_response = example["chosen"][1]["content"]
         rejected_response = example["rejected"][1]["content"]
 
-        prompt_conversation: list[renderers.Message] = [{"role": "user", "content": instruction}]
+        prompt_conversation: list[Message] = [{"role": "user", "content": instruction}]
 
         comparison = Comparison(
             prompt_conversation=prompt_conversation,
@@ -198,7 +198,7 @@ class UltraFeedbackComparisonBuilder(ComparisonDatasetBuilder):
         chosen_response = example["chosen_response"]
         rejected_response = example["rejected_response"]
 
-        prompt_conversation: list[renderers.Message] = [{"role": "user", "content": instruction}]
+        prompt_conversation: list[Message] = [{"role": "user", "content": instruction}]
 
         comparison = Comparison(
             prompt_conversation=prompt_conversation,
@@ -306,7 +306,7 @@ class HelpSteer2ComparisonBuilder(ComparisonDatasetBuilder):
         chosen_response = example["chosen_response"]
         rejected_response = example["rejected_response"]
 
-        prompt_conversation: list[renderers.Message] = [{"role": "user", "content": prompt}]
+        prompt_conversation: list[Message] = [{"role": "user", "content": prompt}]
 
         comparison = Comparison(
             prompt_conversation=prompt_conversation,

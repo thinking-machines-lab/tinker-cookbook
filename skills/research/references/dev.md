@@ -68,7 +68,7 @@ Two layers of tests.
 ```
 tinker-cookbook/
 ├── tinker_cookbook/
-│   ├── renderers/parsing_test.py      # Unit tests: *_test.py next to source
+│   ├── supervised/common_test.py      # Unit tests: *_test.py next to source
 │   ├── recipes/math_rl/math_env_test.py
 │   └── ...
 └── tests/
@@ -173,9 +173,9 @@ tinker_cookbook/recipes/<recipe_name>/
 
 #### Required elements
 1. `@chz.chz` config class with sensible defaults
-2. `model_info.get_recommended_renderer_name()` — never hardcode
+2. `renderer: Renderer | None = None` on the CLI config; `main` resolves it once with `tinker_cookbook.model_info.get_default_renderer(model_name)`, or the recipe sets a preset as the default
 3. `cli_utils.check_log_dir()` before training
-4. `checkpoint_utils.resolve_renderer_name_from_checkpoint_or_default_async()` if loading checkpoints
+4. `checkpoint_utils.resolve_renderer_async()` if loading checkpoints
 5. Explicit typing — no `Any` or `type: ignore`
 6. Auto-generated log paths
 

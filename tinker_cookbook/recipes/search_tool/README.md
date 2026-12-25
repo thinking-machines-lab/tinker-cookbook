@@ -37,7 +37,7 @@ With the default hyperparameters, you can expect performance like:
 |---|---|---|---|---|
 | Qwen3-4B-Instruct-2507 | 51.8 | 70.2 | 52.0 | 47.7 |
 
-> **Rerun needed:** these numbers were measured on the now-retired `Qwen3-4B-Instruct-2507` and have not been refreshed with a full run. A 30-step verification run with `Qwen/Qwen3.5-4B` + `qwen3_5_disable_thinking` showed healthy learning (train reward 0.39 → 0.60; NQ 0.27 → 0.47, HotpotQA 0.47 → 0.70), but full-length results may differ.
+> **Rerun needed:** these numbers were measured on the now-retired `Qwen3-4B-Instruct-2507` and have not been refreshed with a full run. A 30-step verification run with `Qwen/Qwen3.5-4B` + `renderers.Qwen35.disable_thinking()` showed healthy learning (train reward 0.39 → 0.60; NQ 0.27 → 0.47, HotpotQA 0.47 → 0.70), but full-length results may differ.
 
 A successful run shows `env/all/reward/total` climbing within the first ~20 steps. `env/all/turns_per_episode` above 2 indicates the model is actually using the search tool; weaker starting models learn this within 10-25 steps, while `Qwen3.5-4B` already issues multi-turn searches from step 0 (~3 turns per episode), so expect the learning to show up in reward rather than turn count.
 
@@ -47,7 +47,7 @@ To speed up training, you may consider turning on `--stream_minibatch`. In princ
 
 ### Extensions: How to Include Other Tools?
 
-1. The tool call rendering / parsing logic is in [tinker_cookbook/renderers/](../../renderers/). Tool calling is supported on multiple renderers (Qwen, GPT-OSS, DeepSeek, Kimi). Currently, the system prompt necessary for enabling tool calling is included in `./search_env.py` (`SEARCH_TASK_INSTRUCTIONS`) and is written specifically for Qwen. Changing the tool calling parsing format requires updating the system prompt accordingly.
+1. The tool call rendering and parsing logic is in the `tml-renderers` package; [tinker_cookbook/parsing.py](../../parsing.py) parses sampled replies. Tool calling is supported on multiple renderers (Qwen, GPT-OSS, DeepSeek, Kimi). Currently, the system prompt necessary for enabling tool calling is included in `./search_env.py` (`SEARCH_TASK_INSTRUCTIONS`) and is written specifically for Qwen. Changing the tool calling parsing format requires updating the system prompt accordingly.
 2. Extend `./embedding.py` to replace the Gemini embedding.
 3. Extend `./tools.py` to add new tools using the `@tool` decorator - see `ChromaTool.search()` as an example.
 

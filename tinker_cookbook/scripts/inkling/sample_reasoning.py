@@ -21,15 +21,19 @@ from typing import cast
 import chz
 import tinker
 from datasets import Dataset, load_dataset
+from tml_renderers import renderers
+from tml_renderers import tinker as tml_tinker
 
-from tinker_cookbook.renderers import Message, ParseTermination, get_text_content
-from tinker_cookbook.renderers.tml_v0 import TmlV0Renderer
-from tinker_cookbook.tokenizer_utils import get_tokenizer
+from tinker_cookbook import model_info
+from tinker_cookbook.messages import Message, get_text_content
+from tinker_cookbook.model_info import get_default_renderer
+from tinker_cookbook.parsing import ParseTermination, decoded_reply, finished_parts, parse_reply
+from tinker_cookbook.third_party.tml_renderers_compat import tinker_messages_to_message_list
 
 _AIME_DATASET = "MathArena/aime_2025"
 _DEFAULT_PROBLEM_NUMBER = 26
 
-# Default sweep presets and their TMLv0 renderer effort values.
+# Default sweep presets and their Inkling renderer effort values.
 _EFFORT_NAME_TO_FLOAT = {
     "none": 0.0,
     "minimal": 0.1,
@@ -90,7 +94,7 @@ class Config:
     )
     efforts: list[float] = chz.field(
         default_factory=lambda: list(_EFFORT_NAME_TO_FLOAT.values()),
-        doc="TMLv0 reasoning-effort values to compare.",
+        doc="Inkling reasoning-effort values to compare.",
     )
     model_name: str = chz.field(default="thinkingmachines/Inkling-Small")
     base_url: str | None = None
@@ -103,12 +107,14 @@ class Config:
 
 async def _sample_at_effort(
     sampling_client: tinker.SamplingClient,
-    renderer: TmlV0Renderer,
+    renderer_class: type[renderers.Inkling] | type[renderers.Inkling2],
     messages: list[Message],
     effort: float,
     cfg: Config,
 ) -> SampleResult:
-    prompt = renderer.build_generation_prompt(messages, effort=effort)
+    renderer = renderer_class(effort=effort)
+    spans, parser = renderer.render_for_completion(tinker_messages_to_message_list(messages))
+    prompt = tml_tinker.token_spans_to_tinker_model_input(spans)
     max_tokens = cfg.max_tokens if cfg.max_tokens is not None else _default_max_tokens(effort)
     response = await sampling_client.sample(
         prompt=prompt,
@@ -116,11 +122,21 @@ async def _sample_at_effort(
         sampling_params=tinker.SamplingParams(
             max_tokens=max_tokens,
             temperature=cfg.temperature,
-            stop=renderer.get_stop_sequences(),
+            stop=renderer.stop(),
         ),
     )
     sequence = response.sequences[0]
-    message, termination = renderer.parse_response(sequence.tokens)
+    try:
+        message, termination = parse_reply(parser, sequence.tokens), ParseTermination.STOP_SEQUENCE
+    except ValueError as e:
+        partial = finished_parts(renderer, sequence.tokens, e)
+        if partial is not None:
+            message, termination = partial, ParseTermination.STOP_SEQUENCE
+        else:
+            message, termination = (
+                decoded_reply(renderer, sequence.tokens),
+                ParseTermination.MALFORMED,
+            )
     return SampleResult(
         effort=effort,
         answer=get_text_content(message),
@@ -139,14 +155,18 @@ async def async_main(cfg: Config) -> None:
     else:
         prompt, expected_answer = cfg.prompt, None
 
-    renderer = TmlV0Renderer(get_tokenizer(cfg.model_name))
+    if not model_info.get_model_attributes(cfg.model_name).is_chat:
+        raise ValueError(f"{cfg.model_name} is a base model; the effort sweep needs a chat model.")
+    model_default = get_default_renderer(cfg.model_name)
+    if not isinstance(model_default, renderers.Inkling | renderers.Inkling2):
+        raise ValueError(f"{cfg.model_name!r} is not an Inkling model")
     messages = [Message(role="user", content=prompt)]
     service_client = tinker.ServiceClient(base_url=cfg.base_url)
     sampling_client = await service_client.create_sampling_client(base_model=cfg.model_name)
 
     results = await asyncio.gather(
         *(
-            _sample_at_effort(sampling_client, renderer, messages, effort, cfg)
+            _sample_at_effort(sampling_client, type(model_default), messages, effort, cfg)
             for effort in cfg.efforts
         ),
     )

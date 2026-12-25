@@ -12,14 +12,17 @@ Three methods are compared from the same base model:
 
 Usage:
     # Run everything (all methods, all LRs, both stages)
-    python -m tinker_cookbook.recipes.sdft.run_continual_learning
+    python -m tinker_cookbook.recipes.sdft.run_continual_learning \
+        model_name=Qwen/Qwen3.5-4B renderer=tml_renderers.renderers:Qwen35.disable_thinking
 
     # Run a single configuration
     python -m tinker_cookbook.recipes.sdft.run_continual_learning \
+        model_name=Qwen/Qwen3.5-4B renderer=tml_renderers.renderers:Qwen35.disable_thinking \
         methods=sdft_topk learning_rates=1e-3 stages=1
 
     # Dry run (print configs without running)
-    python -m tinker_cookbook.recipes.sdft.run_continual_learning dry_run=true
+    python -m tinker_cookbook.recipes.sdft.run_continual_learning \
+        model_name=Qwen/Qwen3.5-4B renderer=tml_renderers.renderers:Qwen35.disable_thinking dry_run=true
 """
 
 import asyncio
@@ -29,9 +32,11 @@ from pathlib import Path
 from typing import Literal
 
 import chz
+from tml_renderers.renderer import Renderer
 
-from tinker_cookbook import checkpoint_utils, cli_utils, renderers
+from tinker_cookbook import checkpoint_utils, cli_utils
 from tinker_cookbook.distillation import sdft
+from tinker_cookbook.model_info import get_default_renderer
 from tinker_cookbook.recipes.sdft.datasets import (
     SDFTDataset,
     load_science_from_arrow,
@@ -39,13 +44,11 @@ from tinker_cookbook.recipes.sdft.datasets import (
 )
 from tinker_cookbook.supervised import train as sl_train
 from tinker_cookbook.supervised.types import ChatDatasetBuilderCommonConfig
-from tinker_cookbook.tokenizer_utils import get_tokenizer
 
 logger = logging.getLogger(__name__)
 
 Method = Literal["sft", "sdft_is", "sdft_topk", "sdft_hybrid"]
 
-MODEL_NAME = "Qwen/Qwen3-4B-Instruct-2507"
 DATA_DIR = "~/Self-Distillation/data"
 LORA_RANK = 128
 BATCH_SIZE = 128
@@ -58,7 +61,8 @@ SAVE_EVERY = 100  # Save infrequently, we'll save at end
 class ExperimentConfig:
     """Configuration for the continual learning experiment."""
 
-    model_name: str = MODEL_NAME
+    model_name: str
+    renderer: Renderer | None = None
     data_dir: str = DATA_DIR
     lora_rank: int = LORA_RANK
     batch_size: int = BATCH_SIZE
@@ -103,7 +107,7 @@ async def run_sft_stage(
     config: ExperimentConfig,
     task: str,  # "tooluse" or "science"
     learning_rate: float,
-    renderer_name: str,
+    renderer: Renderer,
     log_path: str,
     wandb_name: str | None = None,
     session_name: str | None = None,
@@ -118,8 +122,7 @@ async def run_sft_stage(
     expanded_data_dir = str(Path(config.data_dir).expanduser())
 
     common_config = ChatDatasetBuilderCommonConfig(
-        model_name_for_tokenizer=config.model_name,
-        renderer_name=renderer_name,
+        renderer=renderer,
         max_length=config.max_tokens,
         batch_size=config.batch_size,
     )
@@ -141,7 +144,6 @@ async def run_sft_stage(
     sl_config = sl_train.Config(
         model_name=config.model_name,
         recipe_name="recipe_sdft_continual_learning_sl",
-        renderer_name=renderer_name,
         learning_rate=learning_rate,
         lora_rank=config.lora_rank,
         log_path=log_path,
@@ -172,7 +174,7 @@ async def run_sdft_stage(
     config: ExperimentConfig,
     task: str,
     learning_rate: float,
-    renderer_name: str,
+    renderer: Renderer,
     log_path: str,
     topk: int,
     wandb_name: str | None = None,
@@ -181,8 +183,6 @@ async def run_sdft_stage(
 ) -> str | None:
     """Run SDFT training on a task and return the checkpoint path."""
     expanded_data_dir = str(Path(config.data_dir).expanduser())
-    tokenizer = get_tokenizer(config.model_name)
-    renderer = renderers.get_renderer(renderer_name, tokenizer=tokenizer)
 
     if task == "tooluse":
         train_q, train_a, _, _ = load_tooluse_from_arrow(f"{expanded_data_dir}/tooluse_data")
@@ -190,7 +190,6 @@ async def run_sdft_stage(
         train_q, train_a, _, _ = load_science_from_arrow(
             f"{expanded_data_dir}/science_data",
             thinking_format=config.thinking_format,
-            for_sft=False,
         )
     else:
         raise ValueError(f"Unknown task: {task}")
@@ -209,7 +208,7 @@ async def run_sdft_stage(
     sdft_config = sdft.Config(
         model_name=config.model_name,
         recipe_name="recipe_sdft_continual_learning",
-        renderer_name=renderer_name,
+        renderer=renderer,
         lora_rank=config.lora_rank,
         base_url=config.base_url,
         learning_rate=learning_rate,
@@ -243,7 +242,7 @@ async def run_single(
     method: Method,
     learning_rate: float,
     stage: int,
-    renderer_name: str,
+    renderer: Renderer,
     stage1_checkpoints: dict[str, str | None],
 ) -> dict:
     """Run a single (method, lr, stage) configuration and return results."""
@@ -280,7 +279,7 @@ async def run_single(
             config,
             task,
             learning_rate,
-            renderer_name,
+            renderer,
             log_path,
             wandb_name=run_id,
             session_name=session_name,
@@ -291,7 +290,7 @@ async def run_single(
             config,
             task,
             learning_rate,
-            renderer_name,
+            renderer,
             log_path,
             topk=0,
             wandb_name=run_id,
@@ -303,7 +302,7 @@ async def run_single(
             config,
             task,
             learning_rate,
-            renderer_name,
+            renderer,
             log_path,
             topk=config.topk,
             wandb_name=run_id,
@@ -347,13 +346,7 @@ async def cli_main(config: ExperimentConfig) -> None:
     logger.info(f"Stages: {stages}")
     logger.info(f"Log root: {config.log_root}")
 
-    # Resolve renderer
-    renderer_name = await checkpoint_utils.resolve_renderer_name_from_checkpoint_or_default_async(
-        model_name=config.model_name,
-        explicit_renderer_name=None,
-        load_checkpoint_path=None,
-        base_url=config.base_url,
-    )
+    renderer = config.renderer or get_default_renderer(config.model_name)
 
     # Run stage 1
     stage1_checkpoints: dict[str, str | None] = {}
@@ -365,7 +358,7 @@ async def cli_main(config: ExperimentConfig) -> None:
                     method,
                     lr,
                     stage=1,
-                    renderer_name=renderer_name,
+                    renderer=renderer,
                     stage1_checkpoints={},
                 )
                 lr_str = f"{lr:.0e}".replace("+", "")
@@ -398,7 +391,7 @@ async def cli_main(config: ExperimentConfig) -> None:
                     method,
                     lr,
                     stage=2,
-                    renderer_name=renderer_name,
+                    renderer=renderer,
                     stage1_checkpoints=stage1_checkpoints,
                 )
 

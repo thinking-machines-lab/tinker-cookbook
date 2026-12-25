@@ -2,6 +2,7 @@ import asyncio
 from pathlib import Path
 
 import chz
+from tml_renderers.renderer import Renderer
 
 from tinker_cookbook import cli_utils
 from tinker_cookbook.recipes.harbor_rl.eval import (
@@ -37,7 +38,7 @@ class CLIConfig:
     max_tasks: int | None = None
 
     base_url: str | None = None
-    renderer_name: str | None = None
+    renderer: Renderer | None = None
 
 
 def parse_benchmarks(benchmarks: str) -> list[str]:
@@ -63,7 +64,7 @@ async def run_benchmark(cli_config: CLIConfig, benchmark: str) -> list[TaskResul
         max_tasks=cli_config.max_tasks,
         checkpoint_url=cli_config.checkpoint_url,
         base_url=cli_config.base_url,
-        renderer_name=cli_config.renderer_name,
+        renderer=cli_config.renderer,
     )
     tasks = load_harbor_tasks(DATASETS[benchmark])
     print(f"Running {benchmark} on {len(tasks)} tasks")

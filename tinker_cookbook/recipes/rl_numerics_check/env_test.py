@@ -1,11 +1,12 @@
 import asyncio
 import json
-import logging
 import random
 
 import chz
 import pytest
+from tml_renderers import renderers
 
+from tinker_cookbook.messages import Message, ToolCall
 from tinker_cookbook.recipes.rl_numerics_check.env import (
     DEFAULT_WORDS,
     CountingProblem,
@@ -14,7 +15,6 @@ from tinker_cookbook.recipes.rl_numerics_check.env import (
     EpisodeState,
     OneToolCallPerTurnEnv,
     PageReader,
-    _warn_turns_not_extending,
     build_env,
     build_prompt,
     closeness_reward,
@@ -23,8 +23,6 @@ from tinker_cookbook.recipes.rl_numerics_check.env import (
     sample_problem,
     split_pages,
 )
-from tinker_cookbook.renderers import get_renderer
-from tinker_cookbook.renderers.base import Message, ToolCall
 from tinker_cookbook.tokenizer_utils import get_tokenizer
 
 _FILLER = (
@@ -265,27 +263,35 @@ def test_pages_past_the_end_return_text_and_are_tracked() -> None:
     assert reward == pytest.approx(closeness_reward(wrong_answer, problem.true_count, 1.0))
 
 
+_THINK = "I need the next page.\n</think>\n\n"
+
+
+def _read_page_call(page: int, *, compact: bool = False) -> str:
+    # A full render would rewrite a compact call with the template's newlines; the bridge
+    # continues the sampled tokens instead.
+    value = f"{page}" if compact else f"\n{page}\n"
+    return (
+        f"<tool_call>\n<function=read_page>\n<parameter=page>{value}</parameter>\n"
+        "</function>\n</tool_call><|im_end|>"
+    )
+
+
 @pytest.mark.parametrize(
-    ("renderer_name", "sampled_prefix", "expected_rate"),
+    "tool_turn",
     [
-        ("qwen3_5_disable_thinking", "", 1.0),
-        ("qwen3_5_preserve_thinking", "I need page 1.\n</think>\n\n", 1.0),
-        ("qwen3_5", "I need page 1.\n</think>\n\n", 0.0),
+        _THINK + _read_page_call(1),
+        _THINK + _read_page_call(1, compact=True),
+        _THINK + "Reading page 1.\n\n" + _read_page_call(1),
     ],
+    ids=["template_format", "compact_call", "text_before_call"],
 )
-def test_extension_rate_reflects_whether_turns_merge(
-    renderer_name: str, sampled_prefix: str, expected_rate: float
-) -> None:
+def test_bridged_turns_extend_the_sampled_tokens(tool_turn: str) -> None:
     tokenizer = get_tokenizer("Qwen/Qwen3.6-35B-A3B")
-    renderer = get_renderer(renderer_name, tokenizer)
+    renderer = renderers.Qwen36()
     task = _task()
     problem = sample_problem(random.Random(6), CORPUS, task)
     env = build_env(problem, renderer, task, max_trajectory_tokens=None, max_generation_tokens=None)
-    tool_turn = (
-        f"{sampled_prefix}Reading page 1.\n\n<tool_call>\n<function=read_page>\n"
-        "<parameter=page>\n1\n</parameter>\n</function>\n</tool_call><|im_end|>"
-    )
-    answer_turn = f"{sampled_prefix}Answer: {problem.true_count}<|im_end|>"
+    answer_turn = f"{_THINK}Answer: {problem.true_count}<|im_end|>"
 
     async def run() -> dict[str, float | int]:
         await env.initial_observation()
@@ -295,31 +301,4 @@ def test_extension_rate_reflects_whether_turns_merge(
         assert result.episode_done
         return result.metrics
 
-    assert asyncio.run(run())["extension_rate"] == expected_rate
-
-
-@pytest.mark.parametrize(("tool_turns", "warns"), [(4, False), (5, True)])
-def test_warns_only_when_most_turns_of_a_long_episode_fail_to_extend(
-    tool_turns: int, warns: bool, caplog: pytest.LogCaptureFixture
-) -> None:
-    tokenizer = get_tokenizer("Qwen/Qwen3.6-35B-A3B")
-    renderer = get_renderer("qwen3_5", tokenizer)
-    task = _task(num_pages_min=5, num_pages_max=5)
-    problem = sample_problem(random.Random(7), CORPUS, task)
-    env = build_env(problem, renderer, task, max_trajectory_tokens=None, max_generation_tokens=None)
-    think = "I need the next page.\n</think>\n\n"
-
-    async def run() -> None:
-        await env.initial_observation()
-        for page in range(1, tool_turns + 1):
-            turn = (
-                f"{think}<tool_call>\n<function=read_page>\n<parameter=page>\n{page}\n"
-                "</parameter>\n</function>\n</tool_call><|im_end|>"
-            )
-            await env.step(tokenizer.encode(turn, add_special_tokens=False))
-        await env.step(tokenizer.encode(f"{think}Answer: 1<|im_end|>", add_special_tokens=False))
-
-    _warn_turns_not_extending.cache_clear()
-    with caplog.at_level(logging.WARNING):
-        asyncio.run(run())
-    assert ("did not extend" in caplog.text) == warns
+    assert asyncio.run(run())["extension_rate"] == 1.0

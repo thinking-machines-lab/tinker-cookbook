@@ -18,40 +18,31 @@ import io
 import json
 import wave
 from collections.abc import Sequence
-from importlib import import_module
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import Any, Literal, cast
 from urllib.parse import urlparse
 
 from PIL import Image
+from tml_renderers import chat as tml_chat
 
 from tinker_cookbook.audio_processing_utils import audio_part_to_input_audio
 from tinker_cookbook.image_processing_utils import image_to_data_uri
-from tinker_cookbook.renderers.base import (
+from tinker_cookbook.messages import (
     AudioPart,
     ContentPart,
     Message,
     ToolCall,
+    ToolSpec,
     TrainOnWhat,
 )
 from tinker_cookbook.third_party.openai_compat import (
     _declared_tools,
+    tool_specs_to_openai_tools,
 )
-from tinker_cookbook.tokenizer_utils import ensure_tml_renderers_importable
-
-if TYPE_CHECKING:
-    # tml_renderers is imported lazily at runtime; import it here for annotations only.
-    from tml_renderers import chat as tml_chat  # pyright: ignore[reportMissingImports]
 
 _AUDIO_MIME = {"wav": "audio/wav", "mp3": "audio/mpeg", "flac": "audio/flac"}
 
 
-def _chat() -> Any:
-    ensure_tml_renderers_importable()
-    return import_module("tml_renderers.chat")
-
-
 def _tool_declare(message: Message) -> tml_chat.ToolDeclareJson:
-    chat = _chat()
     specs = []
     for tool in _declared_tools(message):
         function = tool["function"]
@@ -60,27 +51,38 @@ def _tool_declare(message: Message) -> tml_chat.ToolDeclareJson:
             raise ValueError("a declared tool's parameters must be a dict")
         type_name, description = tool.get("type"), function.get("description")
         specs.append(
-            chat.ToolSpecJson(
+            tml_chat.ToolSpecJson(
                 type_name if isinstance(type_name, str) else "function",
                 function["name"],
                 description if isinstance(description, str) else "",
                 parameters,
             )
         )
-    return chat.ToolDeclareJson(specs)
+    return tml_chat.ToolDeclareJson(specs)
+
+
+def conversation_prefix_with_tools(tools: list[ToolSpec], system_prompt: str = "") -> list[Message]:
+    """Declare ``tools`` for the renderer, followed by an optional system prompt.
+
+    The renderer writes the declaration in the model's own format (HF ``tools=``).
+    """
+    declaration = json.dumps(tool_specs_to_openai_tools(tools))
+    prefix: list[Message] = [{"role": "tool_declare", "content": declaration}]
+    if system_prompt:
+        prefix.append({"role": "system", "content": system_prompt})
+    return prefix
 
 
 def _image(url: str, image_url: dict[str, Any]) -> tml_chat.ImagePointer:
     # tml-renderers reads the size and format of a data URI from its bytes; any other URL
     # must give them.
-    chat = _chat()
-    formats = {"png": chat.ImageFormat.Png, "jpeg": chat.ImageFormat.Jpeg}
-    formats["webp"] = chat.ImageFormat.Webp
+    formats = {"png": tml_chat.ImageFormat.Png, "jpeg": tml_chat.ImageFormat.Jpeg}
+    formats["webp"] = tml_chat.ImageFormat.Webp
     header, _, payload = url.partition(",")
     if url.startswith("data:") and "base64" in header.lower().split(";")[1:]:
         with Image.open(io.BytesIO(base64.b64decode(payload))) as image:
             width, height = image.size
-            image_format = formats.get((image.format or "").lower(), chat.ImageFormat.Png)
+            image_format = formats.get((image.format or "").lower(), tml_chat.ImageFormat.Png)
     elif "width" in image_url and "height" in image_url:
         width, height = image_url["width"], image_url["height"]
         image_format = formats[str(image_url.get("format", "png")).lower()]
@@ -88,11 +90,10 @@ def _image(url: str, image_url: dict[str, Any]) -> tml_chat.ImagePointer:
         raise ValueError(f"image {url[:64]!r} must be a base64 data URI or give width and height")
     if width <= 0 or height <= 0:
         raise ValueError(f"image {url[:64]!r} has size {width}x{height}")
-    return chat.ImagePointer(url, image_format, width, height)
+    return tml_chat.ImagePointer(url, image_format, width, height)
 
 
 def _audio(input_audio: dict[str, Any]) -> tml_chat.AudioPointer:
-    chat = _chat()
     data, audio_format = input_audio["data"], input_audio["format"].lower()
     if audio_format not in _AUDIO_MIME:
         raise ValueError(f"unsupported audio format {audio_format!r}")
@@ -110,11 +111,11 @@ def _audio(input_audio: dict[str, Any]) -> tml_chat.AudioPointer:
     if sample_rate == 0:
         raise ValueError(f"{audio_format} audio has sample_rate 0")
     formats = {
-        "wav": chat.AudioFormat.Wav,
-        "mp3": chat.AudioFormat.Mp3,
-        "flac": chat.AudioFormat.Flac,
+        "wav": tml_chat.AudioFormat.Wav,
+        "mp3": tml_chat.AudioFormat.Mp3,
+        "flac": tml_chat.AudioFormat.Flac,
     }
-    return chat.AudioPointer(
+    return tml_chat.AudioPointer(
         f"data:{_AUDIO_MIME[audio_format]};base64,{data}",
         formats[audio_format],
         num_frames,
@@ -128,26 +129,24 @@ def _is_remote(source: object) -> bool:
 
 def _remote_audio(part: AudioPart) -> tml_chat.AudioPointer:
     # The renderer decides whether it can load the location; the converter keeps it.
-    chat = _chat()
     if "format" not in part or "num_frames" not in part or "sample_rate" not in part:
         raise ValueError("an AudioPart with a URL must give format, num_frames, and sample_rate")
     formats = {
-        "wav": chat.AudioFormat.Wav,
-        "mp3": chat.AudioFormat.Mp3,
-        "flac": chat.AudioFormat.Flac,
+        "wav": tml_chat.AudioFormat.Wav,
+        "mp3": tml_chat.AudioFormat.Mp3,
+        "flac": tml_chat.AudioFormat.Flac,
     }
-    return chat.AudioPointer(
+    return tml_chat.AudioPointer(
         cast(str, part["audio"]), formats[part["format"]], part["num_frames"], part["sample_rate"]
     )
 
 
 def _content(part: dict[str, Any]) -> Any:
-    chat = _chat()
     match part["type"]:
         case "text":
-            return chat.Text(part["text"])
+            return tml_chat.Text(part["text"])
         case "thinking":
-            return chat.Thinking(part["thinking"])
+            return tml_chat.Thinking(part["thinking"])
         case "image":
             return _image(image_to_data_uri(part["image"]), {})
         case "audio":
@@ -155,8 +154,8 @@ def _content(part: dict[str, Any]) -> Any:
                 return _remote_audio(cast(AudioPart, part))
             return _audio(audio_part_to_input_audio(cast(AudioPart, part)))
         case "tool_error":
-            return chat.ToolError(part["text"])
-        # OpenAI parts, which tml_v0 accepted through the wheel's reader.
+            return tml_chat.ToolError(part["text"])
+        # Accept OpenAI-style parts, as tml_renderers.chat.MessageList.from_oss_messages does.
         case "image_url":
             image_url = part["image_url"]
             if isinstance(image_url, str):
@@ -168,7 +167,6 @@ def _content(part: dict[str, Any]) -> Any:
 
 
 def _invoke_tool(call: ToolCall | dict[str, Any]) -> tml_chat.InvokeTool:
-    chat = _chat()
     if not isinstance(call, ToolCall):
         # A dict may omit arguments or give them as an object, as tml-renderers accepts.
         function = dict(call["function"])
@@ -181,26 +179,25 @@ def _invoke_tool(call: ToolCall | dict[str, Any]) -> tml_chat.InvokeTool:
     if not isinstance(arguments, dict):
         raise ValueError("tool call arguments must decode to a JSON object")
     # Each argument value is its own JSON text, in json.dumps's default spacing.
-    args = [chat.ToolArg(name, json.dumps(value)) for name, value in arguments.items()]
-    return chat.InvokeTool(
-        chat.StructuredToolCall(call.function.name, args=args, tool_call_id=call.id)
+    args = [tml_chat.ToolArg(name, json.dumps(value)) for name, value in arguments.items()]
+    return tml_chat.InvokeTool(
+        tml_chat.StructuredToolCall(call.function.name, args=args, tool_call_id=call.id)
     )
 
 
 def _tml_renderers_openai_message(message: Message) -> tml_chat.OpenAIMessage:
     """One tinker-cookbook Message as one ``tml_renderers.chat.OpenAIMessage``."""
-    chat = _chat()
     role = message["role"]
     if role == "tool_declare":
-        return chat.OpenAIMessage(
-            author=chat.Author(chat.AuthorKind.System, "tool_declare"),
+        return tml_chat.OpenAIMessage(
+            author=tml_chat.Author(tml_chat.AuthorKind.System, "tool_declare"),
             content=[_tool_declare(message)],
         )
     kinds = {
-        "user": chat.AuthorKind.User,
-        "assistant": chat.AuthorKind.Model,
-        "system": chat.AuthorKind.System,
-        "tool": chat.AuthorKind.Tool,
+        "user": tml_chat.AuthorKind.User,
+        "assistant": tml_chat.AuthorKind.Model,
+        "system": tml_chat.AuthorKind.System,
+        "tool": tml_chat.AuthorKind.Tool,
     }
     if role not in kinds:
         raise ValueError(f"unsupported role: {role!r}")
@@ -212,14 +209,14 @@ def _tml_renderers_openai_message(message: Message) -> tml_chat.OpenAIMessage:
     )
     if role != "assistant" and any(part["type"] == "thinking" for part in parts):
         raise ValueError(f"a {role} message has a `thinking` part; only an assistant turn reasons")
-    items = [_content(part) for part in parts] or [chat.Text("")]
+    items = [_content(part) for part in parts] or [tml_chat.Text("")]
     calls = [_invoke_tool(call) for call in message.get("tool_calls", [])]
     if calls:
         # A tool-call turn has no empty text part.
-        items = [item for item in items if not (isinstance(item, chat.Text) and not item.text)]
+        items = [item for item in items if not (isinstance(item, tml_chat.Text) and not item.text)]
     tool_name = message.get("name") if role == "tool" else None
-    return chat.OpenAIMessage(
-        author=chat.Author(kinds[role], tool_name),
+    return tml_chat.OpenAIMessage(
+        author=tml_chat.Author(kinds[role], tool_name),
         content=items + calls,
         tool_call_id=message.get("tool_call_id"),
         tool_name=tool_name,
@@ -237,33 +234,46 @@ def tinker_messages_to_message_list(messages: Sequence[Message]) -> tml_chat.Mes
     assistant message, or a ``tool_declare`` message that does not hold a JSON list of OpenAI
     tools.
     """
-    chat = _chat()
-    return chat.MessageList.from_messages(
+    return tml_chat.MessageList.from_messages(
         [_tml_renderers_openai_message(message) for message in messages]
     )
 
 
 def _trained_assistant_indices(messages: Sequence[Message], train_on_what: TrainOnWhat) -> set[int]:
     assistant_indices = {i for i, message in enumerate(messages) if message["role"] == "assistant"}
-    if train_on_what == TrainOnWhat.ALL_ASSISTANT_MESSAGES:
-        return assistant_indices
-    if train_on_what == TrainOnWhat.LAST_ASSISTANT_MESSAGE:
-        return {max(assistant_indices)} if assistant_indices else set()
-    if train_on_what == TrainOnWhat.LAST_ASSISTANT_TURN:
-        # The turn ends at the last assistant message, so a trailing user message does not hide it.
-        if not assistant_indices:
-            return set()
-        last = max(assistant_indices)
-        turn_start = max((i for i in range(last) if messages[i]["role"] == "user"), default=-1) + 1
-        return {i for i in assistant_indices if i >= turn_start}
-    if train_on_what == TrainOnWhat.CUSTOMIZED:
-        return {i for i in assistant_indices if messages[i].get("trainable", True)}
-    raise NotImplementedError(
-        f"tml-renderers SFT supports {TrainOnWhat.ALL_ASSISTANT_MESSAGES.value}, "
-        f"{TrainOnWhat.LAST_ASSISTANT_MESSAGE.value}, {TrainOnWhat.LAST_ASSISTANT_TURN.value}, "
-        f"and {TrainOnWhat.CUSTOMIZED.value}; "
-        f"got {train_on_what.value!r}"
-    )
+    match train_on_what:
+        case TrainOnWhat.ALL_ASSISTANT_MESSAGES:
+            return assistant_indices
+        case TrainOnWhat.LAST_ASSISTANT_MESSAGE:
+            return {max(assistant_indices)} if assistant_indices else set()
+        case TrainOnWhat.LAST_ASSISTANT_TURN:
+            # The turn ends at the last assistant message, so a trailing user message does not hide it.
+            if not assistant_indices:
+                return set()
+            last = max(assistant_indices)
+            turn_start = (
+                max((i for i in range(last) if messages[i]["role"] == "user"), default=-1) + 1
+            )
+            return {i for i in assistant_indices if i >= turn_start}
+        case TrainOnWhat.CUSTOMIZED:
+            for i, message in enumerate(messages):
+                if message["role"] != "assistant" and message.get("trainable"):
+                    raise ValueError(
+                        f"message {i} has role {message['role']!r} and trainable=True; "
+                        "tml-renderers trains only assistant messages"
+                    )
+            for i in assistant_indices:
+                if "trainable" not in messages[i]:
+                    raise ValueError(
+                        f"message {i} is an assistant message without trainable; "
+                        "CUSTOMIZED needs it on every assistant message"
+                    )
+            return {i for i in assistant_indices if messages[i].get("trainable")}
+        case _:
+            raise ValueError(
+                f"train_on_what={train_on_what!r} is not supported. Use LAST_ASSISTANT_MESSAGE, "
+                "LAST_ASSISTANT_TURN, ALL_ASSISTANT_MESSAGES or CUSTOMIZED."
+            )
 
 
 def tinker_messages_to_sft_message_list(
@@ -273,13 +283,13 @@ def tinker_messages_to_sft_message_list(
 
     tml-renderers trains every model Message unless its weight is 0. So each assistant turn
     that ``train_on_what`` does not select gets weight 0 on its model Messages. Under
-    ``CUSTOMIZED``, an assistant message without ``trainable`` is trained.
+    ``CUSTOMIZED``, every assistant message must set ``trainable``, and a trainable message of
+    another role raises.
     """
-    chat = _chat()
     trained = _trained_assistant_indices(messages, train_on_what)
     assistant = {i for i, message in enumerate(messages) if message["role"] == "assistant"}
     untrained = assistant - trained
-    zero = chat.TrainingMetadata(0.0, False)
+    zero = tml_chat.TrainingMetadata(0.0, False)
     parts: list[tml_chat.Message] = []
     for part in tinker_messages_to_message_list(messages).messages:
         # The turn id of a part is the index of its Message.
@@ -290,22 +300,21 @@ def tinker_messages_to_sft_message_list(
         if product.turn_id in untrained:
             part = part.copy(message_metadata=metadata.copy(training_metadata=zero))
         parts.append(part)
-    return chat.MessageList(parts)
+    return tml_chat.MessageList(parts)
 
 
 def _tinker_part(content: Any) -> ContentPart:
-    chat = _chat()
-    if isinstance(content, chat.Text | chat.ToolError):
+    if isinstance(content, tml_chat.Text | tml_chat.ToolError):
         return {"type": "text", "text": content.text}
-    if isinstance(content, chat.Thinking):
+    if isinstance(content, tml_chat.Thinking):
         return {"type": "thinking", "thinking": content.text}
-    if isinstance(content, chat.ImagePointer):
+    if isinstance(content, tml_chat.ImagePointer):
         return {"type": "image", "image": content.location}
-    if isinstance(content, chat.AudioPointer):
+    if isinstance(content, tml_chat.AudioPointer):
         formats: dict[Any, Literal["wav", "mp3", "flac"]] = {
-            chat.AudioFormat.Wav: "wav",
-            chat.AudioFormat.Mp3: "mp3",
-            chat.AudioFormat.Flac: "flac",
+            tml_chat.AudioFormat.Wav: "wav",
+            tml_chat.AudioFormat.Mp3: "mp3",
+            tml_chat.AudioFormat.Flac: "flac",
         }
         audio_format = formats[content.format]
         part: AudioPart = {"type": "audio", "audio": content.location, "format": audio_format}
@@ -329,9 +338,8 @@ def _tool_call(invoke: tml_chat.InvokeTool) -> ToolCall:
 
 
 def _tinker_message(turn: tml_chat.OpenAIMessage) -> Message:
-    chat = _chat()
     match turn.content:
-        case [chat.ToolDeclareJson() as declare]:
+        case [tml_chat.ToolDeclareJson() as declare]:
             tools = [
                 {
                     "type": s.type_name,
@@ -345,17 +353,17 @@ def _tinker_message(turn: tml_chat.OpenAIMessage) -> Message:
             ]
             return Message(role="tool_declare", content=json.dumps(tools, separators=(",", ":")))
     roles = {
-        chat.AuthorKind.User: "user",
-        chat.AuthorKind.Model: "assistant",
-        chat.AuthorKind.System: "system",
-        chat.AuthorKind.Tool: "tool",
+        tml_chat.AuthorKind.User: "user",
+        tml_chat.AuthorKind.Model: "assistant",
+        tml_chat.AuthorKind.System: "system",
+        tml_chat.AuthorKind.Tool: "tool",
     }
     calls = [
         _tool_call(cast("tml_chat.InvokeTool", c))
         for c in turn.content
-        if isinstance(c, chat.InvokeTool)
+        if isinstance(c, tml_chat.InvokeTool)
     ]
-    parts = [_tinker_part(c) for c in turn.content if not isinstance(c, chat.InvokeTool)]
+    parts = [_tinker_part(c) for c in turn.content if not isinstance(c, tml_chat.InvokeTool)]
     message = Message(
         role=roles[turn.author.kind],
         content=parts[0]["text"] if len(parts) == 1 and parts[0]["type"] == "text" else parts,
@@ -381,5 +389,6 @@ def message_list_to_tinker_messages(messages: tml_chat.MessageList) -> list[Mess
 
     Raises ValueError for a text tool call or content with no tinker-cookbook part.
     """
-    chat = _chat()
-    return [_tinker_message(turn) for turn in chat.OpenAIMessage.from_messages(messages.messages)]
+    return [
+        _tinker_message(turn) for turn in tml_chat.OpenAIMessage.from_messages(messages.messages)
+    ]

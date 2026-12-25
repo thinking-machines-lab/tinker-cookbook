@@ -74,7 +74,7 @@ export TINKER_API_KEY=<your-key>
 ```bash
 # SDFT on tool-use (top-K distillation, K=20)
 python -m tinker_cookbook.recipes.sdft.train \
-    model_name=Qwen/Qwen3.5-35B-A3B \
+    model_name=Qwen/Qwen3.6-35B-A3B \
     dataset=toolalpaca \
     toolalpaca_data_path=Self-Distillation/data/tooluse_data/train_data \
     groups_per_batch=128 \
@@ -89,7 +89,8 @@ The key experiment: train sequentially on two tasks and measure retention.
 
 ```bash
 python -m tinker_cookbook.recipes.sdft.run_continual_learning \
-    model_name=Qwen/Qwen3.5-35B-A3B \
+    model_name=Qwen/Qwen3.6-35B-A3B \
+    renderer=tml_renderers.renderers:Qwen36 \
     data_dir=Self-Distillation/data \
     methods=sft,sdft_topk \
     learning_rates=5e-4 \
@@ -103,7 +104,7 @@ python -m tinker_cookbook.recipes.sdft.run_continual_learning \
 
 ```bash
 python -m tinker_cookbook.recipes.sdft.train \
-    model_name=Qwen/Qwen3.5-35B-A3B \
+    model_name=Qwen/Qwen3.6-35B-A3B \
     dataset=sciknoweval \
     groups_per_batch=4 \
     max_tokens=256 \
@@ -126,6 +127,8 @@ python -m tinker_cookbook.recipes.sdft.train \
 | `teacher_sync_every` | `None` | Optional periodic teacher weight sync |
 
 ## Results
+
+> **Note:** these results come from `Qwen/Qwen3.5-35B-A3B`, which Tinker no longer serves.
 
 ### Continual Learning: `Qwen/Qwen3.5-35B-A3B` (Tinker, LoRA 64)
 

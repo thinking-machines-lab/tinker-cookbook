@@ -10,9 +10,9 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 import chz
+from tml_renderers.renderer import Renderer
 
-from tinker_cookbook import renderers
-from tinker_cookbook.renderers import get_text_content
+from tinker_cookbook.messages import Message, get_text_content
 from tinker_cookbook.rl.message_env import EnvFromMessageEnv, MessageEnv, MessageStepResult
 from tinker_cookbook.rl.metric_util import RLTestSetEvaluator
 from tinker_cookbook.rl.rollout_logging import RolloutSummaryExportConfig
@@ -26,7 +26,6 @@ from tinker_cookbook.rl.types import (
     TrajectoryGroup,
 )
 from tinker_cookbook.stores.training_store import TrainingRunStore
-from tinker_cookbook.tokenizer_utils import get_tokenizer
 
 from .data import (
     DEFAULT_CACHE_DIR,
@@ -128,10 +127,10 @@ class ForecastEnv(MessageEnv):
         self.example = example
         self.example_id = f"{example.submission_id}:{example.market}"
 
-    async def initial_observation(self) -> list[renderers.Message]:
+    async def initial_observation(self) -> list[Message]:
         return [{"role": "user", "content": render_prompt(self.example)}]
 
-    async def step(self, message: renderers.Message) -> MessageStepResult:
+    async def step(self, message: Message) -> MessageStepResult:
         probability = parse_forecast(get_text_content(message))
         scores = _score(probability, self.example.outcome)
         return MessageStepResult(
@@ -152,7 +151,7 @@ class ForecastGroupBuilder(EnvGroupBuilder):
     """Create one policy-gradient group from repeated forecasts of one market."""
 
     example: ForecastExample
-    renderer: renderers.Renderer
+    renderer: Renderer
     group_size: int
 
     async def make_envs(self) -> Sequence[Env]:
@@ -279,7 +278,7 @@ class ForecastRLDataset(RLDataset):
         *,
         batch_size: int,
         group_size: int,
-        renderer: renderers.Renderer,
+        renderer: Renderer,
         epochs: int = 1,
     ):
         if batch_size <= 0 or group_size <= 0 or epochs <= 0:
@@ -312,8 +311,7 @@ class ForecastRLDataset(RLDataset):
 class ProphetArenaRLDatasetBuilder(RLDatasetBuilder):
     """Serializable config that downloads, splits, and renders Prophet Arena."""
 
-    model_name_for_tokenizer: str
-    renderer_name: str
+    renderer: Renderer
     groups_per_batch: int
     group_size: int
     validation_group_size: int = 8
@@ -330,6 +328,9 @@ class ProphetArenaRLDatasetBuilder(RLDatasetBuilder):
     # training data only and builds the validation dataset separately.
     include_validation: bool = True
 
+    def get_renderer(self) -> Renderer | None:
+        return self.renderer
+
     async def __call__(self) -> tuple[ForecastRLDataset, ForecastRLDataset | None]:
         csv_path = (
             fetch_prophet_arena(self.dataset_revision, self.data_cache_dir)
@@ -343,8 +344,6 @@ class ProphetArenaRLDatasetBuilder(RLDatasetBuilder):
             max_validation_questions=self.max_validation_questions,
             seed=self.seed,
         )
-        tokenizer = get_tokenizer(self.model_name_for_tokenizer)
-        renderer = renderers.get_renderer(self.renderer_name, tokenizer=tokenizer)
         logger.info(
             "Prophet Arena split: %d train, %d validation, %d crossing events excluded",
             len(split.train),
@@ -356,14 +355,14 @@ class ProphetArenaRLDatasetBuilder(RLDatasetBuilder):
                 split.train,
                 batch_size=self.groups_per_batch,
                 group_size=self.group_size,
-                renderer=renderer,
+                renderer=self.renderer,
                 epochs=self.train_epochs,
             ),
             ForecastRLDataset(
                 split.validation,
                 batch_size=self.groups_per_batch,
                 group_size=self.validation_group_size,
-                renderer=renderer,
+                renderer=self.renderer,
             )
             if self.include_validation
             else None,

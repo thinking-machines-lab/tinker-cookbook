@@ -28,9 +28,11 @@ from typing import TYPE_CHECKING
 
 import chz
 import tinker
+from tml_renderers import renderers
+from tml_renderers.renderer import Renderer
 
-from tinker_cookbook import cli_utils, model_info
-from tinker_cookbook.recipes.audio.data import audio_renderer
+from tinker_cookbook import cli_utils
+from tinker_cookbook.recipes.audio.data import audio_renderer, sft_datum
 from tinker_cookbook.recipes.audio.emotion.env import (
     DEFAULT_DATA_DIR,
     Clip,
@@ -38,9 +40,7 @@ from tinker_cookbook.recipes.audio.emotion.env import (
     prompt_messages,
 )
 from tinker_cookbook.recipes.audio.emotion.evaluate import ExpressoEvaluatorBuilder
-from tinker_cookbook.renderers.tml_v0 import TmlV0Renderer
 from tinker_cookbook.supervised import train
-from tinker_cookbook.supervised.common import datum_from_model_input_weights
 from tinker_cookbook.supervised.types import SupervisedDataset, SupervisedDatasetBuilder
 from tinker_cookbook.utils.lr_scheduling import LRSchedule
 from tinker_cookbook.utils.session_naming import default_cookbook_session_name
@@ -66,9 +66,8 @@ def sft_messages(clip: Clip) -> list[chat.Message]:
     ]
 
 
-def _clip_datum(renderer: TmlV0Renderer, clip: Clip, max_length: int) -> tinker.Datum:
-    model_input, weights = renderer.build_supervised_example(sft_messages(clip))
-    return datum_from_model_input_weights(model_input, weights, max_length=max_length)
+def _clip_datum(renderer: renderers.Inkling, clip: Clip, max_length: int) -> tinker.Datum:
+    return sft_datum(renderer, sft_messages(clip), max_length)
 
 
 class ExpressoSFTDataset(SupervisedDataset):
@@ -92,7 +91,7 @@ class ExpressoSFTDataset(SupervisedDataset):
 
 @chz.chz
 class ExpressoSFTDatasetBuilder(SupervisedDatasetBuilder):
-    model_name: str
+    renderer: renderers.Inkling
     data_dir: str
     batch_size: int
     n_train: int | None  # first n of the shuffled sft_train split (None = all)
@@ -100,17 +99,19 @@ class ExpressoSFTDatasetBuilder(SupervisedDatasetBuilder):
     max_length: int
     seed: int
 
+    def get_renderer(self) -> Renderer | None:
+        return self.renderer
+
     def __call__(self) -> tuple[SupervisedDataset, SupervisedDataset | None]:
-        renderer = audio_renderer(self.model_name)
         train_clips = load_clips(self.data_dir, "sft_train", self.n_train, self.seed)
         train_ds = ExpressoSFTDataset(
-            [_clip_datum(renderer, c, self.max_length) for c in train_clips], self.batch_size
+            [_clip_datum(self.renderer, c, self.max_length) for c in train_clips], self.batch_size
         )
         if self.n_eval == 0:
             return train_ds, None
         eval_clips = load_clips(self.data_dir, "dev", self.n_eval, self.seed)
         eval_ds = ExpressoSFTDataset(
-            [_clip_datum(renderer, c, self.max_length) for c in eval_clips], self.batch_size
+            [_clip_datum(self.renderer, c, self.max_length) for c in eval_clips], self.batch_size
         )
         return train_ds, eval_ds
 
@@ -158,9 +159,10 @@ class Config:
 def cli_main(cfg: Config) -> None:
     # check_log_dir may prompt via input(); run it before entering asyncio.
     cli_utils.check_log_dir(cfg.log_path, behavior_if_exists=cfg.behavior_if_log_dir_exists)
+    renderer = audio_renderer(cfg.model_name)
 
     dataset_builder = ExpressoSFTDatasetBuilder(
-        model_name=cfg.model_name,
+        renderer=renderer,
         data_dir=cfg.data_dir,
         batch_size=cfg.batch_size,
         n_train=cfg.n_train,
@@ -169,7 +171,7 @@ def cli_main(cfg: Config) -> None:
         seed=cfg.seed,
     )
     evaluator_builder = ExpressoEvaluatorBuilder(
-        model_name=cfg.model_name,
+        renderer=renderer,
         log_path=cfg.log_path,
         data_dir=cfg.data_dir,
         split="dev",
@@ -182,7 +184,6 @@ def cli_main(cfg: Config) -> None:
         log_path=cfg.log_path,
         model_name=cfg.model_name,
         recipe_name="recipe_audio_emotion_sl",
-        renderer_name=model_info.get_recommended_renderer_name(cfg.model_name),
         dataset_builder=dataset_builder,
         evaluator_builders=[evaluator_builder] if cfg.eval_every and cfg.n_eval != 0 else [],
         learning_rate=cfg.learning_rate,

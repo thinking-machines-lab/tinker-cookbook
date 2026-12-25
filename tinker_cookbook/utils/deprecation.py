@@ -197,7 +197,7 @@ def deprecated(
 
 def make_deprecated_module_getattr(
     module_name: str,
-    attrs: dict[str, tuple[str, str | None]],
+    attrs: dict[str, tuple[str, str | None] | tuple[str, str | None, str]],
 ) -> Callable[[str], Any]:
     """Create a ``__getattr__`` function for deprecating module-level attributes.
 
@@ -209,7 +209,9 @@ def make_deprecated_module_getattr(
         module_name: ``__name__`` of the module defining ``__getattr__``.
         attrs: Mapping of ``{old_name: (dotted_path_to_new, removal_version)}``.
             *dotted_path_to_new* is ``"package.module.NewName"`` and will be
-            imported and returned.  *removal_version* may be ``None``.
+            imported and returned.  *removal_version* may be ``None``.  An
+            optional third element is the warning's guidance; without it the
+            warning says "Use <dotted_path_to_new> instead."
 
     Returns:
         A ``__getattr__`` function.
@@ -227,7 +229,7 @@ def make_deprecated_module_getattr(
         if name not in attrs:
             raise AttributeError(f"module {module_name!r} has no attribute {name!r}")
 
-        new_path, removal_version = attrs[name]
+        new_path, removal_version, *guidance = attrs[name]
 
         module_path, _, attr_name = new_path.rpartition(".")
         if not module_path:
@@ -242,8 +244,9 @@ def make_deprecated_module_getattr(
         warn_deprecated(
             f"{module_name}.{name}",
             removal_version=removal_version,
-            message=f"Use {new_path} instead.",
-            stacklevel=2,
+            message=guidance[0] if guidance else f"Use {new_path} instead.",
+            # Point at the code that reads the attribute, not at this function.
+            stacklevel=3,
         )
         return replacement
 

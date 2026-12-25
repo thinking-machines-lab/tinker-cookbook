@@ -21,12 +21,12 @@ from tinker_cookbook.renderers import (
     TrainOnWhat,
     get_renderer,
 )
+from tinker_cookbook.renderers._legacy import get_tokenizer
 from tinker_cookbook.renderers.qwen3_8 import (
     REASONING_EFFORT_INSTRUCTIONS,
     Qwen3_8Renderer,
 )
 from tinker_cookbook.renderers.testing_utils import extract_token_ids
-from tinker_cookbook.tokenizer_utils import get_tokenizer
 
 MODEL_NAME = "Qwen/Qwen3.8-27B"
 

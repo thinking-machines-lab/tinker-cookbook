@@ -14,9 +14,10 @@ from typing import Literal
 import chz
 import tinker
 from datasets import load_dataset
+from tml_renderers.renderer import Renderer
 
-from tinker_cookbook import renderers
 from tinker_cookbook.exceptions import ConfigurationError, DataError
+from tinker_cookbook.messages import Message
 from tinker_cookbook.rl.problem_env import ProblemEnv, ProblemGroupBuilder, logger
 from tinker_cookbook.rl.types import (
     Action,
@@ -89,8 +90,8 @@ class PromptOnlyEnv(ProblemEnv):
     def __init__(
         self,
         prompt: str,
-        renderer: renderers.Renderer,
-        convo_prefix: list[renderers.Message] | None = None,
+        renderer: Renderer,
+        convo_prefix: list[Message] | None = None,
     ):
         # Set format_coef to 0 since we don't care about format
         super().__init__(renderer, convo_prefix, format_coef=0.0)
@@ -130,10 +131,10 @@ class PromptOnlyDataset(RLDataset):
         prompts: list[str],
         batch_size: int,
         group_size: int,
-        renderer: renderers.Renderer,
+        renderer: Renderer,
         tokenizer,
         max_prompt_tokens: int | None = None,
-        convo_prefix: list[renderers.Message] | None = None,
+        convo_prefix: list[Message] | None = None,
         dataset_name: str = "prompts",
     ):
         self.prompts = prompts
@@ -227,13 +228,16 @@ class PromptOnlyDatasetBuilder(RLDatasetBuilder):
     groups_per_batch: int
     group_size: int
     model_name_for_tokenizer: str
-    renderer_name: str
-    convo_prefix: list[renderers.Message] | None = None
+    renderer: Renderer
+    convo_prefix: list[Message] | None = None
     max_prompt_tokens: int | None = 1024  # Maximum tokens per prompt (None = no truncation)
+
+    def get_renderer(self) -> Renderer | None:
+        return self.renderer
 
     async def __call__(self) -> tuple[PromptOnlyDataset, PromptOnlyDataset | None]:
         tokenizer = get_tokenizer(self.model_name_for_tokenizer)
-        renderer = renderers.get_renderer(self.renderer_name, tokenizer=tokenizer)
+        renderer = self.renderer
 
         # Load prompts based on dataset name
         if self.dataset_name == "deepmath":

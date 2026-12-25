@@ -4,15 +4,15 @@ from dataclasses import replace
 
 import numpy as np
 import tinker
+from tml_renderers.renderer import Renderer
 
 from tinker_cookbook.completers import TinkerMessageCompleter
 from tinker_cookbook.eval.evaluators import SamplingClientEvaluator
+from tinker_cookbook.messages import get_text_content
 from tinker_cookbook.preference.types import (
     Comparison,
     PreferenceModel,
 )
-from tinker_cookbook.renderers import get_renderer, get_text_content
-from tinker_cookbook.tokenizer_utils import get_tokenizer
 
 
 class ComparisonEvaluator(SamplingClientEvaluator):
@@ -29,10 +29,7 @@ class ComparisonEvaluator(SamplingClientEvaluator):
         comparisons (Sequence[Comparison]): The evaluation set of comparisons.
             ``completion_A`` is treated as the reference; ``completion_B`` is
             replaced by the policy's generation.
-        renderer_name (str): Name of the chat renderer matching the policy
-            model family.
-        model_name_for_tokenizer (str): Model name used to select the
-            tokenizer.
+        renderer (Renderer): The policy's chat renderer.
         both_ways (bool): If ``True`` (default), evaluate each comparison in
             both orderings and average the scores for debiasing.
         max_tokens (int): Maximum tokens for the policy's sampled completion.
@@ -44,8 +41,7 @@ class ComparisonEvaluator(SamplingClientEvaluator):
         evaluator = ComparisonEvaluator(
             preference_model_builder=my_pm_builder,
             comparisons=test_comparisons,
-            renderer_name="qwen3_5_disable_thinking",
-            model_name_for_tokenizer="Qwen/Qwen3.5-9B",
+            renderer=renderers.Qwen35.disable_thinking(),
         )
         metrics = await evaluator(sampling_client)
         print(metrics["win_rate"])
@@ -55,8 +51,7 @@ class ComparisonEvaluator(SamplingClientEvaluator):
         self,
         preference_model_builder: Callable[[], PreferenceModel],
         comparisons: Sequence[Comparison],
-        renderer_name: str,
-        model_name_for_tokenizer: str,
+        renderer: Renderer,
         both_ways: bool = True,
         max_tokens: int = 1024,
         content_preprocessor: Callable[[str], str] | None = None,
@@ -64,7 +59,7 @@ class ComparisonEvaluator(SamplingClientEvaluator):
         self.preference_model_builder = preference_model_builder
         self.both_ways = both_ways
         self.comparisons = comparisons
-        self.renderer = get_renderer(renderer_name, get_tokenizer(model_name_for_tokenizer))
+        self.renderer = renderer
         self.max_tokens = max_tokens
         if content_preprocessor is None:
             self.content_preprocessor = lambda x: x

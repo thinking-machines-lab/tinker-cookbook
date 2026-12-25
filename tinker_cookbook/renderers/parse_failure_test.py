@@ -16,6 +16,7 @@ Covers:
 import pytest
 
 from tinker_cookbook.renderers import Message, get_renderer
+from tinker_cookbook.renderers._legacy import get_tokenizer
 from tinker_cookbook.renderers.base import (
     PARSE_FAILURE_DETAIL_MAX_CHARS,
     UNTERMINATED_TOOL_BLOCK_ERROR,
@@ -27,7 +28,6 @@ from tinker_cookbook.renderers.base import (
     detect_unterminated_tool_block,
 )
 from tinker_cookbook.renderers.testing_utils import skip_deepseek_tokenizer_bug
-from tinker_cookbook.tokenizer_utils import get_tokenizer
 
 # =============================================================================
 # classify_parse_failure matrix

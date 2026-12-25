@@ -14,7 +14,7 @@ from urllib.parse import urlparse
 
 from tinker_cookbook.audio_processing_utils import audio_part_to_input_audio
 from tinker_cookbook.image_processing_utils import image_to_data_uri
-from tinker_cookbook.renderers.base import (
+from tinker_cookbook.messages import (
     AudioPart,
     ContentPart,
     ImagePart,

@@ -10,7 +10,7 @@ import chz
 import datasets
 import tinker
 
-from tinker_cookbook.renderers import TrainOnWhat
+from tinker_cookbook.messages import TrainOnWhat
 from tinker_cookbook.supervised.data import (
     SupervisedDatasetFromHFDataset,
     conversation_to_datums,
@@ -32,7 +32,7 @@ class Tulu3Builder(ChatDatasetBuilder):
 
         # Use train_on_what from common_config if provided, otherwise default to LAST_ASSISTANT_MESSAGE
         train_on_what = (
-            TrainOnWhat(self.common_config.train_on_what)
+            self.common_config.train_on_what
             if self.common_config.train_on_what
             else TrainOnWhat.LAST_ASSISTANT_MESSAGE
         )
@@ -63,7 +63,7 @@ class NoRobotsBuilder(ChatDatasetBuilder):
 
         # Use train_on_what from common_config if provided, otherwise use default
         train_on_what = (
-            TrainOnWhat(self.common_config.train_on_what)
+            self.common_config.train_on_what
             if self.common_config.train_on_what
             else TrainOnWhat.ALL_ASSISTANT_MESSAGES
         )

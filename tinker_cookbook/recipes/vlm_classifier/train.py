@@ -16,11 +16,14 @@ from pathlib import Path
 from typing import Literal
 
 import chz
+from tml_renderers import renderers
+from tml_renderers.renderer import Renderer
 
 from tinker_cookbook import cli_utils
+from tinker_cookbook.messages import TrainOnWhat
+from tinker_cookbook.model_info import get_default_renderer
 from tinker_cookbook.recipes.vlm_classifier.data import get_dataset_builder
 from tinker_cookbook.recipes.vlm_classifier.eval import get_evaluator_builder
-from tinker_cookbook.renderers import TrainOnWhat
 from tinker_cookbook.supervised import train
 from tinker_cookbook.utils.lr_scheduling import LRSchedule
 
@@ -36,7 +39,7 @@ class ExperimentConfig:
 
     dataset: str = "caltech101"
 
-    renderer_name: str = "qwen3_5_disable_thinking"
+    renderer: Renderer | None = renderers.Qwen35.disable_thinking()
     model_name: str = "Qwen/Qwen3.5-397B-A17B"
 
     # Infrastructure parameters
@@ -103,14 +106,14 @@ def run_experiment(experiment_config: ExperimentConfig):
     experiment_name = f"{experiment_config.dataset}-{model_name}-{experiment_config.lora_rank}rank-{experiment_config.learning_rate}lr-{experiment_config.batch_size}batch{shot_suffix}-{date_and_time}"
 
     experiment_path = str(Path(experiment_config.experiment_dir) / experiment_name)
+    renderer = experiment_config.renderer or get_default_renderer(experiment_config.model_name)
     cli_utils.check_log_dir(
         experiment_path, behavior_if_exists=experiment_config.behavior_if_log_dir_exists
     )
 
     dataset_builder = get_dataset_builder(
         dataset=experiment_config.dataset,
-        model_name_for_tokenizer=experiment_config.model_name,
-        renderer_name=experiment_config.renderer_name,
+        renderer=renderer,
         num_repeats=experiment_config.num_repeats,
         batch_size=experiment_config.batch_size,
         max_length=experiment_config.max_length,
@@ -125,8 +128,7 @@ def run_experiment(experiment_config: ExperimentConfig):
         evaluator_builders = [
             get_evaluator_builder(
                 dataset=experiment_config.dataset,
-                model_name_for_tokenizer=experiment_config.model_name,
-                renderer_name=experiment_config.renderer_name,
+                renderer=renderer,
                 temperature=experiment_config.temperature,
                 max_tokens=experiment_config.max_tokens,
                 top_p=experiment_config.top_p,
@@ -139,7 +141,6 @@ def run_experiment(experiment_config: ExperimentConfig):
         log_path=experiment_path,
         model_name=experiment_config.model_name,
         recipe_name="recipe_vlm_classifier",
-        renderer_name=experiment_config.renderer_name,
         load_checkpoint_path=experiment_config.load_checkpoint_path,
         dataset_builder=dataset_builder,
         evaluator_builders=evaluator_builders,

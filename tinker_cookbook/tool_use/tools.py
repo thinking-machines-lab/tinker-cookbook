@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field, create_model
 from pydantic.fields import FieldInfo
 from pydantic_core import PydanticUndefined
 
-from tinker_cookbook.renderers.base import ContentPart, ToolCall, ToolSpec
+from tinker_cookbook.messages import ContentPart, ToolCall, ToolSpec
 from tinker_cookbook.tool_use.types import Tool, ToolInput, ToolResult
 
 

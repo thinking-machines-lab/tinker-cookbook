@@ -15,9 +15,9 @@ from tinker_cookbook.renderers import (
     TrainOnWhat,
     get_renderer,
 )
+from tinker_cookbook.renderers._legacy import get_tokenizer
 from tinker_cookbook.renderers.base import ensure_list
 from tinker_cookbook.renderers.kimi_k2 import KimiK2Renderer
-from tinker_cookbook.tokenizer_utils import get_tokenizer
 
 
 def _is_message(obj) -> TypeGuard[Message]:

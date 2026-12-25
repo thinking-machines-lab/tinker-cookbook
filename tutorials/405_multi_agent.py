@@ -39,7 +39,9 @@ def _():
     from collections.abc import Sequence
     from dataclasses import dataclass
 
-    from tinker_cookbook import renderers
+    from tml_renderers import renderers
+    from tml_renderers.renderer import Renderer
+
     from tinker_cookbook.rl.message_env import EnvFromMessageEnv, MessageEnv, MessageStepResult
     from tinker_cookbook.rl.types import (
         Env,
@@ -47,7 +49,6 @@ def _():
         Metrics,
         Trajectory,
     )
-    from tinker_cookbook.tokenizer_utils import get_tokenizer
 
     return (
         Env,
@@ -56,10 +57,10 @@ def _():
         MessageEnv,
         MessageStepResult,
         Metrics,
+        Renderer,
         Sequence,
         Trajectory,
         dataclass,
-        get_tokenizer,
         renderers,
     )
 
@@ -120,10 +121,8 @@ def _(mo):
 
 
 @app.cell
-def _(EnvFromMessageEnv, NamingGameEnv, get_tokenizer, renderers):
-    MODEL_NAME = "Qwen/Qwen3.5-4B"
-    tokenizer = get_tokenizer(MODEL_NAME)
-    renderer = renderers.get_renderer("qwen3_5_disable_thinking", tokenizer)
+def _(EnvFromMessageEnv, NamingGameEnv, renderers):
+    renderer = renderers.Qwen35.disable_thinking()
 
     # Wrap a MessageEnv into a token-level Env
     message_env = NamingGameEnv(topic="coffee shop")
@@ -160,17 +159,17 @@ def _(
     EnvGroupBuilder,
     Metrics,
     NamingGameEnv,
+    Renderer,
     Sequence,
     Trajectory,
     dataclass,
-    renderers,
 ):
     @dataclass(frozen=True)
     class NamingGameGroupBuilder(EnvGroupBuilder):
         """Build a group of naming game environments for pairwise competition."""
 
         topic: str
-        renderer: renderers.Renderer
+        renderer: Renderer
         num_envs: int = 4
 
         async def make_envs(self) -> Sequence[Env]:

@@ -13,7 +13,7 @@ Full listing of available models with types, architecture, and sizes.
 
 These models render through `tml-renderers` (a standard Cookbook dependency) and require an explicit
 thinking-effort value at sampling and training time. Use the `inkling` skill for the details.
-The exception is the base model `Inkling-2-Mini-Base`: it uses the `inkling2_role_colon` renderer and takes no thinking effort.
+The exception is the base model `Inkling-2-Mini-Base`: its default renderer is `renderers.Inkling2RoleColon()`, and it takes no thinking effort.
 
 ## Qwen family
 
@@ -22,12 +22,11 @@ The exception is the base model `Inkling-2-Mini-Base`: it uses the `inkling2_rol
 | `Qwen/Qwen4-35B-A3B` | Hybrid + Vision | MoE | Medium |
 | `Qwen/Qwen3.8-27B` | Hybrid + Vision | Dense | Medium |
 | `Qwen/Qwen3.6-35B-A3B` | Hybrid + Vision | MoE | Medium |
-| `Qwen/Qwen3.6-27B` | Hybrid + Vision | Dense | Medium |
 | `Qwen/Qwen3.5-397B-A17B` | Hybrid + Vision | MoE | Large |
 | `Qwen/Qwen3.5-9B` | Hybrid + Vision | Dense | Small |
 | `Qwen/Qwen3.5-4B` | Hybrid + Vision | Dense | Compact |
 
-Use the `_disable_thinking` renderer variant when you want direct instruction-following behavior from a hybrid Qwen model.
+For direct answers from a hybrid Qwen model, use a `disable_thinking()` preset, such as `renderers.Qwen35.disable_thinking()`.
 
 ## Nemotron family
 
@@ -36,14 +35,12 @@ Use the `_disable_thinking` renderer variant when you want direct instruction-fo
 | `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16` | Hybrid + Vision | MoE | Large |
 | `nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16` | Hybrid | MoE | Medium |
 | `nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16` | Hybrid | MoE | Large |
-| `nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16` | Hybrid | MoE | Medium |
 
 ## Other families
 
 | Model | Type | Arch | Size |
 |-------|------|------|------|
 | `openai/gpt-oss-120b` | Reasoning | MoE | Medium |
-| `deepseek-ai/DeepSeek-V3.1` | Hybrid | MoE | Large |
 | `deepseek-ai/DeepSeek-V4.1-Flash` | Hybrid | MoE | Large |
 | `deepseek-ai/DeepSeek-V4.1-Flash-1017` | Hybrid | MoE | Large |
 | `deepseek-ai/DeepSeek-V4.1-Flash-1214` | Hybrid | MoE | Large |
@@ -77,18 +74,19 @@ total, so a large-total-parameter MoE model can sit in a smaller tier.
 
 ## Renderer matching
 
-Every model needs a matching renderer. Always use automatic lookup:
+Every model needs a matching renderer. Start from the model default:
 ```python
-from tinker_cookbook import model_info
+from tinker_cookbook.model_info import get_default_renderer
 
-renderer_name = model_info.get_recommended_renderer_name(model_name)
+renderer = get_default_renderer(model_name)
 ```
 
-The mapping is maintained in `tinker_cookbook/model_info.py`. Never hardcode renderer names.
+For Inkling models, `get_default_renderer` returns `renderers.Inkling()` or `renderers.Inkling2()`. These constructors default to `effort=0.9`. For another mode, build a preset from the model's own class in `tml_renderers.renderers`, for example `renderers.Qwen35.disable_thinking()`. Nothing checks that a renderer fits the model.
 
 ## Reference
 
-- `tinker_cookbook/model_info.py` — Model metadata and renderer mapping
+- `tinker_cookbook/model_info.py` — Model metadata
+- `tinker_cookbook.model_info.get_default_renderer` — the model's default renderer
 
 ## Retired models
 

@@ -35,6 +35,7 @@ from typing import Any, cast
 
 import chz
 from tinker.types import LossFnType
+from tml_renderers.renderer import Renderer
 
 from tinker_cookbook import checkpoint_utils, cli_utils
 from tinker_cookbook.distillation import train_on_policy
@@ -69,7 +70,7 @@ class CLIConfig:
     # Student model
     model_name: str = "moonshotai/Kimi-K2.6"
     lora_rank: int = 32
-    renderer_name: str | None = None
+    renderer: Renderer | None = None
     load_checkpoint_path: str | None = None
 
     # Teacher model
@@ -127,9 +128,9 @@ class CLIConfig:
 async def cli_main(cli_config: CLIConfig, tasks: list[HarborTask]):
     """Load harbor tasks, build distillation config, and run training."""
 
-    renderer_name = await checkpoint_utils.resolve_renderer_name_from_checkpoint_or_default_async(
+    renderer = await checkpoint_utils.resolve_renderer_async(
         model_name=cli_config.model_name,
-        explicit_renderer_name=cli_config.renderer_name,
+        renderer=cli_config.renderer,
         load_checkpoint_path=cli_config.load_checkpoint_path,
         base_url=cli_config.base_url,
     )
@@ -154,8 +155,7 @@ async def cli_main(cli_config: CLIConfig, tasks: list[HarborTask]):
         tasks=tasks,
         batch_size=cli_config.groups_per_batch,
         group_size=cli_config.group_size,
-        model_name=cli_config.model_name,
-        renderer_name=renderer_name,
+        renderer=renderer,
         max_turns=cli_config.max_turns,
         sandbox_timeout=cli_config.sandbox_timeout,
         command_timeout=cli_config.command_timeout,
@@ -180,7 +180,6 @@ async def cli_main(cli_config: CLIConfig, tasks: list[HarborTask]):
         dataset_configs=[dataset_config],
         model_name=cli_config.model_name,
         recipe_name="recipe_distillation_on_policy_harbor_multi_turn",
-        renderer_name=renderer_name,
         lora_rank=cli_config.lora_rank,
         max_tokens=cli_config.max_tokens,
         temperature=cli_config.temperature,

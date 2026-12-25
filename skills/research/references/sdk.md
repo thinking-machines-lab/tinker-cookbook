@@ -64,7 +64,7 @@ tokenizer = tc.get_tokenizer()
 
 - `"cross_entropy"` — Standard SL loss
 - `"importance_sampling"` — On-policy RL
-- `"stable_reinforce"` — REINFORCE variant that stays stable when the sampling policy differs from the one being trained (default for async runs in `rl/train.py`, via `AsyncConfig.loss_fn`; needs provenance spans, see `Datum.with_provenance`)
+- `"stable_reinforce"` — REINFORCE variant that stays stable when the sampling policy differs from the one being trained (default in `rl/train.py`, via `Config.loss_fn`; needs provenance spans, see `Datum.with_provenance`)
 - `"ppo"` — Proximal Policy Optimization
 - `"cispo"` — Conservative Importance Sampling PPO
 - `"dro"` — Distributionally Robust Optimization
@@ -284,6 +284,6 @@ All exceptions inherit from `tinker.TinkerError`:
 ### Cookbook helper functions
 
 Use these instead of manual Datum construction:
-- `tinker_cookbook.supervised.data.conversation_to_datum(messages, renderer, max_length, train_on_what)` — full SL pipeline
+- `tinker_cookbook.supervised.data.conversation_to_datums(messages, renderer, max_length, train_on_what)` — full SL pipeline
 - `tinker_cookbook.supervised.common.datum_from_model_input_weights(model_input, weights, max_length)` — from ModelInput + weights
-- `renderer.build_supervised_example(messages)` — returns `(ModelInput, weights)`
+- `tinker_cookbook.supervised.data.build_supervised_examples(messages, renderer, train_on_what)` — returns `[(ModelInput, weights)]`
