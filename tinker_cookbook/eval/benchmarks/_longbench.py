@@ -19,6 +19,7 @@ from tml_renderers.renderer import Parser, Renderer
 
 from tinker_cookbook.eval.benchmarks._common import (
     decode_response,
+    extract_mcq_answer,
     format_mcq_choices,
     limit_dataset,
     load_benchmark_dataset,
@@ -87,8 +88,7 @@ class LongBenchEnv(Env):
         assert self._parser is not None, "step() called before initial_observation()"
         response = decode_response(action, self.renderer, self._parser)
         if self.is_mcq:
-            letters = re.findall(r"\b([A-D])\b", response[-300:])
-            extracted = letters[-1] if letters else ""
+            extracted = extract_mcq_answer(response, "ABCD")
             correct = extracted == self.expected
         else:
             extracted = response.strip()[:200]
