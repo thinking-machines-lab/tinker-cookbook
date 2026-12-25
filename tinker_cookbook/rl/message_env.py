@@ -169,7 +169,7 @@ class EnvFromMessageEnv(types.Env):
         # Forward example_id from the inner MessageEnv for trajectory storage.
         # This ensures truncated examples (where MessageEnv.step() never runs)
         # still get the correct example_id in stored trajectories.
-        self.example_id: str | None = getattr(message_env, "example_id", None)
+        self.example_id: str | int | None = getattr(message_env, "example_id", None)
 
     async def _render_in_thread(self, messages: list[Message]) -> tinker.ModelInput:
         """Render the prompt in a thread to avoid blocking the event loop.

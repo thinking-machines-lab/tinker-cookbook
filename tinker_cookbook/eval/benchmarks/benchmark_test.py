@@ -1,5 +1,6 @@
 """Tests for the benchmark evaluation framework."""
 
+import numpy as np
 import pytest
 from tml_renderers import renderers
 
@@ -8,6 +9,7 @@ from tinker_cookbook.eval.benchmarks._runner import (
     _choose_k_values,
     _compute_pass_at_k,
     _compute_token_turn_summary,
+    _example_id,
     _pass_at_k_single,
 )
 from tinker_cookbook.eval.benchmarks._types import (
@@ -501,6 +503,13 @@ class TestConfigValidation:
         assert c.num_samples == 5
 
 
+@pytest.mark.parametrize("value", [np.int64(0), np.uint64(2**63 + 1)])
+def test_dataset_integer_ids_are_json_serializable(value):
+    eid = _example_id(value)
+    assert type(eid) is int and eid == int(value)
+    assert eid != _example_id(str(value))
+
+
 class TestPassAtK:
     def test_pass_at_k_single_all_correct(self):
         assert _pass_at_k_single(5, 5, 1) == 1.0
@@ -565,21 +574,28 @@ class TestPassAtK:
         """Empty input returns empty dict."""
         assert _compute_pass_at_k({}, [1, 5]) == {}
 
-    def test_compute_pass_at_k_skips_k_greater_than_n(self):
+    def test_compute_pass_at_k_skips_k_greater_than_n(self, caplog: pytest.LogCaptureFixture):
         """Examples with fewer samples than k are excluded from that k."""
         per_example = {
             "a": [1.0, 0.0, 0.0],  # n=3
             "b": [0.0],  # n=1
         }
-        result = _compute_pass_at_k(per_example, [1, 3, 5])
+        metrics: dict[str, int | float] = {}
+        result = _compute_pass_at_k(per_example, [1, 3, 5], metrics=metrics)
         # k=1: both examples contribute — mean of pass@1(3,1,1)=1/3 and pass@1(1,0,1)=0.0
         assert abs(result[1] - 1 / 6) < 1e-9
         # k=3: only "a" contributes — pass@3(3,1,3) = 1.0
         assert abs(result[3] - 1.0) < 1e-9
         # k=5: neither has enough samples
         assert 5 not in result
+        assert metrics["pass@5/num_eligible"] == 0
+        assert metrics["pass@5/num_skipped"] == 2
+        assert caplog.messages == [
+            "pass@3 used 1/2 examples (1 skipped with fewer than 3 samples)",
+            "pass@5 used 0/2 examples (2 skipped with fewer than 5 samples)",
+        ]
 
-    def test_compute_pass_at_k_uniform_samples(self):
+    def test_compute_pass_at_k_uniform_samples(self, caplog: pytest.LogCaptureFixture):
         """All examples have the same number of samples — standard case."""
         per_example = {
             "a": [1.0, 1.0, 0.0, 0.0],  # c=2, n=4
@@ -591,6 +607,7 @@ class TestPassAtK:
         assert abs(result[1] - 0.5) < 1e-9
         # pass@4: mean of 1.0, 0.0, 1.0 = 2/3
         assert abs(result[4] - 2 / 3) < 1e-9
+        assert not any("pass@" in message for message in caplog.messages)
 
     def test_choose_k_values_small(self):
         """num_samples=1 should return [1]."""

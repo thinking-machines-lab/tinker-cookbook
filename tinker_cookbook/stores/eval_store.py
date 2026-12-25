@@ -301,14 +301,10 @@ class EvalStore:
 
     def write_summary(self, run_id: str, results: dict[str, BenchmarkResult]) -> None:
         """Save a combined summary."""
-        summary = {}
-        for name, result in results.items():
-            summary[name] = {
-                "score": result.score,
-                "num_examples": result.num_examples,
-                "num_correct": result.num_correct,
-                "num_errors": result.num_errors,
-            }
+        summary = {
+            name: {**result.to_summary_dict(), "num_errors": result.num_errors}
+            for name, result in results.items()
+        }
         self._write_json(summary, "runs", run_id, "summary.json")
 
     def delete_run(self, run_id: str) -> None:

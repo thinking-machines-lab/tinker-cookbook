@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import re
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Literal, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict
 
 import tinker
 from tml_renderers.renderer import Renderer
@@ -15,6 +16,9 @@ from tinker_cookbook.rl.types import Env
 # ---------------------------------------------------------------------------
 # Type aliases — reuse RL conventions where possible
 # ---------------------------------------------------------------------------
+
+ExampleId = str | int
+"""Dataset identifier. Integer IDs and their string representations are distinct."""
 
 Metrics = dict[str, float | int]
 """Numeric values aggregated across examples (e.g., ``{"correct": 1.0}``).
@@ -64,7 +68,8 @@ class StoredTrajectoryDict(TypedDict):
 
     idx: int
     benchmark: str
-    example_id: str
+    example_id: ExampleId
+    example_id_is_positional: NotRequired[bool]
     turns: list[StoredTurnDict]
     reward: float
     metrics: Metrics
@@ -515,7 +520,7 @@ class StoredTrajectory:
     """Index in the benchmark's example list (for resumability)."""
     benchmark: str
     """Benchmark name."""
-    example_id: str = ""
+    example_id: ExampleId = ""
     """Stable identifier for this example across runs. Typically a content hash
     from ``make_example_id(prefix, question_text)`` — deterministic from the
     dataset, not positional. Used for cross-run comparison, resumability, and
@@ -532,10 +537,12 @@ class StoredTrajectory:
     """Error message if this example failed."""
     time_seconds: float = 0.0
     """Wall time for this example."""
+    example_id_is_positional: bool = False
+    """True when the runner used the row index in place of a dataset ID."""
 
     def to_dict(self) -> StoredTrajectoryDict:
         """Serialize to a JSON-compatible dict."""
-        return StoredTrajectoryDict(
+        data = StoredTrajectoryDict(
             idx=self.idx,
             benchmark=self.benchmark,
             example_id=self.example_id,
@@ -555,6 +562,11 @@ class StoredTrajectory:
             time_seconds=self.time_seconds,
         )
 
+        # Mark both cases when a real ID could look like a positional fallback.
+        if self.example_id_is_positional or self.example_id == str(self.idx):
+            data["example_id_is_positional"] = self.example_id_is_positional
+        return data
+
     @classmethod
     def from_dict(cls, d: StoredTrajectoryDict | dict[str, Any]) -> StoredTrajectory:
         """Deserialize from a dict (e.g., loaded from JSONL).
@@ -566,6 +578,7 @@ class StoredTrajectory:
             idx=d["idx"],
             benchmark=d["benchmark"],
             example_id=d.get("example_id", ""),
+            example_id_is_positional=d.get("example_id_is_positional", False),
             turns=[
                 StoredTurn(
                     role=t["role"],
@@ -633,6 +646,26 @@ class BenchmarkResult:
     """Wall time for the entire benchmark run in seconds."""
     pass_at_k: PassAtKScores = field(default_factory=dict)
     """Pass@k scores. Only populated when ``BenchmarkConfig.num_samples > 1``."""
+
+    def to_summary_dict(self) -> dict[str, object]:
+        """Return the JSON summary fields shared by the runner and EvalStore."""
+        entry: dict[str, object] = {
+            "score": self.score,
+            "num_examples": self.num_examples,
+            "num_correct": self.num_correct,
+        }
+        if self.pass_at_k:
+            entry["pass_at_k"] = {str(k): v for k, v in self.pass_at_k.items()}
+        # A k with no eligible examples has counts but no score.
+        coverage: dict[str, Metrics] = {}
+        for key, value in self.metrics.items():
+            if match := re.fullmatch(r"pass@(\d+)/(num_eligible|num_skipped)", key):
+                coverage.setdefault(match[1], {})[match[2]] = value
+        if coverage:
+            entry["pass_at_k_coverage"] = coverage
+        if unmatched := self.metrics.get("pass_at_k_unmatched_attempts"):
+            entry["pass_at_k_unmatched_attempts"] = unmatched
+        return entry
 
     @property
     def num_completed(self) -> int:
