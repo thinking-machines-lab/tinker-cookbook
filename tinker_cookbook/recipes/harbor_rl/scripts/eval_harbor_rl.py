@@ -12,9 +12,9 @@ from tinker_cookbook.recipes.harbor_rl.eval import (
     run_eval,
 )
 from tinker_cookbook.recipes.harbor_rl.harbor_env import (
-    default_sandbox_factory,
     load_harbor_tasks,
 )
+from tinker_cookbook.sandbox import CloudSandboxBackend
 
 DATASETS: dict[str, str] = {
     "terminal_bench": "terminal-bench-2.0/terminal-bench",
@@ -35,6 +35,7 @@ class CLIConfig:
     sandbox_timeout: int = 3600
     command_timeout: int = 120
     grader_timeout: int = 60
+    sandbox_backend: CloudSandboxBackend = "modal"
     max_tasks: int | None = None
 
     base_url: str | None = None
@@ -61,6 +62,7 @@ async def run_benchmark(cli_config: CLIConfig, benchmark: str) -> list[TaskResul
         sandbox_timeout=cli_config.sandbox_timeout,
         command_timeout=cli_config.command_timeout,
         grader_timeout=cli_config.grader_timeout,
+        sandbox_backend=cli_config.sandbox_backend,
         max_tasks=cli_config.max_tasks,
         checkpoint_url=cli_config.checkpoint_url,
         base_url=cli_config.base_url,
@@ -68,7 +70,7 @@ async def run_benchmark(cli_config: CLIConfig, benchmark: str) -> list[TaskResul
     )
     tasks = load_harbor_tasks(DATASETS[benchmark])
     print(f"Running {benchmark} on {len(tasks)} tasks")
-    results = await run_eval(eval_config, tasks, sandbox_factory=default_sandbox_factory)
+    results = await run_eval(eval_config, tasks)
     print_summary(benchmark, results)
     return results
 
