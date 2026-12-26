@@ -270,8 +270,10 @@ class EnvFromMessageEnv(types.Env):
             )
 
         reply = list(action)
+        added_synthetic_end = False
         if stop_reason == "stop" and turn_stop != self._base_stop_condition:
             reply = with_end_token(self.renderer, reply)
+            added_synthetic_end = len(reply) != len(action)
         assistant_message, termination = self._parse(reply)
 
         if not termination.is_stop_sequence:
@@ -295,12 +297,14 @@ class EnvFromMessageEnv(types.Env):
 
         msg_step = await self.message_env.step(assistant_message)
         history = [*self._messages, assistant_message]
-        if msg_step.next_messages[: len(history)] == history:
+        if not added_synthetic_end and msg_step.next_messages[: len(history)] == history:
             next_observation = await self._bridge_in_thread(
                 action, history, msg_step.next_messages[len(history) :]
             )
         else:
-            # The env rewrote the history, so the sampled tokens cannot be continued.
+            # Either the env rewrote the history or a custom stop ended the turn
+            # without the renderer's closing token, so the sampled tokens cannot
+            # be bridged without dropping the end token.
             next_observation = await self._render_in_thread(msg_step.next_messages)
         next_stop_condition = msg_step.next_stop_condition or self._base_stop_condition
         self._stop_condition = next_stop_condition
