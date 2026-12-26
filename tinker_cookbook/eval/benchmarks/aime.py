@@ -25,7 +25,6 @@ from tinker_cookbook.eval.benchmarks._common import (
     build_messages,
     extract_boxed,
     extract_gsm8k_answer,
-    extract_number,
     limit_dataset,
     load_benchmark_dataset,
     make_example_id,
@@ -99,12 +98,19 @@ class AIMEMessageEnv(MessageEnv):
     async def step(self, message: Message) -> MessageStepResult:
         response = get_text_content(message)
         boxed = extract_boxed(response)
-        extracted_str = extract_number(boxed) if boxed else extract_gsm8k_answer(response)
+        if boxed is None:
+            extracted_str = extract_gsm8k_answer(response)
+        else:
+            extracted_str = boxed.strip()
+            wrapper = re.fullmatch(r"\\(?:mathrm|mathbf|text)\{([^{}]*)\}", extracted_str)
+            if wrapper:
+                extracted_str = wrapper.group(1).strip()
         extracted_val = None
         try:
             numeric = Decimal(extracted_str)
             if (
-                numeric.is_finite()
+                (boxed is None or re.fullmatch(r"[+-]?[0-9]+(?:\.[0-9]*)?", extracted_str))
+                and numeric.is_finite()
                 and numeric == numeric.to_integral_value()
                 and 0 <= numeric <= 999
             ):
