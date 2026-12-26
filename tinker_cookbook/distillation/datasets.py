@@ -46,6 +46,18 @@ class DistillationDatasetConfig:
     dataset_builder: RLDatasetBuilder
     teacher_config: TeacherConfig
     groups_per_batch: int
+    # Optional per-dataset KL penalty coefficient override.
+    # When None, falls back to train_on_policy.Config.kl_penalty_coef.
+    kl_penalty_coef: float | None = None
+
+    @chz.validate
+    def _validate_kl_penalty_coef(self) -> None:
+        if self.kl_penalty_coef is not None and (
+            not math.isfinite(self.kl_penalty_coef) or self.kl_penalty_coef < 0
+        ):
+            raise ConfigurationError(
+                f"kl_penalty_coef must be finite and >= 0, got {self.kl_penalty_coef}"
+            )
 
 
 class CompositeDataset:

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -26,6 +27,7 @@ from tinker_cookbook.distillation.datasets import (
     DistillationDatasetConfig,
 )
 from tinker_cookbook.eval.evaluators import SamplingClientEvaluator, SamplingClientEvaluatorBuilder
+from tinker_cookbook.exceptions import ConfigurationError
 from tinker_cookbook.rl.data_processing import (
     assemble_training_data,
     compute_advantages,
@@ -51,6 +53,17 @@ from tinker_cookbook.utils.session_naming import resolve_session_display_name
 logger = logging.getLogger(__name__)
 
 
+def _resolve_dataset_kl_coef(
+    dataset_idx: int,
+    default_coef: float,
+    kl_penalty_coef_by_dataset: Sequence[float | None] | None,
+) -> float:
+    if kl_penalty_coef_by_dataset is None:
+        return default_coef
+    override = kl_penalty_coef_by_dataset[dataset_idx]
+    return default_coef if override is None else override
+
+
 @trace.scope
 async def incorporate_kl_penalty(
     data_D: list[tinker.Datum],
@@ -58,6 +71,9 @@ async def incorporate_kl_penalty(
     dataset_indices_D: list[int],
     kl_penalty_coef: float,
     kl_discount_factor: float,
+    *,
+    kl_penalty_coef_by_dataset: Sequence[float | None] | None = None,
+    kl_advantage_clip: float | None = None,
 ) -> dict[str, float]:
     """
     Compute reverse KL between the student (log p) and the teacher model (log q), computed as
@@ -67,60 +83,103 @@ async def incorporate_kl_penalty(
         data_D: List of datums to compute KL for
         teacher_clients_D: List of teacher sampling clients, one per datum
         dataset_indices_D: List of dataset indices, one per datum
-        kl_penalty_coef: Coefficient for KL penalty
+        kl_penalty_coef: Default coefficient for KL penalty
         kl_discount_factor: Discount factor for future KL
+        kl_penalty_coef_by_dataset: Optional per-dataset KL penalty overrides
+            indexed by ``dataset_indices_D``. ``None`` entries fall back to
+            ``kl_penalty_coef``; ``0.0`` skips teacher scoring for that dataset.
+        kl_advantage_clip: Optional positive symmetric bound used to clamp
+            per-token KL advantages to ``[-kl_advantage_clip, kl_advantage_clip]``.
     """
+    if kl_advantage_clip is not None and (
+        not math.isfinite(kl_advantage_clip) or kl_advantage_clip <= 0
+    ):
+        raise ConfigurationError(
+            f"kl_advantage_clip must be finite and > 0, got {kl_advantage_clip}"
+        )
+
+    coefs_D = [
+        _resolve_dataset_kl_coef(dataset_idx, kl_penalty_coef, kl_penalty_coef_by_dataset)
+        for dataset_idx in dataset_indices_D
+    ]
+    for coef in coefs_D:
+        if not math.isfinite(coef) or coef < 0:
+            raise ConfigurationError(f"kl_penalty_coef must be finite and >= 0, got {coef}")
+
+    active_indices = [i for i, coef in enumerate(coefs_D) if coef > 0]
+    if not active_indices:
+        return {}
+
     # Note: if your teacher has a different renderer than the student, you may want to modify
     #       the full_sequence_inputs_D to match the teacher's renderer.
-    full_sequence_inputs_D = [
-        datum.model_input.append_int(cast(int, datum.loss_fn_inputs["target_tokens"].data[-1]))
-        for datum in data_D
+    full_sequence_inputs_active = [
+        data_D[i].model_input.append_int(
+            cast(int, data_D[i].loss_fn_inputs["target_tokens"].data[-1])
+        )
+        for i in active_indices
     ]
-    # Compute the teacher's logprobs for each element of the batch
+    # Compute the teacher's logprobs for each active element of the batch
     # Each datum uses its corresponding teacher sampling client
-    teacher_logprobs_D = await asyncio.gather(
+    teacher_logprobs_active = await asyncio.gather(
         *[
-            teacher_client.compute_logprobs(sequence_input).coroutine()
-            for teacher_client, sequence_input in zip(teacher_clients_D, full_sequence_inputs_D)
+            teacher_clients_D[i].compute_logprobs(sequence_input).coroutine()
+            for i, sequence_input in safezip(active_indices, full_sequence_inputs_active)
         ]
     )
     # The reverse KL is computed as KL[p||q] = log p - log q, where
     #   - p: sampled_logprobs
     #   - q: teacher_logprobs
-    sampled_logprobs_D = [datum.loss_fn_inputs["logprobs"].to_torch() for datum in data_D]
-    float_masks = [datum.loss_fn_inputs["mask"].to_torch().float() for datum in data_D]
-    reverse_kl = [
-        (sampled_logprobs - torch.tensor(teacher_logprobs[1:])) * mask
+    sampled_logprobs_active = [
+        data_D[i].loss_fn_inputs["logprobs"].to_torch() for i in active_indices
+    ]
+    float_masks_active = [
+        data_D[i].loss_fn_inputs["mask"].to_torch().float() for i in active_indices
+    ]
+    reverse_kl_active = [
+        (
+            sampled_logprobs
+            - torch.tensor(
+                [0.0 if lp is None else float(lp) for lp in teacher_logprobs[1:]],
+                dtype=sampled_logprobs.dtype,
+            )
+        )
+        * mask
         for teacher_logprobs, sampled_logprobs, mask in safezip(
-            teacher_logprobs_D, sampled_logprobs_D, float_masks
+            teacher_logprobs_active, sampled_logprobs_active, float_masks_active
         )
     ]
     # Track per-dataset KL for logging
     # dataset_idx -> (sum of KL, sum of mask)
     per_dataset_kl: dict[int, tuple[float, float]] = {}
 
-    for i, datum in enumerate(data_D):
+    for i, rev_kl, mask in safezip(active_indices, reverse_kl_active, float_masks_active):
+        datum = data_D[i]
+        coef = coefs_D[i]
         # The advantage is the negative reverse KL. We can optionally apply a discount factor.
-        kl_advantages = -kl_penalty_coef * float_masks[i] * reverse_kl[i]
+        kl_advantages = -coef * mask * rev_kl
         if kl_discount_factor > 0:
             kl_advantages = discounted_future_sum_vectorized(kl_advantages, kl_discount_factor)
+        if kl_advantage_clip is not None:
+            kl_advantages = (
+                torch.clamp(kl_advantages, min=-kl_advantage_clip, max=kl_advantage_clip) * mask
+            )
         datum.loss_fn_inputs["advantages"] = tinker.TensorData.from_torch(
             datum.loss_fn_inputs["advantages"].to_torch() + kl_advantages
         )
 
         # Accumulate per-dataset KL
         dataset_idx = dataset_indices_D[i]
-        kl_sum = reverse_kl[i].sum().item()
-        mask_sum = float_masks[i].sum().item()
+        kl_sum = rev_kl.sum().item()
+        mask_sum = mask.sum().item()
         if dataset_idx not in per_dataset_kl:
             per_dataset_kl[dataset_idx] = (0.0, 0.0)
         prev_kl_sum, prev_mask_sum = per_dataset_kl[dataset_idx]
         per_dataset_kl[dataset_idx] = (prev_kl_sum + kl_sum, prev_mask_sum + mask_sum)
 
-    # Compute average reverse KL over the batch for logging purposes
-    avg_logp_diff = sum([diff.sum() for diff in reverse_kl]) / sum(
-        [mask.sum() for mask in float_masks]
-    )
+    # Compute average reverse KL over active tokens for logging purposes
+    total_kl = sum(diff.sum().item() for diff in reverse_kl_active)
+    total_mask = sum(mask.sum().item() for mask in float_masks_active)
+    avg_logp_diff = total_kl / total_mask if total_mask > 0 else 0.0
 
     # Compute per-dataset metrics
     metrics = {"teacher_kl": float(avg_logp_diff)}
@@ -145,6 +204,8 @@ class Config:
 
     kl_penalty_coef: float = 1.0
     kl_discount_factor: float = 0.0
+    # Optional symmetric clip bound on per-token KL advantages (None = unclipped).
+    kl_advantage_clip: float | None = None
 
     # Loss function and configuration.
     # See https://tinker-docs.thinkingmachines.ai/losses
@@ -172,6 +233,19 @@ class Config:
     # Maximum number of training steps. If None, train on the full dataset.
     max_steps: int | None = None
 
+    @chz.validate
+    def _validate_distillation_config(self) -> None:
+        if not math.isfinite(self.kl_penalty_coef) or self.kl_penalty_coef < 0:
+            raise ConfigurationError(
+                f"kl_penalty_coef must be finite and >= 0, got {self.kl_penalty_coef}"
+            )
+        if self.kl_advantage_clip is not None and (
+            not math.isfinite(self.kl_advantage_clip) or self.kl_advantage_clip <= 0
+        ):
+            raise ConfigurationError(
+                f"kl_advantage_clip must be finite and > 0, got {self.kl_advantage_clip}"
+            )
+
 
 @trace.scope
 async def prepare_minibatch(
@@ -182,6 +256,9 @@ async def prepare_minibatch(
     teacher_clients: list[tinker.SamplingClient],
     kl_penalty_coef: float,
     kl_discount_factor: float,
+    *,
+    kl_penalty_coef_by_dataset: Sequence[float | None] | None = None,
+    kl_advantage_clip: float | None = None,
 ) -> tuple[list[tinker.Datum], dict[str, Any]]:
     """Converts the trajectories into a minibatch, and provides metrics about the minibatch"""
 
@@ -195,33 +272,31 @@ async def prepare_minibatch(
         advantages_P = compute_advantages(trajectory_groups_P)
         data_D, metadata_D = assemble_training_data(trajectory_groups_P, advantages_P)
 
+    dataset_indices_D = [dataset_indices_P[metadata["group_idx"]] for metadata in metadata_D]
+
     # Print one datum per dataset
     printed_datasets = set()
-    for datum, metadata in zip(data_D, metadata_D):
-        dataset_idx = dataset_indices_P[metadata["group_idx"]]
+    for datum, dataset_idx in safezip(data_D, dataset_indices_D):
         if dataset_idx not in printed_datasets:
             logger.info(colorize_example(datum, tokenizer, key="mask"))
             printed_datasets.add(dataset_idx)
 
-    # Incorporate KL penalty if configured
-    if kl_penalty_coef > 0:
+    has_active_kl = any(
+        _resolve_dataset_kl_coef(dataset_idx, kl_penalty_coef, kl_penalty_coef_by_dataset) > 0
+        for dataset_idx in dataset_indices_D
+    )
+    # Incorporate KL penalty if any datum has a positive effective KL coefficient
+    if has_active_kl:
         async with trace.scope_span("compute_kl_penalty"):
-            # Map each datum to its teacher sampling client and dataset index using metadata
-            #   - metadata_D contains group_idx which indexes into trajectory_groups_P
-            #   - dataset_indices_P[group_idx] gives us the dataset index
-            #   - teacher_clients[dataset_idx] gives us the teacher
-            teacher_clients_D = [
-                teacher_clients[dataset_indices_P[metadata["group_idx"]]] for metadata in metadata_D
-            ]
-            dataset_indices_D = [
-                dataset_indices_P[metadata["group_idx"]] for metadata in metadata_D
-            ]
+            teacher_clients_D = [teacher_clients[dataset_idx] for dataset_idx in dataset_indices_D]
             kl_penalty_metrics = await incorporate_kl_penalty(
                 data_D,
                 teacher_clients_D,
                 dataset_indices_D,
                 kl_penalty_coef,
                 kl_discount_factor,
+                kl_penalty_coef_by_dataset=kl_penalty_coef_by_dataset,
+                kl_advantage_clip=kl_advantage_clip,
             )
         metrics.update(kl_penalty_metrics)
 
@@ -244,6 +319,12 @@ async def do_train_step_and_get_sampling_client(
 ) -> tuple[tinker.SamplingClient, dict[str, Any]]:
     trace.update_scope_context({"step": i_batch})
 
+    kl_penalty_coef_by_dataset = (
+        [dc.kl_penalty_coef for dc in config.dataset_configs]
+        if len(config.dataset_configs) == len(teacher_clients)
+        else None
+    )
+
     metrics = {}
     data_D, prepare_minibatch_metrics = await prepare_minibatch(
         rollout_loops_P,
@@ -253,6 +334,8 @@ async def do_train_step_and_get_sampling_client(
         teacher_clients,
         kl_penalty_coef=config.kl_penalty_coef,
         kl_discount_factor=config.kl_discount_factor,
+        kl_penalty_coef_by_dataset=kl_penalty_coef_by_dataset,
+        kl_advantage_clip=config.kl_advantage_clip,
     )
     metrics.update(prepare_minibatch_metrics)
 
