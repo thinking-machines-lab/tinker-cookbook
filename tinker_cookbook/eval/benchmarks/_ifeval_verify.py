@@ -175,18 +175,15 @@ def verify_instruction(instruction_id: str, response: str, kwargs: dict) -> bool
             return len(sections) >= num_sections
 
         elif iid == "detectable_format:json_format":
+            # IFEval permits Markdown fences but grades the entire response as a single JSON value.
+            payload = response.strip()
+            for prefix in ("```json", "```Json", "```JSON", "```"):
+                payload = payload.removeprefix(prefix)
             try:
-                json_module.loads(response.strip())
-                return True
-            except json_module.JSONDecodeError:
-                match = re.search(r"\{[^{}]*\}", response, re.DOTALL)
-                if match:
-                    try:
-                        json_module.loads(match.group())
-                        return True
-                    except json_module.JSONDecodeError:
-                        pass
+                json_module.loads(payload.removesuffix("```").strip())
+            except ValueError:
                 return False
+            return True
 
         elif iid == "detectable_format:constrained_response":
             return True  # Hard to verify without specific constraints

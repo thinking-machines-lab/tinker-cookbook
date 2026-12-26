@@ -278,6 +278,27 @@ class TestBenchmarkRegistration:
         self._check_registered("tinker_cookbook.eval.benchmarks._hmmt", "hmmt_nov_2025")
 
 
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    [
+        ('{"answer": {"value": 1}}', True),
+        ("```\n[1, 2]\n```", True),
+        ("```json\n[1, 2]\n```", True),
+        (" ```Json\ntrue\n```\n", True),
+        ('```JSON\n{"answer": 1}\n```', True),
+        ('Answer: {"value": 1}', False),
+        ('{"value": 1}\nDone.', False),
+        ('{"value": 1} {"value": 2}', False),
+        ('{"answer": {"value": 1}', False),
+        ('```python\n{"value": 1}\n```', False),
+    ],
+)
+def test_ifeval_json_format_checks_the_entire_response(response: str, expected: bool):
+    from tinker_cookbook.eval.benchmarks._ifeval_verify import verify_instruction
+
+    assert verify_instruction("detectable_format:json_format", response, {}) is expected
+
+
 class TestHMMTGrading:
     """Test the HMMT LaTeX normalization and sympy-based grading."""
 
