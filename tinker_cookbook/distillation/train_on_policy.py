@@ -24,6 +24,7 @@ from tinker_cookbook.display import colorize_example
 from tinker_cookbook.distillation.datasets import (
     CompositeDataset,
     DistillationDatasetConfig,
+    TeacherConfig,
 )
 from tinker_cookbook.eval.evaluators import SamplingClientEvaluator, SamplingClientEvaluatorBuilder
 from tinker_cookbook.rl.data_processing import (
@@ -371,6 +372,18 @@ async def do_sync_training(
         ml_logger.log_metrics(metrics, step=i_batch)
 
 
+def _create_teacher_sampling_client(
+    service_client: tinker.ServiceClient,
+    teacher_config: TeacherConfig,
+) -> tinker.SamplingClient:
+    if teacher_config.load_checkpoint_path is not None:
+        return service_client.create_sampling_client(
+            base_model=teacher_config.base_model,
+            model_path=teacher_config.load_checkpoint_path,
+        ).result()
+    return service_client.create_sampling_client(base_model=teacher_config.base_model).result()
+
+
 @trace.scope
 async def main(
     config: Config,
@@ -466,15 +479,7 @@ async def main(
 
         # Create teacher sampling client
         teacher_config = dataset_config.teacher_config
-        teacher_client = service_client.create_sampling_client(
-            base_model=teacher_config.base_model
-        ).result()
-        # Load teacher checkpoint if specified
-        if teacher_config.load_checkpoint_path is not None:
-            teacher_client = service_client.create_sampling_client(
-                base_model=teacher_config.base_model,
-                model_path=teacher_config.load_checkpoint_path,
-            ).result()
+        teacher_client = _create_teacher_sampling_client(service_client, teacher_config)
         teacher_clients.append(teacher_client)
         logger.info(
             f"Created teacher sampling client for {teacher_config.base_model} "
