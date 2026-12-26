@@ -222,7 +222,9 @@ def verify_instruction(instruction_id: str, response: str, kwargs: dict) -> bool
         elif iid == "change_case:capital_word_frequency":
             capital_freq = kwargs.get("capital_frequency", 0)
             relation = kwargs.get("capital_relation", "at least")
-            capital_words = [w for w in response.split() if w and w[0].isupper()]
+            # "Words with all capital letters": the reference checker counts
+            # tokens where word.isupper(), not words that merely start with a capital.
+            capital_words = [w for w in response.split() if w.isupper()]
             return _relation_check(len(capital_words), relation, capital_freq)
 
         # --- first_word / last_word ---
