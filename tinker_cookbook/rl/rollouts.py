@@ -478,6 +478,7 @@ async def do_group_rollout_and_filter_constant_reward(
     enable_logging: bool = True,
     *,
     catch_group_errors: bool = False,
+    group_idx: int | None = None,
 ) -> TrajectoryGroup | None:
     """Run a group rollout, optionally dispatching to an external executor.
 
@@ -510,6 +511,10 @@ async def do_group_rollout_and_filter_constant_reward(
             group whose strategy ran out of retries
             (:class:`~tinker_cookbook.exceptions.AllTrajectoriesFailedError`)
             is skipped either way.
+        group_idx (int | None): Optional batch group index attached to the
+            span's trace context attributes (and persisted in
+            ``timing_spans.jsonl``) so stragglers can be matched to groups in
+            ``train_rollout_summaries.jsonl``.
 
     Returns:
         TrajectoryGroup | None: The completed trajectory group, or ``None``
@@ -528,6 +533,9 @@ async def do_group_rollout_and_filter_constant_reward(
         if result is not None:
             rewards = result.get_total_rewards()
     """
+    if group_idx is not None:
+        trace.update_scope_context({"group_idx": group_idx})
+
     executor = get_rollout_executor()
     if executor is not None:
         task = _RolloutTask(
