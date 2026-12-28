@@ -17,6 +17,7 @@ from tinker_cookbook.weights._merge import (
     apply_merged_weight,
     detect_merge_profile,
     expand_expert_lora_tensors,
+    has_tied_embeddings,
     merge_adapter_weights,
     merge_lora_matrices,
     plan_merge_ops,
@@ -1497,6 +1498,18 @@ def _make_unembed_adapter(
         f"{prefix}.lora_B.weight": torch.ones(vocab, rank),
     }
     return adapter_weights, {"lora_alpha": 1, "r": rank}
+
+
+@pytest.mark.parametrize("model_type", ["qwen2_vl", "gemma3"])
+def test_conflicting_tying_flags_follow_architecture(model_type: str) -> None:
+    from transformers import AutoConfig
+
+    config: dict = {
+        "model_type": model_type,
+        "tie_word_embeddings": False,
+        "text_config": {"tie_word_embeddings": True},
+    }
+    assert has_tied_embeddings(config) == AutoConfig.for_model(**config).tie_word_embeddings
 
 
 def test_shared_head_with_stale_config() -> None:

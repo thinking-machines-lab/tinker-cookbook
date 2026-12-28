@@ -118,36 +118,56 @@ class TestBuildHfModelDispatch:
 class TestSingleShard:
     @pytest.mark.parametrize("strategy", ["shard", "full"])
     @pytest.mark.parametrize(
-        "tied, missing",
-        [(True, None), (True, "head"), (True, "embed"), (False, None), (False, "head")],
+        "model_type, tied, missing",
+        [
+            ("llama", True, None),
+            ("llama", True, "head"),
+            ("llama", True, "embed"),
+            ("llama", False, None),
+            ("llama", False, "head"),
+            ("gemma", None, "head"),  # tied by default
+            ("gemma", False, "head"),
+            ("gemma", True, "both"),
+            ("gemma3", None, "head"),
+            ("gemma3", False, "head"),
+        ],
     )
     def test_output_only_lora(
-        self, tmp_path: Path, strategy: str, tied: bool, missing: str | None
+        self, tmp_path: Path, strategy: str, model_type: str, tied: bool | None, missing: str | None
     ) -> None:
         base, adapter, out = tmp_path / "base", tmp_path / "adapter", tmp_path / "out"
         embed = torch.arange(8, dtype=torch.float32).reshape(4, 2)
-        head = embed if tied else -embed
-        state = {"model.norm.weight": torch.ones(2)}
-        if missing != "embed":
-            state["model.embed_tokens.weight"] = embed
-        if missing != "head":
+        head = -embed if tied is False else embed
+        prefix = "model.language_model" if model_type == "gemma3" else "model"
+        state = {f"{prefix}.norm.weight": torch.ones(2)}
+        if missing not in ("embed", "both"):
+            state[f"{prefix}.embed_tokens.weight"] = embed
+        if missing not in ("head", "both"):
             state["lm_head.weight"] = head.clone()
-        config = {
-            "architectures": ["LlamaForCausalLM"],
-            "model_type": "llama",
-            "hidden_size": 2,
-            "num_attention_heads": 1,
-            "num_hidden_layers": 0,
-            "vocab_size": 4,
-            "tie_word_embeddings": tied,
-        }
+        tiny = {"hidden_size": 2, "num_attention_heads": 1, "num_hidden_layers": 0}
+        text = dict(tiny, vocab_size=4, num_key_value_heads=1)
+        if model_type == "gemma3":
+            if tied is None:
+                text["tie_word_embeddings"] = False  # outer default still ties
+            config = {
+                "architectures": ["Gemma3ForConditionalGeneration"],
+                "model_type": model_type,
+                "text_config": text,
+                "vision_config": tiny,
+            }
+        else:
+            config = dict(
+                text, model_type=model_type, architectures=[f"{model_type.capitalize()}ForCausalLM"]
+            )
+        if tied is not None:
+            config["tie_word_embeddings"] = tied
         _create_synthetic_model(base, config, state)
-        prefix = "base_model.model.model.unembed_tokens"
+        unembed = "base_model.model.model.unembed_tokens"
         _create_adapter(
             adapter,
             {
-                f"{prefix}.lora_A.weight": torch.ones(1, 2),
-                f"{prefix}.lora_B.weight": torch.ones(4, 1),
+                f"{unembed}.lora_A.weight": torch.ones(1, 2),
+                f"{unembed}.lora_B.weight": torch.ones(4, 1),
             },
             {"lora_alpha": 2, "r": 1},
         )
@@ -159,7 +179,7 @@ class TestSingleShard:
             output_path=str(out),
             merge_strategy=strategy,
         )
-        if not tied and missing == "head":
+        if missing == "both" or (tied is False and missing == "head"):
             with pytest.raises(WeightsMergeError, match="lm_head"):
                 export()
             assert not out.exists()
@@ -167,8 +187,13 @@ class TestSingleShard:
 
         export()
         merged = _load_output_tensors(out)
-        assert torch.equal(merged["model.embed_tokens.weight"], embed)
-        assert torch.equal(merged["lm_head.weight"], head + 2)
+        # Transformers 4 saves Gemma 3 using the original checkpoint names.
+        if "language_model.lm_head.weight" in merged:
+            assert torch.equal(merged["language_model.model.embed_tokens.weight"], embed)
+            assert torch.equal(merged["language_model.lm_head.weight"], head + 2)
+        else:
+            assert torch.equal(merged[f"{prefix}.embed_tokens.weight"], embed)
+            assert torch.equal(merged["lm_head.weight"], head + 2)
         assert json.loads((out / "config.json").read_text())["tie_word_embeddings"] is False
 
     def test_merges_adapter_into_single_shard(self, tmp_path: Path):

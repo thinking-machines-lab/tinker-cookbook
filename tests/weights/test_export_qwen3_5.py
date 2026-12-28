@@ -184,12 +184,20 @@ class TestQwen35DenseSplitQkv:
             )
 
     @pytest.mark.parametrize("strategy", ["shard", "full"])
-    def test_unembed_only_updates_output(self, tmp_path: Path, strategy: str) -> None:
+    @pytest.mark.parametrize("text_only_flag", [False, True])
+    def test_unembed_only_updates_output(
+        self, tmp_path: Path, strategy: str, text_only_flag: bool
+    ) -> None:
         config = _make_tiny_qwen3_5_dense_config()
         tc = config.text_config
         assert tc.tie_word_embeddings
         base, adapter, out = tmp_path / "base", tmp_path / "adapter", tmp_path / "out"
         save_model_to_disk(config, base, tokenizer_name="Qwen/Qwen3.5-4B", is_vision=True)
+        if text_only_flag:
+            path = base / "config.json"
+            raw = json.loads(path.read_text())
+            del raw["tie_word_embeddings"]
+            path.write_text(json.dumps(raw))
         embed_key = "model.language_model.embed_tokens.weight"
         embed = load_merged_tensors(base)[embed_key]
         a, b = save_unembed_adapter(adapter, tc)

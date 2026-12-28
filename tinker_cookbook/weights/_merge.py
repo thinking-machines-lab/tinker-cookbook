@@ -13,6 +13,7 @@ the shared primitives they compose and the dispatch layer that routes to them.
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -546,9 +547,21 @@ def apply_merge_op(tensors: dict[str, torch.Tensor], op: MergeOp) -> None:
 
 
 def has_tied_embeddings(config: dict) -> bool:
-    """Some multimodal models declare weight tying only in the text config."""
-    text_config = config.get("text_config") or {}
-    return bool(config.get("tie_word_embeddings") or text_config.get("tie_word_embeddings"))
+    """Local config.json files may omit the architecture's default tying setting."""
+    from transformers import AutoConfig
+
+    key = "tie_word_embeddings"
+    text = config.get("text_config") or {}
+    if key not in config and text.get(key):
+        return True
+    # Transformers resolves architecture defaults and conflicting flags (e.g. Qwen2-VL).
+    if key not in config or (not config[key] and text.get(key)):
+        try:
+            resolved = AutoConfig.for_model(**deepcopy(config))
+            return bool(getattr(resolved, key, text.get(key)))
+        except (TypeError, ValueError):
+            return False  # Never infer tying for an unknown architecture.
+    return bool(config[key])
 
 
 def merge_adapter_weights(
