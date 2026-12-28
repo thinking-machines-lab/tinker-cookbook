@@ -45,6 +45,21 @@ def save_model_to_disk(
     tok.save_pretrained(path)
 
 
+def save_unembed_adapter(path: Path, config: PretrainedConfig) -> tuple[torch.Tensor, torch.Tensor]:
+    """Update just token 7 with a rank-one output adapter and a non-unit scale."""
+    prefix = "base_model.model.model.unembed_tokens"
+    a = torch.full((1, config.hidden_size), FILL_A)
+    b = torch.zeros(config.vocab_size, 1)
+    b[7] = 1
+    path.mkdir()
+    save_file(
+        {f"{prefix}.lora_A.weight": a, f"{prefix}.lora_B.weight": b},
+        path / "adapter_model.safetensors",
+    )
+    (path / "adapter_config.json").write_text(json.dumps({"lora_alpha": 2, "r": 1}))
+    return a, b
+
+
 def save_expert_adapter(
     path: Path,
     *,

@@ -120,6 +120,31 @@ class TestBuildHfModelDispatch:
 class TestBuildShardedSingleShard:
     """End-to-end test of shard-by-shard merge with a single-shard synthetic model."""
 
+    @pytest.mark.parametrize("tied", [True, False])
+    def test_output_only_lora(self, tmp_path: Path, tied: bool) -> None:
+        base, adapter, out = tmp_path / "base", tmp_path / "adapter", tmp_path / "out"
+        embed = torch.arange(8, dtype=torch.float32).reshape(4, 2)
+        head = embed if tied else -embed
+        state = {"model.embed_tokens.weight": embed}
+        if not tied:
+            state["lm_head.weight"] = head
+        _create_synthetic_model(base, {"model_type": "llama", "tie_word_embeddings": tied}, state)
+        prefix = "base_model.model.model.unembed_tokens"
+        _create_adapter(
+            adapter,
+            {
+                f"{prefix}.lora_A.weight": torch.ones(1, 2),
+                f"{prefix}.lora_B.weight": torch.ones(4, 1),
+            },
+            {"lora_alpha": 2, "r": 1},
+        )
+
+        build_hf_model(base_model=str(base), adapter_path=str(adapter), output_path=str(out))
+        merged = _load_output_tensors(out)
+        assert torch.equal(merged["model.embed_tokens.weight"], embed)
+        assert torch.equal(merged["lm_head.weight"], head + 2)
+        assert json.loads((out / "config.json").read_text())["tie_word_embeddings"] is False
+
     def test_merges_adapter_into_single_shard(self, tmp_path: Path):
         model_dir = tmp_path / "model"
         adapter_dir = tmp_path / "adapter"

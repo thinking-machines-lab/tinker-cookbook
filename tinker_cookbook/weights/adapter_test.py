@@ -1059,12 +1059,16 @@ class TestValidation:
         assert (output_dir / "adapter_model.safetensors").exists()
         assert (output_dir / "adapter_config.json").exists()
 
-    def test_unembed_tokens_remapped_to_lm_head(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("tied", [True, False])
+    def test_unembed_tokens_remapped_to_lm_head(self, tmp_path: Path, tied: bool) -> None:
         model_dir = tmp_path / "model"
         adapter_dir = tmp_path / "adapter"
         output_dir = tmp_path / "output"
 
-        _create_synthetic_model(model_dir, _DENSE_CONFIG, _DENSE_STATE_DICT)
+        state = _DENSE_STATE_DICT.copy()
+        if tied:
+            del state["lm_head.weight"]
+        _create_synthetic_model(model_dir, dict(_DENSE_CONFIG, tie_word_embeddings=tied), state)
         _create_adapter(
             adapter_dir,
             {

@@ -86,35 +86,12 @@ def extract_adapter_weight_names(adapter_weights: dict[str, torch.Tensor]) -> li
 # ---------------------------------------------------------------------------
 
 
-def build_name_remaps(
-    profile: MergeProfile,
-    model_state_keys: set[str],
-) -> list[tuple[str, str]]:
-    """Build the standard name remap list for adapter → model key mapping.
-
-    Order matters: strip ``base_model.model.`` prefix first, then remap
-    ``unembed_tokens``, then apply vision model prefix.
-
-    Args:
-        profile (MergeProfile): Model-specific merge configuration.
-        model_state_keys (set[str]): Set of weight key names in the base model.
-
-    Returns:
-        list[tuple[str, str]]: Ordered list of ``(old, new)`` string
-            replacement pairs to apply sequentially.
-    """
-    remaps: list[tuple[str, str]] = [
+def build_name_remaps(profile: MergeProfile) -> list[tuple[str, str]]:
+    """Resolve the output head before adding the vision prefix to text layers."""
+    remaps = [
         ("base_model.model.", ""),
+        ("model.unembed_tokens", "lm_head"),
     ]
-    # Map unembed_tokens to lm_head if it exists as a separate parameter,
-    # otherwise to model.embed_tokens (models with tied embeddings).
-    has_lm_head = "lm_head.weight" in model_state_keys or any(
-        k.endswith(".lm_head.weight") for k in model_state_keys
-    )
-    if has_lm_head:
-        remaps.append(("model.unembed_tokens", "lm_head"))
-    else:
-        remaps.append(("model.unembed_tokens", "model.embed_tokens"))
     if profile.has_language_model_prefix:
         remaps.append(("model.", "model.language_model."))
     return remaps

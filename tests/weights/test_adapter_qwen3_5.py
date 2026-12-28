@@ -9,7 +9,7 @@ import tempfile
 from pathlib import Path
 
 import torch
-from safetensors.torch import load_file, save_file
+from safetensors.torch import save_file
 from transformers import (
     AutoConfig,
     AutoModelForImageTextToText,
@@ -21,6 +21,7 @@ from tests.weights.conftest import (
     FILL_B,
     run_build_adapter,
     save_model_to_disk,
+    save_unembed_adapter,
 )
 from tinker_cookbook.weights import build_hf_model
 
@@ -187,46 +188,18 @@ class TestQwen35DenseAdapter:
                 f"for Qwen3.5 split QKV. Max diff: {(merge_delta - peft_delta).abs().max()}"
             )
 
-    def test_tied_embeddings_remapped(self) -> None:
-        """With tie_word_embeddings=True (Qwen3.5-4B), unembed_tokens should
-        be remapped to embed_tokens in the PEFT output."""
+    def test_tied_embeddings_target_lm_head(self, tmp_path: Path) -> None:
         config = _make_tiny_qwen3_5_dense_config()
         tc = config.text_config
-        assert tc.tie_word_embeddings is True
+        assert tc.tie_word_embeddings
+        base, adapter, out = tmp_path / "base", tmp_path / "adapter", tmp_path / "out"
+        save_model_to_disk(config, base, tokenizer_name="Qwen/Qwen3.5-4B", is_vision=True)
+        a, b = save_unembed_adapter(adapter, tc)
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            root = Path(tmpdir)
-            model_path, adapter_path, output_path = (
-                root / "model",
-                root / "adapter",
-                root / "peft",
-            )
-
-            save_model_to_disk(config, model_path, tokenizer_name="Qwen/Qwen3.5-4B", is_vision=True)
-            orig_tensors = load_file(str(model_path / "model.safetensors"))
-            embed_shape = orig_tensors["model.language_model.embed_tokens.weight"].shape
-            vocab_size, hidden = embed_shape
-
-            rank = 1
-            weights = {
-                "base_model.model.model.unembed_tokens.lora_A.weight": (
-                    torch.ones(rank, hidden) * FILL_A
-                ),
-                "base_model.model.model.unembed_tokens.lora_B.weight": torch.ones(vocab_size, rank),
-            }
-            adapter_path.mkdir(parents=True)
-            save_file(weights, str(adapter_path / "adapter_model.safetensors"))
-            (adapter_path / "adapter_config.json").write_text(
-                json.dumps({"lora_alpha": 1, "r": rank})
-            )
-
-            peft_weights, _ = run_build_adapter(model_path, adapter_path, output_path)
-
-            # Should be remapped to embed_tokens (not lm_head) due to tied embeddings.
-            embed_keys = [k for k in peft_weights if "embed_tokens" in k]
-            lm_head_keys = [k for k in peft_weights if "lm_head" in k]
-            assert embed_keys, "unembed_tokens should map to embed_tokens for tied embeddings"
-            assert not lm_head_keys, "Should not have lm_head keys for tied embeddings"
+        weights, peft_config = run_build_adapter(base, adapter, out)
+        assert peft_config["target_modules"] == ["lm_head"]
+        assert torch.equal(weights["base_model.model.lm_head.lora_A.weight"], a)
+        assert torch.equal(weights["base_model.model.lm_head.lora_B.weight"], b)
 
 
 # ---------------------------------------------------------------------------

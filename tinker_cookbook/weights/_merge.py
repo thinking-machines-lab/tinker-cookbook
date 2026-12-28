@@ -545,6 +545,12 @@ def apply_merge_op(tensors: dict[str, torch.Tensor], op: MergeOp) -> None:
 # ---------------------------------------------------------------------------
 
 
+def has_tied_embeddings(config: dict) -> bool:
+    """Some multimodal models declare weight tying only in the text config."""
+    text_config = config.get("text_config") or {}
+    return bool(config.get("tie_word_embeddings") or text_config.get("tie_word_embeddings"))
+
+
 def merge_adapter_weights(
     base_model: torch.nn.Module, adapter_weights: dict[str, torch.Tensor], config: dict
 ) -> None:
@@ -587,6 +593,16 @@ def merge_adapter_weights(
     profile = detect_merge_profile(model_config, model_state_keys)
 
     ops = plan_merge_ops(adapter_weights, config, model_state_keys, profile)
+    if "lm_head.weight" in ops and config_obj is not None and has_tied_embeddings(model_config):
+        # Both state dict entries share storage. Replace the parameter on the model itself.
+        head = base_model.get_parameter("lm_head.weight")
+        base_model.get_submodule("lm_head").weight = torch.nn.Parameter(
+            head.detach().clone(), requires_grad=head.requires_grad
+        )
+        config_obj.tie_word_embeddings = False
+        config_obj.get_text_config().tie_word_embeddings = False
+        model_state_dict = base_model.state_dict()
+
     for op_list in ops.values():
         for op in op_list:
             apply_merge_op(model_state_dict, op)
