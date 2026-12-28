@@ -255,9 +255,9 @@ def _convert_adapter(
     adapter_weight_names = extract_adapter_weight_names(adapter_weights)
 
     if profile.split_qkv_projections:
-        name_remaps = build_qwen3_5_name_remaps(profile, model_state_keys)
+        name_remaps = build_qwen3_5_name_remaps(profile)
     else:
-        name_remaps = build_name_remaps(profile, model_state_keys)
+        name_remaps = build_name_remaps(profile)
 
     # Build lookup for fused projection merging: component_name → fused_target_name.
     fused_component_to_target: dict[str, str] = {}

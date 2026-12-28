@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 import torch
+from transformers import LlamaConfig, LlamaForCausalLM
 
 from tinker_cookbook.exceptions import WeightsMergeError
 from tinker_cookbook.weights._merge import (
@@ -1508,18 +1509,12 @@ class TestUnembedTokensVisionRemap:
     def _make_profile(self, **kwargs: Any) -> MergeProfile:
         return MergeProfile(model_family="qwen3_5", split_qkv_projections=True, **kwargs)
 
-    def test_tied_embeddings_merges_into_embed_tokens(self):
-        embed = torch.zeros(self.VOCAB, self.HIDDEN)
-        state_dict: dict[str, torch.Tensor] = {
-            "model.language_model.embed_tokens.weight": embed,
-        }
+    def test_tied_embeddings_remap_to_lm_head(self):
+        model_keys = {"model.language_model.embed_tokens.weight", "lm_head.weight"}
         profile = self._make_profile(has_language_model_prefix=True)
         adapter_weights, config = _make_unembed_adapter(self.VOCAB, self.HIDDEN)
-        ops = plan_merge_ops(adapter_weights, config, set(state_dict.keys()), profile)
-        for op_list in ops.values():
-            for op in op_list:
-                apply_merge_op(state_dict, op)
-        assert torch.allclose(embed, torch.ones(self.VOCAB, self.HIDDEN))
+        ops = plan_merge_ops(adapter_weights, config, model_keys, profile)
+        assert list(ops) == ["lm_head.weight"]
 
     def test_non_tied_embeddings_merges_into_lm_head(self):
         embed = torch.zeros(self.VOCAB, self.HIDDEN)
@@ -1778,3 +1773,43 @@ class TestPackedInt4:
         scale = torch.ones(1, 1, dtype=torch.bfloat16)
         result = dequantize_int4_group(packed, scale, (1, 8), group_size=8)
         assert torch.allclose(result.float(), torch.full((1, 8), 2.0))
+
+
+class TestMergeUntiesOutputHead:
+    """An unembed_tokens LoRA on a tied HF model changes only the output head."""
+
+    def _make_tied_model(self) -> LlamaForCausalLM:
+        config = LlamaConfig(
+            vocab_size=8,
+            hidden_size=4,
+            intermediate_size=8,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            tie_word_embeddings=True,
+            architectures=["LlamaForCausalLM"],
+        )
+        return LlamaForCausalLM(config)
+
+    def test_unembed_lora_unties_lm_head(self):
+        model = self._make_tied_model()
+        embed_before = model.model.embed_tokens.weight.detach().clone()
+        adapter_weights, config = _make_unembed_adapter(8, 4)
+
+        merge_adapter_weights(model, adapter_weights, config)
+
+        assert torch.equal(model.model.embed_tokens.weight, embed_before)
+        assert torch.allclose(model.lm_head.weight, embed_before + 1)
+        assert model.config.tie_word_embeddings is False
+
+    def test_no_unembed_lora_keeps_tied(self):
+        model = self._make_tied_model()
+        adapter_weights = {
+            "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight": torch.ones(1, 4),
+            "base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight": torch.ones(4, 1),
+        }
+
+        merge_adapter_weights(model, adapter_weights, {"lora_alpha": 1, "r": 1})
+
+        assert model.lm_head.weight is model.model.embed_tokens.weight
+        assert model.config.tie_word_embeddings is True

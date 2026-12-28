@@ -168,6 +168,69 @@ class TestBuildShardedSingleShard:
 
 
 # ---------------------------------------------------------------------------
+# Shard-by-shard end-to-end (tied embeddings)
+# ---------------------------------------------------------------------------
+
+
+class TestBuildShardedTiedEmbeddings:
+    """An unembed_tokens LoRA un-ties the output head instead of changing the embedding."""
+
+    CONFIG = {
+        "architectures": ["TestModel"],
+        "model_type": "test",
+        "tie_word_embeddings": True,
+        "text_config": {"tie_word_embeddings": True},
+    }
+
+    def _build(self, tmp_path: Path, adapter_weights: dict[str, torch.Tensor]) -> Path:
+        model_dir = tmp_path / "model"
+        adapter_dir = tmp_path / "adapter"
+        output_dir = tmp_path / "output"
+        state_dict = {
+            "model.embed_tokens.weight": torch.zeros(8, 4),
+            "model.layers.0.self_attn.q_proj.weight": torch.zeros(4, 4),
+        }
+        _create_synthetic_model(model_dir, self.CONFIG, state_dict)
+        _create_adapter(adapter_dir, adapter_weights, {"lora_alpha": 1, "r": 1})
+        build_hf_model(
+            base_model=str(model_dir),
+            adapter_path=str(adapter_dir),
+            output_path=str(output_dir),
+            merge_strategy="shard",
+        )
+        return output_dir
+
+    def test_unembed_lora_unties_lm_head(self, tmp_path: Path):
+        output_dir = self._build(
+            tmp_path,
+            {
+                "base_model.model.model.unembed_tokens.lora_A.weight": torch.ones(1, 4),
+                "base_model.model.model.unembed_tokens.lora_B.weight": torch.ones(8, 1),
+            },
+        )
+
+        out_tensors = _load_output_tensors(output_dir)
+        assert torch.equal(out_tensors["model.embed_tokens.weight"], torch.zeros(8, 4))
+        assert torch.equal(out_tensors["lm_head.weight"], torch.ones(8, 4))
+        config = json.loads((output_dir / "config.json").read_text())
+        assert config["tie_word_embeddings"] is False
+        assert config["text_config"]["tie_word_embeddings"] is False
+
+    def test_no_unembed_lora_keeps_tied(self, tmp_path: Path):
+        output_dir = self._build(
+            tmp_path,
+            {
+                "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight": torch.ones(1, 4),
+                "base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight": torch.ones(4, 1),
+            },
+        )
+
+        assert "lm_head.weight" not in _load_output_tensors(output_dir)
+        config = json.loads((output_dir / "config.json").read_text())
+        assert config["tie_word_embeddings"] is True
+
+
+# ---------------------------------------------------------------------------
 # Shard-by-shard end-to-end (multiple shards)
 # ---------------------------------------------------------------------------
 
