@@ -1081,3 +1081,28 @@ class TestValidation:
 
         weights, _ = _load_peft_output(output_dir)
         assert "base_model.model.lm_head.lora_A.weight" in weights
+
+    def test_unembed_tokens_targets_lm_head_with_tied_embeddings(self, tmp_path: Path) -> None:
+        model_dir = tmp_path / "model"
+        adapter_dir = tmp_path / "adapter"
+        output_dir = tmp_path / "output"
+
+        tied_state_dict = {k: v for k, v in _DENSE_STATE_DICT.items() if k != "lm_head.weight"}
+        _create_synthetic_model(model_dir, _DENSE_CONFIG, tied_state_dict)
+        _create_adapter(
+            adapter_dir,
+            {
+                "base_model.model.model.unembed_tokens.lora_A.weight": torch.ones(RANK, HIDDEN),
+                "base_model.model.model.unembed_tokens.lora_B.weight": torch.ones(100, RANK),
+            },
+        )
+
+        build_lora_adapter(
+            base_model=str(model_dir),
+            adapter_path=str(adapter_dir),
+            output_path=str(output_dir),
+        )
+
+        weights, config = _load_peft_output(output_dir)
+        assert "base_model.model.lm_head.lora_A.weight" in weights
+        assert config["target_modules"] == ["lm_head"]

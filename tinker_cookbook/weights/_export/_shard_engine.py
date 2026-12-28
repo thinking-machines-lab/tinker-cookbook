@@ -39,9 +39,12 @@ from tinker_cookbook.weights._export._quant_format import (
     ShardHooks,
 )
 from tinker_cookbook.weights._merge import (
+    LM_HEAD_KEY,
     apply_merge_op,
     detect_merge_profile,
     plan_merge_ops,
+    tied_embedding_key,
+    untie_config,
     validate_merge_op_shapes,
 )
 
@@ -258,6 +261,13 @@ def _run_shard_merge_inner(
     model_shapes = get_model_state_shapes(model_dir)
     model_state_keys = set(model_shapes.keys())
 
+    # A tied checkpoint has no lm_head. Plan against one copied from the
+    # embedding, so an unembed_tokens LoRA leaves the input embedding alone.
+    tied_embed = tied_embedding_key(model_state_keys)
+    if tied_embed is not None:
+        model_state_keys.add(LM_HEAD_KEY)
+        model_shapes[LM_HEAD_KEY] = model_shapes[tied_embed]
+
     # 3. Shard hooks augmentation (e.g. virtual keys for INT4 packed weights)
     if shard_hooks is not None:
         model_state_keys, model_shapes = shard_hooks.augment_for_planning(
@@ -287,6 +297,7 @@ def _run_shard_merge_inner(
 
     # 6. Validate shapes upfront (catches mismatches before loading any shards)
     validate_merge_op_shapes(merge_ops, filtered_shapes)
+    untie_embed = tied_embed if LM_HEAD_KEY in merge_ops else None
 
     # 7. Process shards
     shard_files = get_shard_files(model_dir)
@@ -321,6 +332,8 @@ def _run_shard_merge_inner(
 
         logger.info("Processing shard %d/%d: %s", i + 1, len(shard_files), shard_file)
         tensors = load_file(str(model_dir / shard_file))
+        if untie_embed in tensors:
+            tensors[LM_HEAD_KEY] = tensors[untie_embed].clone()
 
         if quant_format is not None:
             output_tensors: dict[str, torch.Tensor] = {}
@@ -414,6 +427,13 @@ def _run_shard_merge_inner(
     src_config = model_dir / "config.json"
     if src_config.exists():
         copy_artifact_file(src_config, out / "config.json")
+
+    if untie_embed is not None:
+        config_path = out / "config.json"
+        with open(config_path) as f:
+            on_disk_config = json.load(f)
+        with open(config_path, "w") as f:
+            json.dump(untie_config(on_disk_config), f, indent=2)
 
     if quant_format is not None:
         config_path = out / "config.json"

@@ -76,7 +76,7 @@ def plan_merge_ops(
     scaling = validate_adapter_config(adapter_config, profile)
     adapter_weight_names = extract_adapter_weight_names(adapter_weights)
 
-    name_remaps = build_name_remaps(profile, model_state_keys)
+    name_remaps = build_name_remaps(profile)
 
     ops: dict[str, list[MergeOp]] = {}
 

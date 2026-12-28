@@ -313,6 +313,50 @@ def apply_merged_weight(target: torch.Tensor, merged_lora: torch.Tensor) -> None
 
 
 # ---------------------------------------------------------------------------
+# Tied output head
+# ---------------------------------------------------------------------------
+
+LM_HEAD_KEY = "lm_head.weight"
+_EMBED_KEYS = ("model.embed_tokens.weight", "model.language_model.embed_tokens.weight")
+
+
+def tied_embedding_key(model_state_keys: set[str]) -> str | None:
+    """Return the input embedding key a checkpoint without ``lm_head`` ties its output to.
+
+    An ``unembed_tokens`` LoRA only trains the output projection, so merging it
+    un-ties the head: ``lm_head.weight`` starts as a copy of this embedding.
+    """
+    if LM_HEAD_KEY in model_state_keys:
+        return None
+    return next((k for k in _EMBED_KEYS if k in model_state_keys), None)
+
+
+def untie_config(config: dict) -> dict:
+    """Set ``tie_word_embeddings`` to False at the top level and in ``text_config``."""
+    config = {**config, "tie_word_embeddings": False}
+    if isinstance(config.get("text_config"), dict):
+        config["text_config"] = {**config["text_config"], "tie_word_embeddings": False}
+    return config
+
+
+def _untie_output_embeddings(model: torch.nn.Module) -> None:
+    """Give a HF model's output head its own copy of the shared embedding weight."""
+    from transformers import PretrainedConfig, PreTrainedModel
+
+    if not isinstance(model, PreTrainedModel):
+        return
+    output, shared = model.get_output_embeddings(), model.get_input_embeddings().weight
+    if not isinstance(output, torch.nn.Module) or not isinstance(shared, torch.Tensor):
+        return
+    if output.weight is not shared:
+        return
+    output.weight = torch.nn.Parameter(shared.detach().clone())
+    config: PretrainedConfig = model.config
+    config.tie_word_embeddings = False
+    config.get_text_config().tie_word_embeddings = False
+
+
+# ---------------------------------------------------------------------------
 # Plan + apply
 # ---------------------------------------------------------------------------
 
@@ -587,6 +631,9 @@ def merge_adapter_weights(
     profile = detect_merge_profile(model_config, model_state_keys)
 
     ops = plan_merge_ops(adapter_weights, config, model_state_keys, profile)
+    if LM_HEAD_KEY in ops:
+        _untie_output_embeddings(base_model)
+        model_state_dict = base_model.state_dict()
     for op_list in ops.values():
         for op in op_list:
             apply_merge_op(model_state_dict, op)
