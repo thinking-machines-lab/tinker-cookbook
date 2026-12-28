@@ -117,16 +117,20 @@ class TestBuildHfModelDispatch:
 
 class TestSingleShard:
     @pytest.mark.parametrize("strategy", ["shard", "full"])
-    @pytest.mark.parametrize("tied", [True, False])
-    @pytest.mark.parametrize("has_head", [True, False])
+    @pytest.mark.parametrize(
+        "tied, missing",
+        [(True, None), (True, "head"), (True, "embed"), (False, None), (False, "head")],
+    )
     def test_output_only_lora(
-        self, tmp_path: Path, strategy: str, tied: bool, has_head: bool
+        self, tmp_path: Path, strategy: str, tied: bool, missing: str | None
     ) -> None:
         base, adapter, out = tmp_path / "base", tmp_path / "adapter", tmp_path / "out"
         embed = torch.arange(8, dtype=torch.float32).reshape(4, 2)
         head = embed if tied else -embed
-        state = {"model.embed_tokens.weight": embed, "model.norm.weight": torch.ones(2)}
-        if has_head:
+        state = {"model.norm.weight": torch.ones(2)}
+        if missing != "embed":
+            state["model.embed_tokens.weight"] = embed
+        if missing != "head":
             state["lm_head.weight"] = head.clone()
         config = {
             "architectures": ["LlamaForCausalLM"],
@@ -155,7 +159,7 @@ class TestSingleShard:
             output_path=str(out),
             merge_strategy=strategy,
         )
-        if not tied and not has_head:
+        if not tied and missing == "head":
             with pytest.raises(WeightsMergeError, match="lm_head"):
                 export()
             assert not out.exists()

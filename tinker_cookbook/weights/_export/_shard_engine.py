@@ -332,8 +332,11 @@ def _run_shard_merge_inner(
 
         logger.info("Processing shard %d/%d: %s", i + 1, len(shard_files), shard_file)
         tensors = load_file(str(model_dir / shard_file))
+        # Restore either missing alias before applying the output-only update.
         if untie and missing_head and embed_key in tensors:
             tensors["lm_head.weight"] = tensors[embed_key].clone()
+        elif untie and embed_key not in filtered_keys and "lm_head.weight" in tensors:
+            tensors[embed_key] = tensors["lm_head.weight"].clone()
 
         if quant_format is not None:
             output_tensors: dict[str, torch.Tensor] = {}
