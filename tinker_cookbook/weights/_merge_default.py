@@ -78,6 +78,13 @@ def plan_merge_ops(
 
     for n in adapter_weight_names:
         target_key = remap_adapter_name(n, name_remaps)
+        # Inkling 2 Mini stores Tinker's output head as unembed on disk.
+        if (
+            target_key == "language_model.lm_head.weight"
+            and target_key not in model_state_keys
+            and "model.llm.unembed.weight" in model_state_keys
+        ):
+            target_key = "model.llm.unembed.weight"
         lora_A = adapter_weights[n.replace(".weight", ".lora_A.weight")].float()
         lora_B = adapter_weights[n.replace(".weight", ".lora_B.weight")].float() * scaling
 
