@@ -16,6 +16,7 @@ import torch
 from tinker_cookbook.exceptions import WeightsMergeError
 from tinker_cookbook.weights._merge import MergeOp, MergeProfile
 from tinker_cookbook.weights._merge_utils import (
+    build_name_remaps,
     extract_adapter_weight_names,
     plan_expert_ops,
     plan_standard_op,
@@ -62,41 +63,6 @@ def detect_profile(model_config: dict, model_state_keys: set[str]) -> MergeProfi
         has_language_model_prefix=has_lm_prefix,
         split_qkv_projections=True,
     )
-
-
-# ---------------------------------------------------------------------------
-# Name remapping (Qwen3.5-specific)
-# ---------------------------------------------------------------------------
-
-
-def build_qwen3_5_name_remaps(
-    profile: MergeProfile, model_state_keys: set[str]
-) -> list[tuple[str, str]]:
-    """Build name remaps for Qwen3.5.
-
-    Handles the ``unembed_tokens`` remap for vision models with tied
-    embeddings: when ``lm_head.weight`` is absent (``tie_word_embeddings=True``,
-    e.g. Qwen3.5-4B), merges into ``embed_tokens`` instead.
-
-    Public so that :mod:`tinker_cookbook.weights._adapter` can reuse it.
-    """
-    remaps: list[tuple[str, str]] = [("base_model.model.", "")]
-    if profile.has_language_model_prefix:
-        remaps.append(("model.", "model.language_model."))
-        has_top_level_lm_head = any(
-            k == "lm_head.weight" or k.startswith("lm_head.") for k in model_state_keys
-        )
-        if has_top_level_lm_head:
-            # Non-tied (e.g. Qwen3.5-27B): lm_head stored at top level
-            remaps.append(("model.language_model.unembed_tokens", "lm_head"))
-        else:
-            # Tied (e.g. Qwen3.5-4B): no separate lm_head; merge into embed_tokens
-            remaps.append(
-                ("model.language_model.unembed_tokens", "model.language_model.embed_tokens")
-            )
-    else:
-        remaps.append(("model.unembed_tokens", "lm_head"))
-    return remaps
 
 
 # ---------------------------------------------------------------------------
@@ -176,7 +142,7 @@ def plan_merge_ops(
     scaling = validate_adapter_config(adapter_config, profile)
     adapter_weight_names = extract_adapter_weight_names(adapter_weights)
 
-    name_remaps = build_qwen3_5_name_remaps(profile, model_state_keys)
+    name_remaps = build_name_remaps(profile)
 
     ops: dict[str, list[MergeOp]] = {}
 

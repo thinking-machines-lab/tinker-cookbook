@@ -24,6 +24,7 @@ from tests.weights.conftest import (
     load_merged_tensors,
     run_build_and_reload,
     save_model_to_disk,
+    save_unembed_adapter,
 )
 from tinker_cookbook.weights import build_hf_model
 
@@ -121,6 +122,7 @@ class TestQwen35DenseSplitQkv:
             _save_qkv_adapter(adapter_path, q_dim=q_dim, k_dim=k_dim, v_dim=v_dim, in_dim=in_dim)
             merged_sd = run_build_and_reload(model_path, adapter_path, output_path, is_vision=True)
 
+            assert "lm_head.weight" not in load_merged_tensors(output_path)
             delta = merged_sd[self.FUSED_KEY] - orig_fused
             q_delta = delta[:q_dim]
             k_delta = delta[q_dim : q_dim + k_dim]
@@ -181,57 +183,37 @@ class TestQwen35DenseSplitQkv:
                 "V-only adapter modified Q or K slices"
             )
 
-    def test_unembed_tokens_merged_into_embed_tokens_when_tied(self):
-        """With tie_word_embeddings=True (Qwen3.5-4B), unembed_tokens delta
-        must land on model.language_model.embed_tokens."""
+    @pytest.mark.parametrize("strategy", ["shard", "full"])
+    @pytest.mark.parametrize("text_only_flag", [False, True])
+    def test_unembed_only_updates_output(
+        self, tmp_path: Path, strategy: str, text_only_flag: bool
+    ) -> None:
         config = _make_tiny_qwen3_5_dense_config()
         tc = config.text_config
-        assert tc.tie_word_embeddings is True
+        assert tc.tie_word_embeddings
+        base, adapter, out = tmp_path / "base", tmp_path / "adapter", tmp_path / "out"
+        save_model_to_disk(config, base, tokenizer_name="Qwen/Qwen3.5-4B", is_vision=True)
+        if text_only_flag:
+            path = base / "config.json"
+            raw = json.loads(path.read_text())
+            del raw["tie_word_embeddings"]
+            path.write_text(json.dumps(raw))
+        embed_key = "model.language_model.embed_tokens.weight"
+        embed = load_merged_tensors(base)[embed_key]
+        a, b = save_unembed_adapter(adapter, tc)
 
-        vocab = tc.vocab_size
-        hidden = tc.hidden_size
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            root = Path(tmpdir)
-            model_path, adapter_path, output_path = (
-                root / "model",
-                root / "adapter",
-                root / "merged",
-            )
-
-            save_model_to_disk(
-                config,
-                model_path,
-                tokenizer_name="Qwen/Qwen3.5-4B",
-                is_vision=True,
-            )
-            orig = AutoModelForImageTextToText.from_pretrained(
-                model_path, trust_remote_code=True, dtype=torch.float32
-            )
-            orig_embed = orig.state_dict()["model.language_model.embed_tokens.weight"].clone()
-
-            rank = 1
-            unembed_fill = 0.02
-            weights: dict[str, torch.Tensor] = {
-                "base_model.model.model.unembed_tokens.lora_A.weight": (
-                    torch.ones(rank, hidden) * unembed_fill
-                ),
-                "base_model.model.model.unembed_tokens.lora_B.weight": torch.ones(vocab, rank),
-            }
-            adapter_path.mkdir(parents=True)
-            save_file(weights, str(adapter_path / "adapter_model.safetensors"))
-            (adapter_path / "adapter_config.json").write_text(
-                json.dumps({"lora_alpha": 1, "r": rank})
-            )
-
-            merged_sd = run_build_and_reload(model_path, adapter_path, output_path, is_vision=True)
-
-            merged_embed = merged_sd["model.language_model.embed_tokens.weight"]
-            delta = (merged_embed - orig_embed).abs().sum()
-            assert delta > 0, "embed_tokens was not updated by unembed_tokens adapter"
-
-            expected_delta = torch.full_like(orig_embed, unembed_fill)
-            assert torch.allclose(merged_embed - orig_embed, expected_delta, atol=1e-3)
+        build_hf_model(
+            base_model=str(base),
+            adapter_path=str(adapter),
+            output_path=str(out),
+            merge_strategy=strategy,
+            dtype="float32",
+        )
+        merged = AutoModelForImageTextToText.from_pretrained(out)
+        assert torch.equal(merged.get_parameter(embed_key), embed)
+        torch.testing.assert_close(merged.get_parameter("lm_head.weight"), embed + 2 * (b @ a))
+        assert not merged.config.tie_word_embeddings
+        assert not merged.config.text_config.tie_word_embeddings
 
 
 # ---------------------------------------------------------------------------

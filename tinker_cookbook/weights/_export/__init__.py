@@ -300,7 +300,14 @@ def load_config_dict(model_dir_or_name: str | Path, trust_remote_code: bool = Fa
         )
     # Fall back to HF config loading for remote model names
     config = AutoConfig.from_pretrained(str(model_dir_or_name), trust_remote_code=trust_remote_code)
-    return config.to_dict()
+    result = config.to_dict()
+    # AutoConfig can insert a false outer default over an explicit text-only flag.
+    key = "tie_word_embeddings"
+    if result.get(key) is False and (result.get("text_config") or {}).get(key):
+        raw, _ = PretrainedConfig.get_config_dict(str(model_dir_or_name), local_files_only=True)
+        if key not in raw:
+            del result[key]
+    return result
 
 
 def is_multimodal(config: PretrainedConfig) -> bool:

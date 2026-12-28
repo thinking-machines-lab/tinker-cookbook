@@ -41,6 +41,7 @@ from tinker_cookbook.weights._export._quant_format import (
 from tinker_cookbook.weights._merge import (
     apply_merge_op,
     detect_merge_profile,
+    has_tied_embeddings,
     plan_merge_ops,
     validate_merge_op_shapes,
 )
@@ -281,7 +282,17 @@ def _run_shard_merge_inner(
         profile.has_language_model_prefix,
     )
 
+    # Tied checkpoints can omit the head. Plan against its shape without loading the table.
+    prefix = "model.language_model" if profile.has_language_model_prefix else "model"
+    embed_key = f"{prefix}.embed_tokens.weight"
+    tied = has_tied_embeddings(config_dict)
+    missing_head = "lm_head.weight" not in filtered_keys
+    if tied and missing_head and embed_key in filtered_keys:
+        filtered_keys.add("lm_head.weight")
+        filtered_shapes["lm_head.weight"] = filtered_shapes[embed_key]
+
     merge_ops = plan_merge_ops(adapter_weights, adapter_config, filtered_keys, profile)
+    untie = tied and "lm_head.weight" in merge_ops
     total_ops = sum(len(ops) for ops in merge_ops.values())
     logger.info("Planned %d merge operations across %d target keys", total_ops, len(merge_ops))
 
@@ -321,6 +332,11 @@ def _run_shard_merge_inner(
 
         logger.info("Processing shard %d/%d: %s", i + 1, len(shard_files), shard_file)
         tensors = load_file(str(model_dir / shard_file))
+        # Restore either missing alias before applying the output-only update.
+        if untie and missing_head and embed_key in tensors:
+            tensors["lm_head.weight"] = tensors[embed_key].clone()
+        elif untie and embed_key not in filtered_keys and "lm_head.weight" in tensors:
+            tensors[embed_key] = tensors["lm_head.weight"].clone()
 
         if quant_format is not None:
             output_tensors: dict[str, torch.Tensor] = {}
@@ -415,13 +431,18 @@ def _run_shard_merge_inner(
     if src_config.exists():
         copy_artifact_file(src_config, out / "config.json")
 
-    if quant_format is not None:
+    if untie or quant_format is not None:
         config_path = out / "config.json"
         with open(config_path) as f:
             on_disk_config = json.load(f)
-        patched_config = quant_format.finalize_config(on_disk_config, weight_map)
+        if untie:
+            on_disk_config["tie_word_embeddings"] = False
+            if on_disk_config.get("text_config") is not None:
+                on_disk_config["text_config"]["tie_word_embeddings"] = False
+        if quant_format is not None:
+            on_disk_config = quant_format.finalize_config(on_disk_config, weight_map)
         with open(config_path, "w") as f:
-            json.dump(patched_config, f, indent=2)
+            json.dump(on_disk_config, f, indent=2)
 
     # 12. Copy model code and tokenizer
     copy_model_code_files(model_dir, out)

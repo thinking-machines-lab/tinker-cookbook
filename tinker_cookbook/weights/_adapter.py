@@ -40,7 +40,6 @@ from tinker_cookbook.weights._merge import (
     detect_merge_profile,
     expand_expert_lora_tensors,
 )
-from tinker_cookbook.weights._merge_qwen3_5 import build_qwen3_5_name_remaps
 from tinker_cookbook.weights._merge_utils import (
     build_name_remaps,
     extract_adapter_weight_names,
@@ -254,10 +253,7 @@ def _convert_adapter(
     """
     adapter_weight_names = extract_adapter_weight_names(adapter_weights)
 
-    if profile.split_qkv_projections:
-        name_remaps = build_qwen3_5_name_remaps(profile, model_state_keys)
-    else:
-        name_remaps = build_name_remaps(profile, model_state_keys)
+    name_remaps = build_name_remaps(profile)
 
     # Build lookup for fused projection merging: component_name → fused_target_name.
     fused_component_to_target: dict[str, str] = {}

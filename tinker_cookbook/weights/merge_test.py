@@ -17,6 +17,7 @@ from tinker_cookbook.weights._merge import (
     apply_merged_weight,
     detect_merge_profile,
     expand_expert_lora_tensors,
+    has_tied_embeddings,
     merge_adapter_weights,
     merge_lora_matrices,
     plan_merge_ops,
@@ -1499,8 +1500,39 @@ def _make_unembed_adapter(
     return adapter_weights, {"lora_alpha": 1, "r": rank}
 
 
+@pytest.mark.parametrize("model_type", ["qwen2_vl", "gemma3"])
+def test_conflicting_tying_flags_follow_architecture(model_type: str) -> None:
+    from transformers import AutoConfig
+
+    config: dict = {
+        "model_type": model_type,
+        "tie_word_embeddings": False,
+        "text_config": {"tie_word_embeddings": True},
+    }
+    assert has_tied_embeddings(config) == AutoConfig.for_model(**config).tie_word_embeddings
+
+
+def test_shared_head_with_stale_config() -> None:
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    config = LlamaConfig(
+        architectures=["LlamaForCausalLM"],
+        vocab_size=8,
+        hidden_size=4,
+        num_hidden_layers=0,
+        num_attention_heads=1,
+        tie_word_embeddings=True,
+    )
+    model = LlamaForCausalLM(config)
+    model.config.tie_word_embeddings = False
+    embed = model.get_parameter("model.embed_tokens.weight").detach().clone()
+    merge_adapter_weights(model, *_make_unembed_adapter(8, 4))
+    assert torch.equal(model.get_parameter("model.embed_tokens.weight"), embed)
+    torch.testing.assert_close(model.lm_head.weight, embed + 1)
+
+
 class TestUnembedTokensVisionRemap:
-    """Tests for unembed_tokens → lm_head / embed_tokens remap in vision models."""
+    """Tests for unembed_tokens → lm_head remap in vision models."""
 
     VOCAB = 8
     HIDDEN = 4
@@ -1508,18 +1540,11 @@ class TestUnembedTokensVisionRemap:
     def _make_profile(self, **kwargs: Any) -> MergeProfile:
         return MergeProfile(model_family="qwen3_5", split_qkv_projections=True, **kwargs)
 
-    def test_tied_embeddings_merges_into_embed_tokens(self):
-        embed = torch.zeros(self.VOCAB, self.HIDDEN)
-        state_dict: dict[str, torch.Tensor] = {
-            "model.language_model.embed_tokens.weight": embed,
-        }
+    def test_missing_output_head_never_falls_back_to_inputs(self):
         profile = self._make_profile(has_language_model_prefix=True)
-        adapter_weights, config = _make_unembed_adapter(self.VOCAB, self.HIDDEN)
-        ops = plan_merge_ops(adapter_weights, config, set(state_dict.keys()), profile)
-        for op_list in ops.values():
-            for op in op_list:
-                apply_merge_op(state_dict, op)
-        assert torch.allclose(embed, torch.ones(self.VOCAB, self.HIDDEN))
+        adapter, config = _make_unembed_adapter(self.VOCAB, self.HIDDEN)
+        with pytest.raises(WeightsMergeError, match="lm_head"):
+            plan_merge_ops(adapter, config, {"model.language_model.embed_tokens.weight"}, profile)
 
     def test_non_tied_embeddings_merges_into_lm_head(self):
         embed = torch.zeros(self.VOCAB, self.HIDDEN)

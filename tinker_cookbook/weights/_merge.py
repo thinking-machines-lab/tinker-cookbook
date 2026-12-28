@@ -13,6 +13,7 @@ the shared primitives they compose and the dispatch layer that routes to them.
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -545,6 +546,24 @@ def apply_merge_op(tensors: dict[str, torch.Tensor], op: MergeOp) -> None:
 # ---------------------------------------------------------------------------
 
 
+def has_tied_embeddings(config: dict) -> bool:
+    """Local config.json files may omit the architecture's default tying setting."""
+    from transformers import AutoConfig
+
+    key = "tie_word_embeddings"
+    text = config.get("text_config") or {}
+    if key not in config and text.get(key):
+        return True
+    # Transformers resolves architecture defaults and conflicting flags (e.g. Qwen2-VL).
+    if key not in config or (not config[key] and text.get(key)):
+        try:
+            resolved = AutoConfig.for_model(**deepcopy(config))
+            return bool(getattr(resolved, key, text.get(key)))
+        except (TypeError, ValueError):
+            return False  # Never infer tying for an unknown architecture.
+    return bool(config[key])
+
+
 def merge_adapter_weights(
     base_model: torch.nn.Module, adapter_weights: dict[str, torch.Tensor], config: dict
 ) -> None:
@@ -571,6 +590,8 @@ def merge_adapter_weights(
             names don't map to any model weight.
         ValueError: If tensor shapes are incompatible.
     """
+    from transformers import PreTrainedModel
+
     model_state_dict = base_model.state_dict()
     model_state_keys = set(model_state_dict.keys())
 
@@ -587,6 +608,17 @@ def merge_adapter_weights(
     profile = detect_merge_profile(model_config, model_state_keys)
 
     ops = plan_merge_ops(adapter_weights, config, model_state_keys, profile)
+    if "lm_head.weight" in ops and isinstance(base_model, PreTrainedModel):
+        head = base_model.get_parameter("lm_head.weight")
+        # The live parameters can still be shared even if the config says otherwise.
+        if head.is_set_to(base_model.get_input_embeddings().get_parameter("weight")):
+            base_model.get_submodule("lm_head").weight = torch.nn.Parameter(
+                head.detach().clone(), requires_grad=head.requires_grad
+            )
+            model_state_dict = base_model.state_dict()
+        base_model.config.tie_word_embeddings = False
+        base_model.config.get_text_config().tie_word_embeddings = False
+
     for op_list in ops.values():
         for op in op_list:
             apply_merge_op(model_state_dict, op)
