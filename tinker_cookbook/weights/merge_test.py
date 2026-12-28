@@ -990,6 +990,17 @@ class TestPlanMergeOps:
         ops = plan_merge_ops(adapter, {"lora_alpha": 1, "r": 1}, keys, profile)
         assert "lm_head.weight" in ops
 
+    @pytest.mark.parametrize("head", ["model.llm.unembed.weight", "language_model.lm_head.weight"])
+    def test_inkling_output_head(self, head: str) -> None:
+        keys = {"model.llm.embed.weight", "model.llm.unembed.weight", head}
+        profile = detect_merge_profile({"model_type": "inkling2_loop"}, keys)
+        adapter = {
+            "language_model.lm_head.lora_A.weight": torch.ones(1, 4),
+            "language_model.lm_head.lora_B.weight": torch.ones(8, 1),
+        }
+        ops = plan_merge_ops(adapter, {"lora_alpha": 1, "r": 1}, keys, profile)
+        assert list(ops) == [head]
+
     def test_missing_key_raises(self):
         keys = {"some.other.weight"}
         profile = MergeProfile()
