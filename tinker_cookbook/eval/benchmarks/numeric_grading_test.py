@@ -19,6 +19,25 @@ def test_answer_statement_sentence_period(answer: str, marker: str):
 
 
 @pytest.mark.parametrize(
+    ("response", "expected"),
+    [
+        ("The answer is 5. Wait, I forgot the tax. The answer is 7.", "7"),
+        ("Answer: 5. Let me recheck. Answer: $1,234.50.", "1234.50"),
+        ("The answer is 5. Wait, the answer is **7**.", "7"),
+        ("The answer is **7**, in **2** steps.", "7"),
+        ("The answer is 7. The answer is correct.", "7"),
+        ("The answer is, after all, 42.", "42"),
+        ("The answer is - as shown - 42", "42"),
+        ("**Answer:** 48/2 = 24", "24"),
+    ],
+)
+def test_last_answer_statement_wins(response: str, expected: str):
+    assert extract_gsm8k_answer(response).rstrip(".") == expected
+    assert check_gsm8k(response, expected)
+    assert not check_gsm8k(response, "5")
+
+
+@pytest.mark.parametrize(
     "response",
     [
         "Total: _**123**_. We used 2 steps.",
