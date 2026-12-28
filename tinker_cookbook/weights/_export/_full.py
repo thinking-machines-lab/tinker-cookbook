@@ -15,10 +15,9 @@ from transformers import (
     AutoConfig,
     AutoModelForCausalLM,
     AutoModelForImageTextToText,
-    PretrainedConfig,
-    PreTrainedModel,
 )
 
+from tinker_cookbook.exceptions import WeightsMergeError
 from tinker_cookbook.weights._artifacts import load_adapter_weights
 from tinker_cookbook.weights._export import (
     cleanup_on_failure,
@@ -26,7 +25,7 @@ from tinker_cookbook.weights._export import (
     is_multimodal_from_dict,
     save_tokenizer_and_processor,
 )
-from tinker_cookbook.weights._merge import merge_adapter_weights
+from tinker_cookbook.weights._merge import has_tied_embeddings, merge_adapter_weights
 
 logger = logging.getLogger(__name__)
 
@@ -65,9 +64,19 @@ def build_full(
     try:
         logger.info("Loading base model: %s (dtype=%s)", base_model, dtype)
         config = AutoConfig.from_pretrained(base_model, trust_remote_code=trust_remote_code)
-        hf_model = _load_model(
-            config, base_model, torch_dtype=torch_dtype, trust_remote_code=trust_remote_code
+        auto_cls = AutoModelForImageTextToText if is_multimodal(config) else AutoModelForCausalLM
+        loaded = auto_cls.from_pretrained(
+            base_model,
+            config=config,
+            dtype=torch_dtype,
+            trust_remote_code=trust_remote_code,
+            output_loading_info=True,
         )
+        assert isinstance(loaded, tuple)  # output_loading_info=True
+        hf_model, info = loaded
+        # Transformers initializes missing parameters. Never merge into a random output head.
+        if "lm_head.weight" in info["missing_keys"] and not has_tied_embeddings(config_dict):
+            raise WeightsMergeError("Missing lm_head.weight in untied base checkpoint")
 
         logger.info("Merging adapter weights")
         merge_adapter_weights(hf_model, adapter_weights, adapter_config)
@@ -81,16 +90,3 @@ def build_full(
     except Exception:
         cleanup_on_failure(out)
         raise
-
-
-def _load_model(
-    config: PretrainedConfig,
-    model_path: str,
-    *,
-    torch_dtype: torch.dtype,
-    trust_remote_code: bool,
-) -> PreTrainedModel:
-    auto_cls = AutoModelForImageTextToText if is_multimodal(config) else AutoModelForCausalLM
-    return auto_cls.from_pretrained(
-        model_path, dtype=torch_dtype, trust_remote_code=trust_remote_code
-    )

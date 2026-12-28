@@ -1499,6 +1499,25 @@ def _make_unembed_adapter(
     return adapter_weights, {"lora_alpha": 1, "r": rank}
 
 
+def test_shared_head_with_stale_config() -> None:
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    config = LlamaConfig(
+        architectures=["LlamaForCausalLM"],
+        vocab_size=8,
+        hidden_size=4,
+        num_hidden_layers=0,
+        num_attention_heads=1,
+        tie_word_embeddings=True,
+    )
+    model = LlamaForCausalLM(config)
+    model.config.tie_word_embeddings = False
+    embed = model.get_parameter("model.embed_tokens.weight").detach().clone()
+    merge_adapter_weights(model, *_make_unembed_adapter(8, 4))
+    assert torch.equal(model.get_parameter("model.embed_tokens.weight"), embed)
+    torch.testing.assert_close(model.lm_head.weight, embed + 1)
+
+
 class TestUnembedTokensVisionRemap:
     """Tests for unembed_tokens → lm_head remap in vision models."""
 

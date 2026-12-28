@@ -577,6 +577,8 @@ def merge_adapter_weights(
             names don't map to any model weight.
         ValueError: If tensor shapes are incompatible.
     """
+    from transformers import PreTrainedModel
+
     model_state_dict = base_model.state_dict()
     model_state_keys = set(model_state_dict.keys())
 
@@ -593,15 +595,16 @@ def merge_adapter_weights(
     profile = detect_merge_profile(model_config, model_state_keys)
 
     ops = plan_merge_ops(adapter_weights, config, model_state_keys, profile)
-    if "lm_head.weight" in ops and config_obj is not None and has_tied_embeddings(model_config):
-        # Both state dict entries share storage. Replace the parameter on the model itself.
+    if "lm_head.weight" in ops and isinstance(base_model, PreTrainedModel):
         head = base_model.get_parameter("lm_head.weight")
-        base_model.get_submodule("lm_head").weight = torch.nn.Parameter(
-            head.detach().clone(), requires_grad=head.requires_grad
-        )
-        config_obj.tie_word_embeddings = False
-        config_obj.get_text_config().tie_word_embeddings = False
-        model_state_dict = base_model.state_dict()
+        # The live parameters can still be shared even if the config says otherwise.
+        if head.is_set_to(base_model.get_input_embeddings().get_parameter("weight")):
+            base_model.get_submodule("lm_head").weight = torch.nn.Parameter(
+                head.detach().clone(), requires_grad=head.requires_grad
+            )
+            model_state_dict = base_model.state_dict()
+        base_model.config.tie_word_embeddings = False
+        base_model.config.get_text_config().tie_word_embeddings = False
 
     for op_list in ops.values():
         for op in op_list:

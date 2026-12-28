@@ -1,16 +1,14 @@
-"""Unit tests for build_hf_model strategy dispatch and the sharded export path.
-
-Uses synthetic safetensors files and adapter weights to test the shard-by-shard
-pipeline end-to-end without requiring real HF models or network access.
-"""
+"""Offline tests for full and sharded export using synthetic checkpoints."""
 
 import json
+from functools import partial
 from pathlib import Path
 
 import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
+from tinker_cookbook.exceptions import WeightsMergeError
 from tinker_cookbook.weights._export import _TOKENIZER_AND_PROCESSOR_FILES, build_hf_model
 
 # ---------------------------------------------------------------------------
@@ -113,22 +111,33 @@ class TestBuildHfModelDispatch:
 
 
 # ---------------------------------------------------------------------------
-# Shard-by-shard end-to-end (single shard)
+# Single-shard checkpoints
 # ---------------------------------------------------------------------------
 
 
-class TestBuildShardedSingleShard:
-    """End-to-end test of shard-by-shard merge with a single-shard synthetic model."""
-
+class TestSingleShard:
+    @pytest.mark.parametrize("strategy", ["shard", "full"])
     @pytest.mark.parametrize("tied", [True, False])
-    def test_output_only_lora(self, tmp_path: Path, tied: bool) -> None:
+    @pytest.mark.parametrize("has_head", [True, False])
+    def test_output_only_lora(
+        self, tmp_path: Path, strategy: str, tied: bool, has_head: bool
+    ) -> None:
         base, adapter, out = tmp_path / "base", tmp_path / "adapter", tmp_path / "out"
         embed = torch.arange(8, dtype=torch.float32).reshape(4, 2)
         head = embed if tied else -embed
-        state = {"model.embed_tokens.weight": embed}
-        if not tied:
-            state["lm_head.weight"] = head
-        _create_synthetic_model(base, {"model_type": "llama", "tie_word_embeddings": tied}, state)
+        state = {"model.embed_tokens.weight": embed, "model.norm.weight": torch.ones(2)}
+        if has_head:
+            state["lm_head.weight"] = head.clone()
+        config = {
+            "architectures": ["LlamaForCausalLM"],
+            "model_type": "llama",
+            "hidden_size": 2,
+            "num_attention_heads": 1,
+            "num_hidden_layers": 0,
+            "vocab_size": 4,
+            "tie_word_embeddings": tied,
+        }
+        _create_synthetic_model(base, config, state)
         prefix = "base_model.model.model.unembed_tokens"
         _create_adapter(
             adapter,
@@ -139,7 +148,20 @@ class TestBuildShardedSingleShard:
             {"lora_alpha": 2, "r": 1},
         )
 
-        build_hf_model(base_model=str(base), adapter_path=str(adapter), output_path=str(out))
+        export = partial(
+            build_hf_model,
+            base_model=str(base),
+            adapter_path=str(adapter),
+            output_path=str(out),
+            merge_strategy=strategy,
+        )
+        if not tied and not has_head:
+            with pytest.raises(WeightsMergeError, match="lm_head"):
+                export()
+            assert not out.exists()
+            return
+
+        export()
         merged = _load_output_tensors(out)
         assert torch.equal(merged["model.embed_tokens.weight"], embed)
         assert torch.equal(merged["lm_head.weight"], head + 2)
