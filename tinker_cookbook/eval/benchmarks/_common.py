@@ -361,8 +361,8 @@ def extract_number(text: str) -> str:
 def extract_gsm8k_answer(text: str) -> str:
     """Extract numeric answer from a model response.
 
-    Tries ``\\boxed{}``, ``#### <answer>``, ``answer is/answer:`` patterns,
-    then falls back to the last number in the text.
+    Tries ``\\boxed{}``, ``#### <answer>``, the last ``answer is/answer:``
+    statement, then falls back to the last number in the text.
 
     Returns:
         Extracted numeric string, or ``""`` if no number is found.
@@ -375,9 +375,14 @@ def extract_gsm8k_answer(text: str) -> str:
     if hash_match:
         return extract_number(hash_match.group(1))
 
-    answer_match = re.search(r"(?:answer is|answer:)\s*\$?([0-9,.-]+)", text, re.IGNORECASE)
-    if answer_match:
-        return answer_match.group(1).strip().replace(",", "").rstrip(".")
+    # Bind to the last answer statement, so a self-correction
+    # ("The answer is 5. Wait, the answer is 7.") grades as 7. The capture needs
+    # a digit: "The answer is, after all, 42" must not extract the comma.
+    answer_matches = re.findall(
+        r"(?:answer is|answer:)\s*\**\$?([0-9,.-]*\d[0-9,.-]*)", text, re.IGNORECASE
+    )
+    if answer_matches:
+        return answer_matches[-1].replace(",", "").rstrip(".")
 
     # Bold pattern: **123** or **$123.00** (common in chat model responses).
     # A ** that directly follows an operand is an exponent (c**2), not bold,
