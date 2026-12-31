@@ -261,6 +261,27 @@ class TestSampleChatCompletion:
         assert result.termination.is_stop_sequence
 
     @pytest.mark.asyncio
+    async def test_system_prompt_as_content_parts_with_tools(self) -> None:
+        """A client may send the system prompt as a list of parts, as smolagents does."""
+
+        async def prompt_token_ids(system: str | list[dict[str, str]]) -> list[int]:
+            result = await _sample_chat_completion(
+                sampling_client=_sampling_client(_sampled_reply("done")),
+                renderer=RENDERER,
+                messages=[
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": "Hi"},
+                ],
+                tools=SEARCH_TOOLS,
+            )
+            return result.prompt_token_ids
+
+        as_parts = await prompt_token_ids([{"type": "text", "text": "Be helpful."}])
+
+        assert as_parts == await prompt_token_ids("Be helpful.")
+        assert "Be helpful." in RENDERER.tokenizer.decode(as_parts)
+
+    @pytest.mark.asyncio
     async def test_custom_stop_sequences(self) -> None:
         # The caller's stop ends the reply, so no end token was sampled.
         reply = _sampled_reply("ok")[:-1]
