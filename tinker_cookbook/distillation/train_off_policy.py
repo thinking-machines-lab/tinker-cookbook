@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from pathlib import Path
 from typing import Any
 
@@ -282,21 +283,40 @@ class _CompositeSupervisedDataset:
         self._datasets = datasets
         self._batch_size = batch_size
 
+        if len(datasets) != len(weights):
+            raise ConfigurationError(
+                f"Number of datasets ({len(datasets)}) must match number of weights ({len(weights)})"
+            )
         if batch_size < len(weights):
             raise ConfigurationError(
                 f"batch_size ({batch_size}) must be >= number of domains ({len(weights)})"
             )
+        if any(not math.isfinite(w) or w <= 0 for w in weights):
+            raise ConfigurationError("All domain weights must be finite and positive")
 
-        total_weight = sum(weights)
-        self._counts: list[int] = []
-        remaining = batch_size
-        for i, w in enumerate(weights):
-            if i == len(weights) - 1:
-                self._counts.append(remaining)
-            else:
-                count = max(1, round(batch_size * w / total_weight))
-                self._counts.append(count)
-                remaining -= count
+        if not weights:
+            self._counts: list[int] = []
+        else:
+            total_weight = sum(weights)
+            quotas = [batch_size * w / total_weight for w in weights]
+            counts = [max(1, math.floor(q)) for q in quotas]
+            diff = batch_size - sum(counts)
+            if diff > 0:
+                order = sorted(
+                    range(len(weights)),
+                    key=lambda i: (quotas[i] - counts[i], -i),
+                    reverse=True,
+                )
+                for idx in order[:diff]:
+                    counts[idx] += 1
+            while diff < 0:
+                idx = min(
+                    (i for i, c in enumerate(counts) if c > 1),
+                    key=lambda i: (quotas[i] - counts[i], -i),
+                )
+                counts[idx] -= 1
+                diff += 1
+            self._counts = counts
 
         self._length = min(len(ds) for ds in datasets) if datasets else 0
 
