@@ -88,25 +88,8 @@ def _prepare_messages_with_tools(
     messages: list[CookbookMessage],
     tools: list[dict[str, Any]],
 ) -> list[CookbookMessage]:
-    """Inject tool declarations into the message list.
-
-    Extracts the system message (if any), passes it to
-    ``conversation_prefix_with_tools``, and prepends the resulting prefix
-    messages to the remaining conversation.
-    """
-    tool_specs = openai_tools_to_tinker(tools)
-
-    # Split out system message if present
-    system_prompt = ""
-    remaining: list[CookbookMessage]
-    if messages and messages[0]["role"] == "system":
-        content = messages[0].get("content") or ""
-        system_prompt = content if isinstance(content, str) else ""
-        remaining = list(messages[1:])
-    else:
-        remaining = list(messages)
-
-    return conversation_prefix_with_tools(tool_specs, system_prompt) + remaining
+    """Declare the tools ahead of the conversation, which keeps its own system message."""
+    return conversation_prefix_with_tools(openai_tools_to_tinker(tools)) + messages
 
 
 async def _sample_chat_completion(
