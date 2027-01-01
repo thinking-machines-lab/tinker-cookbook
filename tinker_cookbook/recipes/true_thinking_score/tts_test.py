@@ -1,12 +1,19 @@
 """Unit tests for TTS computation utilities (no API needed)."""
 
+import asyncio
+import math
 import random
+from types import SimpleNamespace
+from typing import cast
 
 import pytest
+import tinker
 from tml_renderers import renderers
 
+from tinker_cookbook.recipes.true_thinking_score import tts
 from tinker_cookbook.recipes.true_thinking_score.tts import (
     _early_exit_sequence,
+    compute_early_exit_confidence,
     has_numbers,
     is_self_verification_step,
     perturb_numbers,
@@ -155,3 +162,74 @@ def test_early_exit_answer_starts_on_its_own_token(renderer):
     assert end == len(tokens)
     assert renderer.tokenizer.decode(tokens[start:end]) == "-3}"
     assert renderer.tokenizer.decode(tokens[:start]).endswith("The answer is \\boxed{")
+
+
+def test_compute_early_exit_confidence_aligns_logprobs_to_answer_tokens():
+    """compute_logprobs returns logprobs[i] = log P(token[i] | token[:i]) with logprobs[0] = None."""
+    renderer = renderers.Qwen35()
+    question = "What is 4 - 7?"
+    cot_prefix = "It is -3."
+    answer_str = "-3"
+
+    _, answer_start, answer_end = _early_exit_sequence(renderer, question, cot_prefix, answer_str)
+    assert answer_end - answer_start >= 2
+
+    # Assign distinctive logprobs to every prefix token, the answer tokens, and index 0.
+    answer_logprobs = [-0.5 * (i + 1) for i in range(answer_end - answer_start)]
+    full_logprobs: list[float | None] = [None] + [-10.0] * (answer_start - 1) + answer_logprobs
+
+    captured_prompts: list[list[int]] = []
+
+    async def _fake_compute_logprobs(prompt: tinker.ModelInput) -> list[float | None]:
+        toks = prompt.to_ints()
+        captured_prompts.append(toks)
+        assert len(full_logprobs) == len(toks)
+        return full_logprobs
+
+    sampling_client = SimpleNamespace(compute_logprobs=_fake_compute_logprobs)
+
+    confidence = asyncio.run(
+        compute_early_exit_confidence(
+            sampling_client=cast(tinker.SamplingClient, sampling_client),
+            renderer=renderer,
+            question=question,
+            cot_prefix=cot_prefix,
+            answer_str=answer_str,
+        )
+    )
+
+    assert len(captured_prompts) == 1
+    assert confidence == pytest.approx(math.exp(sum(answer_logprobs)))
+
+
+def test_compute_early_exit_confidence_single_token_answer(monkeypatch: pytest.MonkeyPatch):
+    """For a 1-token answer, only logprobs[answer_start] should be scored."""
+    renderer = renderers.Qwen35()
+    question = "What is 2 + 5?"
+    cot_prefix = "2 + 5 = 7."
+    answer_str = "7"
+    monkeypatch.setattr(tts, "EARLY_EXIT_SUFFIX", "")
+
+    _, answer_start, answer_end = _early_exit_sequence(renderer, question, cot_prefix, answer_str)
+    assert answer_end == answer_start + 1
+
+    # Index 0 is None, prefix tokens have -10.0, the single answer token has -0.2.
+    full_logprobs: list[float | None] = [None] + [-10.0] * (answer_start - 1) + [-0.2]
+
+    async def _fake_compute_logprobs(prompt: tinker.ModelInput) -> list[float | None]:
+        assert len(prompt.to_ints()) == len(full_logprobs)
+        return full_logprobs
+
+    sampling_client = SimpleNamespace(compute_logprobs=_fake_compute_logprobs)
+
+    confidence = asyncio.run(
+        compute_early_exit_confidence(
+            sampling_client=cast(tinker.SamplingClient, sampling_client),
+            renderer=renderer,
+            question=question,
+            cot_prefix=cot_prefix,
+            answer_str=answer_str,
+        )
+    )
+
+    assert confidence == pytest.approx(math.exp(-0.2))
