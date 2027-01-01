@@ -83,8 +83,16 @@ def test_qwen_renderer_honors_image_part_encoding():
 
 def test_image_encoding_is_retained_in_serialized_url_message():
     assert content_to_jsonable(
-        [ImagePart(type="image", image="https://example.org/a.png", encoding="png")]
-    ) == [{"type": "image", "image": "https://example.org/a.png", "encoding": "png"}]
+        [
+            {"type": "text", "text": "look"},
+            ImagePart(type="image", image="https://example.org/default.png"),
+            ImagePart(type="image", image="https://example.org/a.png", encoding="png"),
+        ]
+    ) == [
+        {"type": "text", "text": "look"},
+        {"type": "image", "image": "https://example.org/default.png"},
+        {"type": "image", "image": "https://example.org/a.png", "encoding": "png"},
+    ]
 
 
 def _decode_uri(uri: str) -> Image.Image:

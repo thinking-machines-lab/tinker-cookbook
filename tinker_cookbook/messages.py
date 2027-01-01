@@ -294,8 +294,8 @@ def content_to_jsonable(content: Content) -> str | list[dict[str, Any]]:
             image_part: dict[str, Any] = {"type": "image"}
             if isinstance(image, str):
                 image_part["image"] = image
-        if "encoding" in part:
-            image_part["encoding"] = part["encoding"]
+            if "encoding" in part:
+                image_part["encoding"] = part["encoding"]
             result.append(image_part)
         else:
             raise RendererError(f"Unknown content part type: {part['type']}")
