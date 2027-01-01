@@ -3,7 +3,7 @@
 import tinker
 
 from tinker_cookbook.completers import TokensWithLogprobs
-from tinker_cookbook.rl.data_processing import trajectory_to_data
+from tinker_cookbook.rl.data_processing import compute_datum_split_metrics, trajectory_to_data
 from tinker_cookbook.rl.types import PARSE_ERROR_MASKED_METRIC_KEY, Trajectory, Transition
 
 Prompt = tinker.PromptProvenanceSpan
@@ -33,6 +33,44 @@ def _data(*transitions: Transition, include_provenance: bool = True) -> list[tin
         traj_advantage=1.0,
         include_provenance=include_provenance,
     )
+
+
+def test_datum_split_metrics_count_only_adjacent_inputs_of_same_trajectory():
+    # The second observation rewrites token 3, then extends normally in turn 3.
+    datums = _data(
+        _transition([1, 2, 3], [4], "a"),
+        _transition([1, 2, 9], [10], "b"),
+        _transition([1, 2, 9, 10, 11], [12], "c"),
+    )
+    # A different trajectory has a common prefix too, but is not a split.
+    datums += _data(_transition([1, 2, 3], [4], "d"))
+    assert compute_datum_split_metrics(
+        datums,
+        [
+            {"group_idx": 0, "traj_idx": 0},
+            {"group_idx": 0, "traj_idx": 0},
+            {"group_idx": 1, "traj_idx": 0},
+        ],
+    ) == {
+        "data/datum/count": 3,
+        "data/datum/prefix_splits": 1,
+        "data/datum/split_trajectories": 1,
+        "data/datum/repeated_prefix_input_tokens": 2,
+        "data/datum/input_tokens": 11,
+    }
+
+
+def test_datum_split_metrics_empty_and_non_overlapping_splits():
+    assert all(value == 0 for value in compute_datum_split_metrics([], []).values())
+    datums = _data(
+        _transition([1, 2], [3], "a"),
+        _transition([4, 5], [6], "b"),
+        _transition([7, 8], [9], "c"),
+    )
+    metrics = compute_datum_split_metrics(datums, [{"group_idx": 0, "traj_idx": 0}] * 3)
+    assert metrics["data/datum/prefix_splits"] == 2
+    assert metrics["data/datum/split_trajectories"] == 1
+    assert metrics["data/datum/repeated_prefix_input_tokens"] == 0
 
 
 class TestProvenanceSpans:
