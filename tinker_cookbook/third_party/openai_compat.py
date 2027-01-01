@@ -109,7 +109,7 @@ def tinker_messages_to_openai(messages: Sequence[Message]) -> OpenAIChatInput:
     - All ``tool_declare`` messages merge into ``tools``. Without one, the result has no ``tools``.
     - The thinking parts of a message join with ``"\\n"`` into one ``reasoning_content``.
     - Local images and audio become inline ``image_url`` and ``input_audio`` parts. An http(s)
-      image URL stays unchanged.
+      image URL stays unchanged unless explicit encoding is requested (requires local data).
     - The conversion drops ``trainable`` and ``unparsed_tool_calls``: OpenAI Chat has no field
       for them.
     - OpenAI's own API rejects a tool call without an ``id``, FLAC audio, and
@@ -189,7 +189,10 @@ def _tinker_message_to_openai(message: Message) -> dict[str, Any]:
                 image = part["image"]
                 # OpenAI accepts a remote URL unchanged; only a local image needs inlining.
                 remote = isinstance(image, str) and urlparse(image).scheme in ("http", "https")
-                url = image if remote else image_to_data_uri(image)
+                encoding = part.get("encoding")
+                if remote and encoding is not None:
+                    raise ValueError("ImagePart.encoding requires local or inline image data")
+                url = image if remote else image_to_data_uri(image, encoding=encoding)
                 parts.append({"type": "image_url", "image_url": {"url": url}})
             elif part["type"] == "audio":
                 parts.append(
