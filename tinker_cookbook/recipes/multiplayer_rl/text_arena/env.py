@@ -82,6 +82,7 @@ class TwoPlayerCoordinator:
         async with self.condition:
             # Ensure it's actually this player's turn
             before_player_id = self.current_player_id
+            before_turn = self.state.turn
 
             if not self.game_done and (self.current_player_id != player_id):
                 raise ValueError(
@@ -93,8 +94,10 @@ class TwoPlayerCoordinator:
             if done:
                 self.shared_env.close()
             else:
-                # we will know that the move is illegal if the next player's id has not changed after the move
-                if self.current_player_id == before_player_id:
+                # After an illegal move, TextArena leaves both the player and the turn counter
+                # unchanged. The player alone is not enough: in many games a legal move can keep
+                # the turn.
+                if self.current_player_id == before_player_id and self.state.turn == before_turn:
                     self.illegal_player_id = before_player_id
 
             # Notify all waiting players about the state change
@@ -122,16 +125,19 @@ class TwoPlayerEnv(Env):
         return STOP_CONDITION  # TextArena envs look for action in square brackets
 
     async def wait_for_turn(self) -> None:
-        """If the game is not done, wait until the opponent's to finish playing their turn"""
-        if not self.coordinator.game_done:
-            if self.self_play:
-                await self.coordinator.wait_across_env(self.player_id)
-            else:
+        """Wait until it is this player's turn or the game is done."""
+        if self.self_play:
+            await self.coordinator.wait_across_env(self.player_id)
+        else:
+            # the opponent may move several times in a row
+            while (
+                not self.coordinator.game_done
+                and self.coordinator.current_player_id != self.player_id
+            ):
                 await self.opponent_step()
 
     async def initial_observation(self) -> tuple[Observation, StopCondition]:
-        if self.player_id != 0:
-            await self.wait_for_turn()
+        await self.wait_for_turn()  # the game decides who starts, and it is not always player 0
         return self.get_observation(), self.stop_condition
 
     async def opponent_step(self) -> None:
