@@ -1,8 +1,12 @@
 """Tests for Storage protocol and LocalStorage."""
 
 import asyncio
+import json
+import os
 import pickle
+import threading
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -107,6 +111,44 @@ class TestLocalStorage:
         s = LocalStorage(tmp_path)
         restored = pickle.loads(pickle.dumps(s))
         assert restored.root == s.root
+
+    def test_concurrent_writes_do_not_collide(self, tmp_path: Path) -> None:
+        s = LocalStorage(tmp_path)
+        n_threads = 8
+        n_writes = 50
+        barrier = threading.Barrier(n_threads)
+        errors: list[BaseException] = []
+
+        def worker(tid: int) -> None:
+            try:
+                barrier.wait()
+                for i in range(n_writes):
+                    payload = json.dumps({"tid": tid, "i": i}).encode()
+                    s.write("shared.json", payload)
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(t,)) for t in range(n_threads)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert errors == []
+        parsed = json.loads(s.read("shared.json"))
+        assert set(parsed.keys()) == {"tid", "i"}
+        leftover_tmps = [p for p in tmp_path.iterdir() if p.name.endswith(".tmp")]
+        assert leftover_tmps == []
+
+    def test_write_cleans_up_temp_file_on_error(self, tmp_path: Path) -> None:
+        s = LocalStorage(tmp_path)
+        with patch("tinker_cookbook.stores.storage.os.replace", side_effect=OSError("disk full")):
+            with pytest.raises(OSError, match="disk full"):
+                s.write("failing.txt", b"payload")
+        leftover_tmps = [p for p in tmp_path.iterdir() if p.name.endswith(".tmp")]
+        assert leftover_tmps == []
+        assert not s.exists("failing.txt")
+        assert os.path.exists(tmp_path)
 
 
 class TestAsyncStorage:

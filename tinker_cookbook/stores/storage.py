@@ -36,12 +36,38 @@ import contextlib
 import logging
 import os
 import posixpath
+import secrets
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 logger = logging.getLogger(__name__)
+
+
+def _write_atomic(full: Path, data: bytes) -> None:
+    """Write bytes to a unique sibling temp file and atomically replace ``full``."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    while True:
+        tmp = full.with_name(f".{full.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp")
+        try:
+            fd = os.open(tmp, flags, 0o666)
+            break
+        except FileExistsError:
+            continue
+    try:
+        f = os.fdopen(fd, "wb")
+    except BaseException:
+        os.close(fd)
+        tmp.unlink(missing_ok=True)
+        raise
+    try:
+        with f:
+            f.write(data)
+        os.replace(tmp, full)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _to_float_mtime(value: float | datetime) -> float:
@@ -243,10 +269,9 @@ class LocalStorage:
         """See :meth:`Storage.write`."""
         full = self._resolve(path)
         full.parent.mkdir(parents=True, exist_ok=True)
-        # Write to a sibling temp file and rename so readers never see a partial file.
-        tmp = full.with_name(f".{full.name}.{os.getpid()}.tmp")
-        tmp.write_bytes(data)
-        os.replace(tmp, full)
+        # Write to a unique sibling temp file and rename so readers never see a partial file
+        # and concurrent writers never collide on the same temp path.
+        _write_atomic(full, data)
 
     def append(self, path: str, data: bytes) -> None:
         """See :meth:`Storage.append`."""
