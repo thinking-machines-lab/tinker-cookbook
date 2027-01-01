@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import os
 from functools import cache
-from typing import TYPE_CHECKING, Any, TypeAlias
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 
 from PIL import Image
 
@@ -55,17 +55,26 @@ def get_image_processor(model_name: str) -> ImageProcessor:
     return processor
 
 
-def image_to_data_uri(image: Any) -> str:
-    """Materialize a local image into a base64 ``data:`` URI: PNG if it has transparency, else JPEG.
+def image_to_data_uri(image: Any, *, encoding: Literal["jpeg", "png"] | None = None) -> str:
+    """Materialize a local image into a base64 ``data:`` URI.
 
-    Accepts a ``PIL.Image.Image``, a ``data:`` URI (returned unchanged), or a local file
-    path / ``file://`` URI. Remote URLs (``http(s)``, ``gs``, ``s3``, ...) are refused:
+    By default, data URIs are returned unchanged and newly encoded images use PNG
+    if they have transparency, otherwise JPEG. Explicit encoding controls the
+    output format, including for data URI inputs, and PNG preserves decoded RGB
+    pixels and transparency without JPEG loss.
+
+    Accepts a ``PIL.Image.Image``, a ``data:`` URI, or a local file path / ``file://`` URI.
+    Remote URLs (``http(s)``, ``gs``, ``s3``, ...) are refused:
     callers should materialize remote assets into local inputs (files or in-memory base64 data) first.
     """
     import base64
     import io
     from pathlib import Path
     from urllib.parse import unquote, urlparse
+    from urllib.request import urlopen
+
+    if encoding not in (None, "jpeg", "png"):
+        raise ValueError(f"Unsupported image encoding: {encoding!r}")
 
     def open_local_image(path: Path) -> Image.Image:
         with Image.open(path.expanduser()) as opened:
@@ -74,10 +83,13 @@ def image_to_data_uri(image: Any) -> str:
     if isinstance(image, Image.Image):
         pil_image = image
     elif isinstance(image, str):
-        if image.startswith("data:"):
+        if image.startswith("data:") and encoding is None:
             return image
         parsed = urlparse(image)
-        if parsed.scheme == "":
+        if parsed.scheme == "data":
+            with urlopen(image) as response, Image.open(io.BytesIO(response.read())) as opened:
+                pil_image = opened.copy()
+        elif parsed.scheme == "":
             pil_image = open_local_image(Path(image))
         elif parsed.scheme == "file" and parsed.netloc in ("", "localhost"):
             pil_image = open_local_image(Path(unquote(parsed.path)))
@@ -90,6 +102,12 @@ def image_to_data_uri(image: Any) -> str:
         raise TypeError(f"image must be a PIL.Image.Image or str; got {type(image)!r}")
 
     buf = io.BytesIO()
+    if encoding is not None:
+        mode = "RGBA" if encoding == "png" and pil_image.has_transparency_data else "RGB"
+        if pil_image.mode != mode:
+            pil_image = pil_image.convert(mode)
+        pil_image.save(buf, format=encoding.upper())
+        return f"data:image/{encoding};base64," + base64.b64encode(buf.getvalue()).decode("ascii")
     if pil_image.has_transparency_data:
         pil_image.save(buf, format="PNG")
         return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
