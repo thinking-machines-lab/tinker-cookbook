@@ -1,6 +1,18 @@
 import asyncio
+from types import SimpleNamespace
+from typing import cast
 
+import pytest
+import textarena as ta
+from tml_renderers.renderer import Renderer
+
+from tinker_cookbook.completers import MessageCompleter
 from tinker_cookbook.messages import Message
+from tinker_cookbook.recipes.multiplayer_rl.text_arena import env as env_module
+from tinker_cookbook.recipes.multiplayer_rl.text_arena.env import (
+    TwoPlayerCoordinator,
+    TwoPlayerEnv,
+)
 from tinker_cookbook.recipes.multiplayer_rl.text_arena.tictactoe import (
     OptimalOpponent,
     RandomOpponent,
@@ -128,3 +140,106 @@ def test_optimal_vs_optimal_always_draws():
     rewards = env.state.rewards
     assert rewards is not None
     assert rewards[0] == 0 and rewards[1] == 0, f"Expected draw, got {rewards}"
+
+
+# KuhnPoker-v0 has 3 rounds and player 1 starts the first one. Rounds start with alternating
+# players, so the player who closes a round also opens the next one.
+MOVES = ["[check]"]
+
+
+def _kuhn_poker() -> TwoPlayerCoordinator:
+    shared_env = ta.make("KuhnPoker-v0")
+    shared_env.reset(num_players=2)
+    return TwoPlayerCoordinator(shared_env=shared_env)
+
+
+def test_legal_move_that_keeps_the_turn_is_not_illegal():
+    coordinator = _kuhn_poker()
+    assert coordinator.current_player_id == 1
+
+    asyncio.run(coordinator.make_move(1, "[check]"))
+    asyncio.run(coordinator.make_move(0, "[check]"))  # closes round 1, player 0 opens round 2
+
+    assert coordinator.current_player_id == 0
+    assert coordinator.illegal_player_id is None
+    assert not coordinator.game_done
+
+
+@pytest.mark.parametrize("move", ["[9]", "no move"])
+def test_illegal_move_ends_the_game(move: str):
+    shared_env = ta.make("TicTacToe-v0")
+    shared_env.reset(num_players=2)
+    coordinator = TwoPlayerCoordinator(shared_env=shared_env)
+
+    asyncio.run(coordinator.make_move(0, move))
+
+    assert coordinator.illegal_player_id == 0
+    assert coordinator.game_done
+
+
+def test_illegal_move_after_keeping_the_turn_ends_the_game():
+    coordinator = _kuhn_poker()
+    asyncio.run(coordinator.make_move(1, "[check]"))
+    asyncio.run(coordinator.make_move(0, "[check]"))
+
+    asyncio.run(coordinator.make_move(0, "[call]"))  # nothing to call
+
+    assert coordinator.illegal_player_id == 0
+
+
+@pytest.fixture
+def text_renderer(monkeypatch: pytest.MonkeyPatch) -> Renderer:
+    """Keep observations as text and let an action token be an index into MOVES."""
+    monkeypatch.setattr(env_module, "tinker_messages_to_message_list", lambda messages: messages)
+    monkeypatch.setattr(
+        env_module.tml_tinker, "token_spans_to_tinker_model_input", lambda spans: spans
+    )
+    monkeypatch.setattr(env_module, "with_end_token", lambda renderer, tokens: tokens)
+    monkeypatch.setattr(
+        env_module,
+        "parse_reply",
+        lambda parser, tokens: {"role": "assistant", "content": MOVES[tokens[0]]},
+    )
+    renderer = SimpleNamespace(
+        render_for_completion=lambda messages: (messages[0]["content"], object())
+    )
+    return cast(Renderer, renderer)
+
+
+class _CheckingOpponent(MessageCompleter):
+    async def __call__(self, messages: list[Message]) -> Message:
+        return {"role": "assistant", "content": "[check]"}
+
+
+async def _play(env: TwoPlayerEnv) -> float:
+    await env.initial_observation()
+    total = 0.0
+    while True:
+        result = await env.step([0])
+        total += result.reward
+        if result.episode_done:
+            return total
+
+
+def test_self_play_when_player_1_starts(text_renderer: Renderer):
+    coordinator = _kuhn_poker()
+    envs = [TwoPlayerEnv(i, coordinator, True, text_renderer, None) for i in range(2)]
+
+    async def play_both() -> list[float]:
+        return await asyncio.wait_for(asyncio.gather(*(_play(env) for env in envs)), timeout=10)
+
+    rewards = asyncio.run(play_both())
+
+    assert coordinator.illegal_player_id is None
+    assert sorted(rewards) == [-1, 1]  # three rounds for one chip each have a winner
+
+
+@pytest.mark.parametrize("player_id", [0, 1])
+def test_fixed_opponent_when_player_1_starts(text_renderer: Renderer, player_id: int):
+    coordinator = _kuhn_poker()
+    env = TwoPlayerEnv(player_id, coordinator, False, text_renderer, _CheckingOpponent())
+
+    reward = asyncio.run(_play(env))
+
+    assert coordinator.illegal_player_id is None
+    assert reward in (-1, 1)
