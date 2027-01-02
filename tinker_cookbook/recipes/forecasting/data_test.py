@@ -221,3 +221,100 @@ def test_loader_rejects_snapshots_after_market_close(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="snapshot_time must precede close_time"):
         load_prophet_arena_examples(path)
+
+
+def test_loader_tie_breaks_by_submission_id_regardless_of_row_order(tmp_path: Path) -> None:
+    path_a = tmp_path / "order_a.csv"
+    path_b = tmp_path / "order_b.csv"
+    r_sub_a = _row(
+        "event",
+        "sub-a",
+        "2025-09-01T00:00:00Z",
+        "2025-09-02T00:00:00Z",
+        source_summary="From sub-a.",
+    )
+    r_sub_b = _row(
+        "event",
+        "sub-b",
+        "2025-09-01T00:00:00Z",
+        "2025-09-02T00:00:00Z",
+        source_summary="From sub-b.",
+    )
+    _write_csv(path_a, [r_sub_b, r_sub_a])
+    _write_csv(path_b, [r_sub_a, r_sub_b])
+
+    ex_a = load_prophet_arena_examples(path_a)
+    ex_b = load_prophet_arena_examples(path_b)
+    assert ex_a == ex_b
+    assert {e.submission_id for e in ex_a} == {"sub-a"}
+    assert all("From sub-a." in e.reference_material for e in ex_a)
+
+
+def test_loader_rejects_mutated_market_across_snapshots(tmp_path: Path) -> None:
+    path = tmp_path / "mutated.csv"
+    row1 = _row("event", "s1", "2025-09-01T00:00:00Z", "2025-09-03T00:00:00Z", outcome=1)
+    row2 = _row("event", "s2", "2025-09-02T00:00:00Z", "2025-09-03T00:00:00Z", outcome=0)
+    _write_csv(path, [row1, row2])
+    with pytest.raises(ValueError, match="changes across snapshots"):
+        load_prophet_arena_examples(path)
+
+    # Also reject changed title even when mutated row is later than earliest snapshot.
+    row3 = dict(row1, submission_id="s3", snapshot_time="2025-09-02T00:00:00Z")
+    row3["title"] = "Changed event title"
+    _write_csv(path, [row1, row3])
+    with pytest.raises(ValueError, match="changes across snapshots"):
+        load_prophet_arena_examples(path)
+
+
+def test_loader_rejects_missing_columns_and_empty_csv(tmp_path: Path) -> None:
+    empty_csv = tmp_path / "empty.csv"
+    empty_csv.write_text("", encoding="utf-8")
+    with pytest.raises(ValueError, match="missing columns"):
+        load_prophet_arena_examples(empty_csv)
+
+    bad_cols = tmp_path / "bad_cols.csv"
+    _write_csv(bad_cols, [{"submission_id": "s1", "event_ticker": "e1"}])
+    with pytest.raises(ValueError, match="missing columns"):
+        load_prophet_arena_examples(bad_cols)
+
+    # Header-only valid CSV raises no examples found.
+    header_only = tmp_path / "header_only.csv"
+    header_only.write_text(
+        "submission_id,event_ticker,title,snapshot_time,close_time,market_outcome,category,markets,sources\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="no Prophet Arena examples found"):
+        load_prophet_arena_examples(header_only)
+
+
+def test_loader_handles_reordered_columns_and_short_rows(tmp_path: Path) -> None:
+    path = tmp_path / "reordered.csv"
+    full = _row("event", "s1", "2025-09-01T00:00:00Z", "2025-09-02T00:00:00Z")
+    cols = list(reversed(list(full.keys())))
+    with path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=cols)
+        writer.writeheader()
+        writer.writerow(full)
+    examples = load_prophet_arena_examples(path)
+    assert len(examples) == 2
+    assert {e.market for e in examples} == {"Alpha", "Beta"}
+
+    # Truncated row (missing trailing columns) raises expected non-empty ValueError.
+    short_csv = tmp_path / "short.csv"
+    req_cols = [
+        "submission_id",
+        "event_ticker",
+        "title",
+        "snapshot_time",
+        "close_time",
+        "market_outcome",
+        "category",
+        "markets",
+        "sources",
+    ]
+    with short_csv.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(req_cols)
+        writer.writerow(["s1", "e1"])
+    with pytest.raises(ValueError, match="expected non-empty"):
+        load_prophet_arena_examples(short_csv)
