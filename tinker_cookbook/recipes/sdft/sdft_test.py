@@ -8,6 +8,7 @@ import pytest
 import tinker
 import torch
 from tinker.lib.public_interfaces.api_future import AwaitableConcurrentFuture
+from tml_renderers import renderers
 
 from tinker_cookbook.distillation.sdft import (
     DEFAULT_DEMO_TEMPLATE,
@@ -30,17 +31,14 @@ from tinker_cookbook.recipes.sdft.eval import (
     extract_actions,
     extract_xml_answer,
 )
-from tinker_cookbook.renderers import get_renderer
 from tinker_cookbook.tokenizer_utils import get_tokenizer
 
 MODEL_NAME = "Qwen/Qwen3.5-4B"
-RENDERER_NAME = "qwen3_5"
 
 
 @pytest.fixture
 def renderer():
-    tokenizer = get_tokenizer(MODEL_NAME)
-    return get_renderer(RENDERER_NAME, tokenizer=tokenizer)
+    return renderers.Qwen35()
 
 
 @pytest.fixture
@@ -585,6 +583,7 @@ class TestReverseKLCustomLoss:
         cfg = Config(
             model_name="Qwen/Qwen3-8B",
             recipe_name="test_sdft_reverse_topk_zero",
+            renderer=renderers.Qwen35(),
             log_path=str(tmp_path),
             topk=0,
             reverse=True,

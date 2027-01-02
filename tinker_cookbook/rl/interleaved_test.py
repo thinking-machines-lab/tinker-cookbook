@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from typing import cast
 
 import pytest
+from tml_renderers.renderer import Renderer
 
 from tinker_cookbook.rl.interleaved import InterleavedRLDatasetBuilder, _InterleavedRLDataset
 from tinker_cookbook.rl.types import EnvGroupBuilder, RLDataset, RLDatasetBuilder
@@ -530,6 +531,9 @@ class TestInterleavedRLDatasetBuilder:
                 train = MockRLDataset(self.name, self.num_batches, self.groups_per_batch)
                 test = MockRLDataset(self.name + "_test", 5, self.groups_per_batch)
                 return train, test
+
+            def get_renderer(self) -> Renderer | None:
+                return None
 
         builder = InterleavedRLDatasetBuilder(
             sources=[

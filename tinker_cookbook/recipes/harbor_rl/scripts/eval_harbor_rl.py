@@ -2,9 +2,15 @@ import asyncio
 from pathlib import Path
 
 import chz
+from tml_renderers.renderer import Renderer
 
 from tinker_cookbook import cli_utils
-from tinker_cookbook.recipes.harbor_rl.eval import EvalConfig, TaskResult, run_eval
+from tinker_cookbook.recipes.harbor_rl.eval import (
+    EvalConfig,
+    TaskResult,
+    print_summary,
+    run_eval,
+)
 from tinker_cookbook.recipes.harbor_rl.harbor_env import (
     default_sandbox_factory,
     load_harbor_tasks,
@@ -32,7 +38,7 @@ class CLIConfig:
     max_tasks: int | None = None
 
     base_url: str | None = None
-    renderer_name: str | None = None
+    renderer: Renderer | None = None
 
 
 def parse_benchmarks(benchmarks: str) -> list[str]:
@@ -43,19 +49,6 @@ def parse_benchmarks(benchmarks: str) -> list[str]:
     if not names:
         raise ValueError("At least one benchmark must be specified")
     return names
-
-
-def print_summary(benchmark: str, results: list[TaskResult]) -> None:
-    total = len(results)
-    passed = sum(1 for result in results if result.error is None and result.reward > 0)
-    errored = sum(1 for result in results if result.error is not None)
-    failed = total - passed - errored
-    pass_rate = passed / total if total else 0.0
-    summary = (
-        f"{benchmark}: total={total} pass={passed} fail={failed} "
-        f"error={errored} pass_rate={pass_rate:.1%}"
-    )
-    print(summary)
 
 
 async def run_benchmark(cli_config: CLIConfig, benchmark: str) -> list[TaskResult]:
@@ -71,7 +64,7 @@ async def run_benchmark(cli_config: CLIConfig, benchmark: str) -> list[TaskResul
         max_tasks=cli_config.max_tasks,
         checkpoint_url=cli_config.checkpoint_url,
         base_url=cli_config.base_url,
-        renderer_name=cli_config.renderer_name,
+        renderer=cli_config.renderer,
     )
     tasks = load_harbor_tasks(DATASETS[benchmark])
     print(f"Running {benchmark} on {len(tasks)} tasks")

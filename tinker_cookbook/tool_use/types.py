@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
-from tinker_cookbook.renderers.base import Message, ToolSpec
+from tinker_cookbook.messages import Message, ToolSpec
 
 
 @dataclass

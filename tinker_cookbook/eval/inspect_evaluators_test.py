@@ -8,6 +8,7 @@ import pytest
 pytest.importorskip("inspect_ai")
 
 import tinker
+from tml_renderers import renderers
 
 from tinker_cookbook.eval import inspect_evaluators
 from tinker_cookbook.eval.inspect_evaluators import InspectEvaluatorBuilder
@@ -33,7 +34,7 @@ def test_overlapping_evaluations_take_turns_in_eval_async(monkeypatch: pytest.Mo
     monkeypatch.setattr(inspect_evaluators, "InspectAPIFromTinkerSampling", lambda **kwargs: None)
     monkeypatch.setattr(inspect_evaluators, "InspectAIModel", lambda **kwargs: None)
     evaluator = InspectEvaluatorBuilder(
-        tasks=[], model_name="fake-model", renderer_name="fake-renderer"
+        tasks=[], model_name="fake-model", renderer=renderers.Qwen35()
     )()
 
     async def run() -> None:

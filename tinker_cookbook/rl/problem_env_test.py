@@ -1,10 +1,8 @@
 """Tests for ProblemEnv format-reward semantics.
 
-Covers the interaction between ``RoleColonRenderer.parse_response`` (lenient:
-EOS counts as a clean parse) and the strict R1-Zero format reward (where
-stop-sequence termination is the only "well-formed" outcome). The default
-``require_stop_sequence_for_format=True`` preserves the pre-PR behavior
-introduced in #339.
+A reply is well-formed only when the model sampled its end token. A reply cut off
+before it (e.g. by max_tokens) earns no format reward, but its decoded text still earns
+answer credit.
 """
 
 from __future__ import annotations
@@ -12,22 +10,19 @@ from __future__ import annotations
 import asyncio
 
 import pytest
+from tml_renderers import renderers
 
-from tinker_cookbook.renderers.role_colon import RoleColonRenderer
+from tinker_cookbook.messages import Message
+from tinker_cookbook.parsing_test import _sampled_reply
 from tinker_cookbook.rl.problem_env import ProblemEnv
-from tinker_cookbook.tokenizer_utils import get_tokenizer
 
-_BASE_MODEL = "Qwen/Qwen3.5-9B-Base"
-
-
-@pytest.fixture(scope="module")
-def renderer() -> RoleColonRenderer:
-    return RoleColonRenderer(get_tokenizer(_BASE_MODEL))
+_QUESTION = "What is 2 + 2?"
+_ANSWER: Message = {"role": "assistant", "content": "The answer is 4."}
 
 
 class _StubProblem(ProblemEnv):
     def get_question(self) -> str:
-        return "What is 2 + 2?"
+        return _QUESTION
 
     def check_answer(self, sample_str: str) -> bool:
         return "4" in sample_str
@@ -39,73 +34,30 @@ class _StubProblem(ProblemEnv):
         return "4"
 
 
-def _step(env: ProblemEnv, tokens: list[int]):
-    return asyncio.run(env.step(tokens))
+def _score(tokens: list[int]):
+    env = _StubProblem(renderers.Qwen35(), format_coef=0.1)
+
+    async def run():
+        await env.initial_observation()
+        return await env.step(tokens)
+
+    return asyncio.run(run())
 
 
-def test_eos_only_response_is_format_failure_by_default(renderer: RoleColonRenderer):
-    """R1-Zero strict mode: EOS-only termination should NOT earn format reward.
-    Preserves the pre-PR penalty so existing R1-Zero recipes are unchanged."""
-    env = _StubProblem(renderer, format_coef=0.1)
-    tokens = renderer.tokenizer.encode("The answer is 4.", add_special_tokens=False)
-    assert isinstance(tokens, list)
-    eos = renderer.tokenizer.eos_token_id
-    assert isinstance(eos, int)
-    tokens.append(eos)
-
-    result = _step(env, tokens)
-
-    assert result.metrics["format"] == 0.0
-    assert result.metrics["correct"] == 1.0
-    # reward = 0.1 * (0 - 1) + 1.0 = 0.9
-    assert result.reward == pytest.approx(0.9)
-
-
-def test_eos_only_response_can_earn_format_when_lenient(renderer: RoleColonRenderer):
-    """Eval-aligned mode: when require_stop_sequence_for_format=False,
-    EOS-only termination earns format reward (matches eval grading semantics)."""
-    env = _StubProblem(renderer, format_coef=0.1, require_stop_sequence_for_format=False)
-    tokens = renderer.tokenizer.encode("The answer is 4.", add_special_tokens=False)
-    assert isinstance(tokens, list)
-    eos = renderer.tokenizer.eos_token_id
-    assert isinstance(eos, int)
-    tokens.append(eos)
-
-    result = _step(env, tokens)
+def test_finished_reply_earns_format_and_answer():
+    result = _score(_sampled_reply(renderers.Qwen35(), _ANSWER))
 
     assert result.metrics["format"] == 1.0
     assert result.metrics["correct"] == 1.0
-    # reward = 0.1 * (1 - 1) + 1.0 = 1.0
     assert result.reward == pytest.approx(1.0)
 
 
-def test_stop_sequence_response_is_format_success(renderer: RoleColonRenderer):
-    """Stop-sequence termination earns format reward in both modes."""
-    text = "The answer is 4.\n\nUser:"
-    tokens = renderer.tokenizer.encode(text, add_special_tokens=False)
-    assert isinstance(tokens, list)
+def test_reply_without_its_end_token_keeps_answer_credit():
+    tokens = _sampled_reply(renderers.Qwen35(), _ANSWER)
 
-    for require_stop_seq in (True, False):
-        env = _StubProblem(
-            renderer,
-            format_coef=0.1,
-            require_stop_sequence_for_format=require_stop_seq,
-        )
-        result = _step(env, tokens)
-        assert result.metrics["format"] == 1.0, f"require_stop_seq={require_stop_seq}"
-        assert result.metrics["correct"] == 1.0
+    result = _score(tokens[:-1])
 
-
-def test_truncated_response_is_format_failure(renderer: RoleColonRenderer):
-    """No terminator at all (mid-sentence cutoff) is a format failure regardless of mode."""
-    tokens = renderer.tokenizer.encode("The answer is", add_special_tokens=False)
-    assert isinstance(tokens, list)
-
-    for require_stop_seq in (True, False):
-        env = _StubProblem(
-            renderer,
-            format_coef=0.1,
-            require_stop_sequence_for_format=require_stop_seq,
-        )
-        result = _step(env, tokens)
-        assert result.metrics["format"] == 0.0, f"require_stop_seq={require_stop_seq}"
+    assert result.metrics["format"] == 0.0
+    assert result.metrics["correct"] == 1.0
+    # reward = 0.1 * (0 - 1) + 1.0
+    assert result.reward == pytest.approx(0.9)

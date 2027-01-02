@@ -10,6 +10,8 @@ from __future__ import annotations
 import logging
 from collections.abc import Sequence
 
+from tml_renderers.renderer import Renderer
+
 from tinker_cookbook.eval.benchmarks._common import (
     build_messages,
     check_gsm8k,
@@ -24,8 +26,7 @@ from tinker_cookbook.eval.benchmarks._types import (
     BenchmarkBuilder,
     BenchmarkConfig,
 )
-from tinker_cookbook.renderers import get_text_content
-from tinker_cookbook.renderers.base import Message, Renderer
+from tinker_cookbook.messages import Message, get_text_content
 from tinker_cookbook.rl.message_env import EnvFromMessageEnv, MessageEnv, MessageStepResult
 from tinker_cookbook.rl.types import Env
 

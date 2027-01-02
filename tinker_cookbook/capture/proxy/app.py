@@ -27,15 +27,16 @@ from typing import Any, Protocol
 
 import tinker
 from aiohttp import web
+from tml_renderers import tinker as tml_tinker
+from tml_renderers.renderer import Parser, Renderer
 
 from tinker_cookbook.capture.proxy.address import parse_address
 from tinker_cookbook.capture.scope import capture
-from tinker_cookbook.renderers import (
-    Message,
-    ParseTermination,
-    ToolCall,
-    ToolSpec,
-    get_text_content,
+from tinker_cookbook.messages import Message, ToolCall, ToolSpec, get_text_content
+from tinker_cookbook.parsing import decoded_reply, finished_parts, parse_reply
+from tinker_cookbook.third_party.tml_renderers_compat import (
+    conversation_prefix_with_tools,
+    tinker_messages_to_message_list,
 )
 
 logger = logging.getLogger(__name__)
@@ -53,6 +54,11 @@ _UNSUPPORTED_OPENAI_KEYS = (
     "audio",
     "prediction",
 )
+
+
+def _render_prompt(renderer: Renderer, messages: list[Message]) -> tuple[tinker.ModelInput, Parser]:
+    spans, parser = renderer.render_for_completion(tinker_messages_to_message_list(messages))
+    return tml_tinker.token_spans_to_tinker_model_input(spans), parser
 
 
 class SampledSequenceLike(Protocol):
@@ -80,25 +86,11 @@ class SamplingClientLike(Protocol):
     ) -> Awaitable[SampleResponseLike]: ...
 
 
-class RendererLike(Protocol):
-    """The slice of ``tinker_cookbook.renderers.Renderer`` the proxy uses."""
-
-    def get_stop_sequences(self) -> list[str] | list[int]: ...
-
-    def create_conversation_prefix_with_tools(
-        self, tools: list[ToolSpec], system_prompt: str = ""
-    ) -> list[Message]: ...
-
-    def build_generation_prompt(self, messages: list[Message]) -> tinker.ModelInput: ...
-
-    def parse_response(self, response: list[int]) -> tuple[Message, ParseTermination]: ...
-
-
 @dataclass
 class ProxyDeps:
     """Dependencies wired at proxy startup (see ``proxy/serve.py``)."""
 
-    renderer: RendererLike
+    renderer: Renderer
     sampling_client: SamplingClientLike
     model_label: str
     """Reported in responses and /healthz; the model the proxy actually samples."""
@@ -502,15 +494,12 @@ async def _complete(
 ) -> _Completion:
     """Render, sample through the instrumented SDK inside a capture scope, decode."""
     if parsed.tool_specs:
-        # The renderer owns the tool wire format: its tools prefix replaces
-        # the plain system message (the system text rides inside it).
+        # conversation_prefix_with_tools holds the system text, so it replaces the plain system message.
+        prefix = conversation_prefix_with_tools(parsed.tool_specs, parsed.system_text or "")
         try:
-            prefix = deps.renderer.create_conversation_prefix_with_tools(
-                parsed.tool_specs, system_prompt=parsed.system_text or ""
-            )
-        except (NotImplementedError, AttributeError):
-            # The Renderer base raises NotImplementedError; duck-typed
-            # renderers may simply lack the method.
+            _render_prompt(deps.renderer, prefix)
+        except ValueError:
+            # Some renderers cannot declare tools, for example DeepSeekV31.
             raise _BadRequest(
                 "the configured renderer does not support tool calling; omit 'tools'"
             ) from None
@@ -519,8 +508,11 @@ async def _complete(
         messages = [Message(role="system", content=parsed.system_text), *parsed.messages]
     else:
         messages = parsed.messages
-    model_input = deps.renderer.build_generation_prompt(messages)
-    stop: list[str] | list[int] = deps.renderer.get_stop_sequences()
+    model_input, parser = _render_prompt(deps.renderer, messages)
+    renderer_stop = deps.renderer.stop()
+    stop: list[str] | list[int] = (
+        [renderer_stop] if isinstance(renderer_stop, str) else renderer_stop or []
+    )
     renderer_has_string_stops = bool(stop) and isinstance(stop[0], str)
     if extra_stop:
         if stop and not isinstance(stop[0], str):
@@ -573,7 +565,12 @@ async def _complete(
             raise
     sequence = response.sequences[0]
     tokens = list(sequence.tokens)
-    message, termination = deps.renderer.parse_response(tokens)
+    try:
+        message, finished = parse_reply(parser, tokens), True
+    except ValueError as e:
+        partial = finished_parts(deps.renderer, tokens, e)
+        finished = partial is not None
+        message = partial if partial is not None else decoded_reply(deps.renderer, tokens)
     text = get_text_content(message)
     tool_calls = list(message.get("tool_calls") or [])
     if parsed.suppress_tool_calls and tool_calls:
@@ -592,7 +589,7 @@ async def _complete(
         # A parsed tool call ends the turn on the renderer's own format;
         # client-stop attribution does not apply.
         extra_stop = None
-    if extra_stop and stop_reason == "stop" and not termination.is_clean:
+    if extra_stop and stop_reason == "stop" and not finished:
         # The sampler stopped and the parse did not terminate cleanly. That
         # alone does NOT prove a client stop fired: a STRING-stop renderer's
         # own stop, excluded from the output by the sampler, also parses as

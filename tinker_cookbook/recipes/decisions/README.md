@@ -14,19 +14,19 @@ A decision model may be a good fit if:
 import asyncio
 
 import tinker
-from tinker_cookbook import model_info, renderers
-from tinker_cookbook.recipes.decisions import Decision, DecisionRenderer, sample_decision
-from tinker_cookbook.tokenizer_utils import get_tokenizer
+from tinker_cookbook.recipes.decisions import (
+    Decision,
+    DecisionRenderer,
+    decision_chat_renderer,
+    sample_decision,
+)
 
 MODEL = "thinkingmachines/Inkling-Small"
 
 
 async def main() -> None:
     sampling_client = await tinker.ServiceClient().create_sampling_client(base_model=MODEL)
-    renderer = renderers.get_renderer(
-        model_info.get_recommended_renderer_name(MODEL), get_tokenizer(MODEL)
-    )
-    decision_renderer = DecisionRenderer(renderer)
+    decision_renderer = DecisionRenderer(decision_chat_renderer(MODEL))
 
     decision = Decision(
         "A user asked: How do I build a decision model with Tinker Cookbook?\n\n"
@@ -54,6 +54,30 @@ uv run -m tinker_cookbook.recipes.decisions.demo
 ```
 
 Then ask a question about Tinker and the model will assign a probability to each team that could answer it.
+
+### Inference SDK
+
+For a model on [Tinker Serving](https://tinker-docs.thinkingmachines.ai/tinker/serving/overview/), `generate_decision` returns the same probabilities per label through an [Inference SDK](https://tinker-docs.thinkingmachines.ai/tinker/serving/inference-sdk/overview/) `InferenceClient`. `tml-inference` is an optional dependency:
+
+```bash
+uv pip install 'tinker-cookbook[tml-inference]'
+```
+
+```python
+from tml_inference import InferenceClient
+from tml_inference.framework import ModelIdentifier
+
+from tinker_cookbook.recipes.decisions.inference import generate_decision
+
+SERVING_MODEL = "thinkingmachines/Inkling-2-Small:peft:262144:serving"
+
+inference_client = InferenceClient()
+model = ModelIdentifier.from_weights_path(
+    "tinker://<run_id>/sampler_weights/final", base_model=SERVING_MODEL
+)
+# decision_renderer is built from SERVING_MODEL's renderer and tokenizer, as above
+print(await generate_decision(inference_client, model, decision_renderer.render(decision)))
+```
 
 ## How it works
 
@@ -120,10 +144,9 @@ class YesNoChoiceRenderer(ChoiceRenderer):
 
     def render_choices(self, labels: Sequence[str]) -> ChoiceRendering:
         reply_tokens = {
-            label: self.tokenizer.encode(REPLIES[label], add_special_tokens=False)
-            for label in labels
+            label: self.tokenizer.encode_ordinary(REPLIES[label]) for label in labels
         }
-        format_tokens = self.tokenizer.encode(ANSWER_FORMAT, add_special_tokens=False)
+        format_tokens = self.tokenizer.encode_ordinary(ANSWER_FORMAT)
         return ChoiceRendering(
             # the format to show the model
             answer_tokens=format_tokens,
@@ -193,6 +216,7 @@ To get a sense of how the decision model compares at a similar number of trainin
 
 - [Forecasting recipe](../forecasting/): the original RL forecasting recipe on Prophet Arena that `forecasting.py` reproduces.
 - [`SamplingClient.sample`](https://tinker-docs.thinkingmachines.ai/tinker/api-reference/samplingclient/#sample): Tinker API reference for the sampling call used by `sample_decision`. See `target_prompt_logprobs` for getting logprobs of a specific token at a given position.
+- [Inference SDK](https://tinker-docs.thinkingmachines.ai/tinker/serving/inference-sdk/overview/): the `tml-inference` SDK used by `generate_decision`.
 
 ## License
 

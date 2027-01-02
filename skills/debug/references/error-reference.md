@@ -32,7 +32,7 @@ Billing account is blocked. Top up at the Tinker console billing page.
 ### HTTP 404 — Not Found
 
 Model, session, or checkpoint doesn't exist. Double-check:
-- Model name spelling (e.g., `Qwen/Qwen3-8B` not `qwen3-8b`)
+- Model name spelling (e.g., `Qwen/Qwen3.5-9B` not `qwen3.5-9b`)
 - Session ID (use `tc.get_info()` to verify)
 - Checkpoint path format (`tinker://session-id/sampler_weights/name`)
 - That you used `save_weights_for_sampler` (not `save_state`) for sampling, and `save_weights_external` or `save_state` for download
@@ -107,9 +107,9 @@ These appear in `ForwardBackwardResult` or sampling responses:
 
 | Exception | Common triggers |
 |-----------|----------------|
-| `RendererError("Unknown renderer")` | Invalid renderer name. Use `get_recommended_renderer_name()`. |
-| `RendererError("requires an image_processor")` | VL renderer created without image processor |
-| `RendererError("Expected text content, got multimodal content")` | Passed image content to a text-only renderer |
+| `ValueError("No renderer is registered for model '...'")` | `get_default_renderer` got a model that `tml-renderers` has no default for (a misspelled or retired model). Check the model name, or pass a renderer from `tml_renderers.renderers` as `renderer=`. |
+| `ValueError("does not fetch remote image URLs ...")` | An `ImagePart` holds a remote URL. Pass a PIL image, a local path, or a `data:` URI. |
+| `RendererError("Expected text content, got multimodal content")` | Code that needs plain text (`ensure_text`) got a message with image or other parts |
 
 ### Weight errors
 

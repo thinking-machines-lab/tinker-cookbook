@@ -27,12 +27,15 @@ from typing import Any
 
 import chz
 import tinker
+from tml_renderers import renderers
+from tml_renderers.renderer import Renderer
 
 from tinker_cookbook.checkpoint_utils import (
     CheckpointRecord,
     get_last_checkpoint,
     load_checkpoints_file,
 )
+from tinker_cookbook.model_info import get_default_renderer
 from tinker_cookbook.recipes.vlm_classifier.eval import get_evaluator_builder
 from tinker_cookbook.utils.git_rev import recipe_user_metadata
 
@@ -116,7 +119,7 @@ class EvalConfig:
     experiment_dir: str
     output_file: str
 
-    renderer_name: str = "qwen3_5_disable_thinking"
+    renderer: Renderer | None = renderers.Qwen35.disable_thinking()
     model_name: str = "Qwen/Qwen3.5-397B-A17B"
 
     # Infrastructure parameters
@@ -141,6 +144,7 @@ class EvalConfig:
 async def evaluate_experiment(
     experiment_name: str,
     eval_config: EvalConfig,
+    renderer: Renderer,
     service_client: tinker.ServiceClient,
 ) -> dict[str, Any]:
     """
@@ -179,8 +183,7 @@ async def evaluate_experiment(
     # Create evaluator for this dataset
     evaluator_builder = get_evaluator_builder(
         dataset=hyperparams["dataset"],
-        model_name_for_tokenizer=eval_config.model_name,
-        renderer_name=eval_config.renderer_name,
+        renderer=renderer,
         temperature=eval_config.temperature,
         max_tokens=eval_config.max_tokens,
         top_p=eval_config.top_p,
@@ -215,6 +218,8 @@ async def evaluate_sweep(
         user_metadata=recipe_user_metadata("eval_vlm_classifier_sweep"),
     )
 
+    renderer = eval_config.renderer or get_default_renderer(eval_config.model_name)
+
     # Limit concurrent evaluation tasks
     semaphore = asyncio.Semaphore(eval_config.max_parallel_evals)
 
@@ -223,6 +228,7 @@ async def evaluate_sweep(
             return await evaluate_experiment(
                 experiment_name=experiment_name,
                 eval_config=eval_config,
+                renderer=renderer,
                 service_client=service_client,
             )
 

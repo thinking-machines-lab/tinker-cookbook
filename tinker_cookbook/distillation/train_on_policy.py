@@ -19,7 +19,7 @@ import tinker
 import torch
 from tinker.types import LossFnType
 
-from tinker_cookbook import checkpoint_utils, model_info
+from tinker_cookbook import checkpoint_utils
 from tinker_cookbook.display import colorize_example
 from tinker_cookbook.distillation.datasets import (
     CompositeDataset,
@@ -39,7 +39,7 @@ from tinker_cookbook.rl.train import (
     train_step,
 )
 from tinker_cookbook.rl.types import (
-    EnvGroupBuilder,
+    RolloutLoop,
     TrajectoryGroup,
 )
 from tinker_cookbook.tokenizer_utils import Tokenizer, get_tokenizer
@@ -137,7 +137,6 @@ class Config:
     dataset_configs: list[DistillationDatasetConfig]
     model_name: str
     recipe_name: str
-    renderer_name: str | None = None
     max_tokens: int
     temperature: float = 1.0
     compute_post_kl: bool = False
@@ -176,7 +175,7 @@ class Config:
 
 @trace.scope
 async def prepare_minibatch(
-    env_group_builders_P: Sequence[EnvGroupBuilder],
+    rollout_loops_P: Sequence[RolloutLoop],
     trajectory_groups_P: list[TrajectoryGroup],
     tokenizer: Tokenizer,
     dataset_indices_P: list[int],
@@ -188,7 +187,7 @@ async def prepare_minibatch(
 
     # Compute trajectory metrics
     metrics = {}
-    taglist_P = [env_group_builder.logging_tags() for env_group_builder in env_group_builders_P]
+    taglist_P = [rollout_loop.logging_tags() for rollout_loop in rollout_loops_P]
     metrics.update(compute_trajectory_metrics(trajectory_groups_P, taglist_P))
 
     # Assemble training data
@@ -237,7 +236,7 @@ async def do_train_step_and_get_sampling_client(
     checkpoint_mgr: checkpoint_utils.CheckpointManager,
     service_client: tinker.ServiceClient,
     tokenizer: Tokenizer,
-    env_group_builders_P: Sequence[EnvGroupBuilder],
+    rollout_loops_P: Sequence[RolloutLoop],
     trajectory_groups_P: list[TrajectoryGroup],
     dataset_indices_P: list[int],
     teacher_clients: list[tinker.SamplingClient],
@@ -247,7 +246,7 @@ async def do_train_step_and_get_sampling_client(
 
     metrics = {}
     data_D, prepare_minibatch_metrics = await prepare_minibatch(
-        env_group_builders_P,
+        rollout_loops_P,
         trajectory_groups_P,
         tokenizer,
         dataset_indices_P,
@@ -322,7 +321,7 @@ async def do_sync_training(
                         metrics.update({f"test/{k}": v for k, v in eval_metrics.items()})
 
             # Get batch and sample trajectories
-            env_group_builders_P, dataset_indices_P = dataset.get_batch(i_batch)
+            rollout_loops_P, dataset_indices_P = dataset.get_batch(i_batch)
             async with trace.scope_span("sample"):
                 trajectory_groups_P = await asyncio.gather(
                     *[
@@ -336,7 +335,7 @@ async def do_sync_training(
                             ),
                             name=f"sample_task_{i}",
                         )
-                        for i, builder in enumerate(env_group_builders_P)
+                        for i, builder in enumerate(rollout_loops_P)
                     ],
                 )
             trajectory_groups_P = [
@@ -353,7 +352,7 @@ async def do_sync_training(
                 checkpoint_mgr,
                 service_client,
                 tokenizer,
-                env_group_builders_P,
+                rollout_loops_P,
                 trajectory_groups_P,
                 dataset_indices_P,
                 teacher_clients,
@@ -419,13 +418,15 @@ async def main(
     user_metadata: dict[str, str] = {}
     if wandb_link := ml_logger.get_logger_url():
         user_metadata["wandb_link"] = wandb_link
-    checkpoint_utils.add_renderer_name_to_user_metadata(user_metadata, config.renderer_name)
-    model_info.warn_if_renderer_not_recommended(config.model_name, config.renderer_name)
+    # Record the student renderer only when all dataset builders share one.
+    builder_renderers = {c.dataset_builder.get_renderer() for c in config.dataset_configs}
+    renderer = builder_renderers.pop() if len(builder_renderers) == 1 else None
+    checkpoint_utils.add_renderer_to_user_metadata(user_metadata, renderer)
 
     if resume_info:
         # Resuming interrupted training - load optimizer state for proper continuation
-        await checkpoint_utils.check_renderer_name_for_checkpoint_async(
-            service_client, resume_info.state_path, config.renderer_name
+        await checkpoint_utils.check_renderer_for_checkpoint_async(
+            service_client, resume_info.state_path, renderer
         )
         training_client = await service_client.create_training_client_from_state_with_optimizer(
             resume_info.state_path, user_metadata=user_metadata
@@ -433,8 +434,8 @@ async def main(
         logger.info(f"Resumed training from {resume_info.state_path}")
     elif config.load_checkpoint_path:
         # Starting fresh from a checkpoint - load weights only (fresh optimizer)
-        await checkpoint_utils.check_renderer_name_for_checkpoint_async(
-            service_client, config.load_checkpoint_path, config.renderer_name
+        await checkpoint_utils.check_renderer_for_checkpoint_async(
+            service_client, config.load_checkpoint_path, renderer
         )
         training_client = await service_client.create_training_client_from_state(
             config.load_checkpoint_path, user_metadata=user_metadata

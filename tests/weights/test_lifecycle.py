@@ -15,13 +15,12 @@ from typing import cast
 import datasets
 import pytest
 import tinker
+from tml_renderers import renderers
 
-from tinker_cookbook import renderers
 from tinker_cookbook.supervised.data import (
     SupervisedDatasetFromHFDataset,
-    conversation_to_datum,
+    conversation_to_datums,
 )
-from tinker_cookbook.tokenizer_utils import get_tokenizer
 from tinker_cookbook.weights import build_hf_model, download
 
 
@@ -31,26 +30,25 @@ class TestFullLifecycle:
     """Train 1 step → save → download → build merged HF model."""
 
     MODEL_NAME = "Qwen/Qwen3.5-4B"
-    RENDERER_NAME = "qwen3_5"
+    RENDERER = renderers.Qwen35()
     BATCH_SIZE = 4
     MAX_LENGTH = 512
     LORA_RANK = 8
 
     def _train_and_save(self, log_path: str) -> str:
         """Train for 1 step and return the external weights tinker:// path."""
-        tokenizer = get_tokenizer(self.MODEL_NAME)
-        renderer = renderers.get_renderer(self.RENDERER_NAME, tokenizer)
+        renderer = self.RENDERER
 
         # Load a small slice of data
         dataset = datasets.load_dataset("allenai/tulu-3-sft-mixture")
         dataset = cast(datasets.DatasetDict, dataset)
         train_ds = dataset["train"].take(self.BATCH_SIZE)
 
-        def map_fn(row: dict) -> tinker.Datum:
-            return conversation_to_datum(row["messages"], renderer, self.MAX_LENGTH)
+        def flatmap_fn(row: dict) -> list[tinker.Datum]:
+            return conversation_to_datums(row["messages"], renderer, self.MAX_LENGTH)
 
         sft_dataset = SupervisedDatasetFromHFDataset(
-            train_ds, batch_size=self.BATCH_SIZE, map_fn=map_fn
+            train_ds, batch_size=self.BATCH_SIZE, flatmap_fn=flatmap_fn
         )
 
         async def _run() -> str:

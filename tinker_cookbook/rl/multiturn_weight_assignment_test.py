@@ -8,15 +8,18 @@ are converted to training data.
 import asyncio
 from unittest.mock import MagicMock
 
+import pytest
 import tinker
 
 from tinker_cookbook.completers import TokenCompleter, TokensWithLogprobs
-from tinker_cookbook.renderers.base import Message, ToolCall
+from tinker_cookbook.messages import Message, ToolCall
 from tinker_cookbook.rl.data_processing import trajectory_to_data
 from tinker_cookbook.rl.rollouts import do_single_rollout
 from tinker_cookbook.rl.types import PARSE_ERROR_MASKED_METRIC_KEY, Trajectory, Transition
 from tinker_cookbook.tool_use import build_agent_tool_env, simple_tool_result, tool
 from tinker_cookbook.tool_use.types import ToolResult
+
+pytestmark = pytest.mark.usefixtures("fake_renderer")
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -172,13 +175,13 @@ def _make_stub_renderer():
     of build_generation_prompt([msgs, asst_msg, tool_msg, ...]).
     """
     renderer = MagicMock()
-    renderer.get_stop_sequences.return_value = ["<stop>"]
+    renderer.stop.return_value = ["<stop>"]
 
     # Side-channel to pass action tokens from _parse to _build (can't stash on
     # Message since it's a TypedDict).
     action_tokens_by_id: dict[int, list[int]] = {}
 
-    from tinker_cookbook.renderers.base import ParseTermination
+    from tinker_cookbook.parsing import ParseTermination
 
     parse_results = iter(
         [

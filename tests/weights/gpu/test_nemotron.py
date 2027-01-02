@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 
 import pytest
+from tml_renderers import renderers
 
 from tests.weights.gpu.conftest import (
     LORA_RANK,
@@ -19,7 +20,7 @@ from tests.weights.gpu.conftest import (
 from tinker_cookbook.weights import build_hf_model, build_lora_adapter
 
 MODEL = "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16"
-RENDERER = "nemotron3"
+RENDERER = renderers.Nemotron3()
 # Nemotron uses custom model code that requires trust_remote_code
 TRUST_REMOTE_CODE = True
 

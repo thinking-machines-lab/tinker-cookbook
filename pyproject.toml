@@ -25,7 +25,7 @@ dependencies = [
     "termcolor>=2.0.0",
     "tiktoken>=0.12.0", # Required for Kimi tokenizer
     "tinker>=0.38.0",
-    "tml-renderers>=0.4.2",
+    "tml-renderers>=0.5.3",
     "torch>=2.10", # tml_renderers uses libtorch's stable C ABI, added in 2.10
     "tqdm>=4.60.0",
     # Known-bad releases are excluded rather than capping the upper bound:
@@ -52,6 +52,9 @@ dev = [
 audio = [
     "jiwer>=3.0.0",
     "soundfile>=0.12.0",
+]
+harbor = [
+    "harbor>=0.26.0; python_version >= '3.12'",
 ]
 math-rl = [
     "math-verify>=0.5.0",
@@ -102,6 +105,10 @@ litellm = [
     # Exact pin: litellm 1.82.7/1.82.8 shipped malware on PyPI, so bump on purpose to releases at least 7 days old.
     "litellm==1.105.1",
 ]
+tml-inference = [
+    # Exact pin: the decisions recipe builds sparse tensors with a private tml-inference module, which any release may change.
+    "tml-inference==0.0.2",
+]
 eval-math500 = [
     "tinker_cookbook[math-rl]",
 ]
@@ -150,6 +157,7 @@ all = [
     "tinker_cookbook[verifiers]",
     "tinker_cookbook[inspect]",
     "tinker_cookbook[litellm]",
+    "tinker_cookbook[tml-inference]",
 ]
 
 [build-system]

@@ -47,6 +47,11 @@ class _ServiceClient:
         return f"sampler of {base_model}"
 
 
+class _DatasetBuilder:
+    def get_renderer(self) -> None:
+        return None
+
+
 def _clients(
     load_checkpoint_path: str | None, resume_from: str | None
 ) -> tuple[_TrainingClient, object]:
@@ -54,7 +59,7 @@ def _clients(
         log_path="/tmp/unused",
         model_name="some/model",
         recipe_name="test",
-        dataset_builder=cast(ChatDatasetBuilder, None),
+        dataset_builder=cast(ChatDatasetBuilder, _DatasetBuilder()),
         load_checkpoint_path=load_checkpoint_path,
     )
     resume_info = (

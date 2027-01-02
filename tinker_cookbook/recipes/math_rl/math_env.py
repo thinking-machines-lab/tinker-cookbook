@@ -6,8 +6,9 @@ from typing import Literal, cast
 
 import chz
 from datasets import Dataset, concatenate_datasets, get_dataset_config_names, load_dataset
+from tml_renderers.renderer import Renderer
 
-from tinker_cookbook import renderers
+from tinker_cookbook.messages import Message
 from tinker_cookbook.recipes.math_rl.math_grading import (
     extract_boxed,
     grade_answer,
@@ -16,7 +17,6 @@ from tinker_cookbook.recipes.math_rl.math_grading import (
 )
 from tinker_cookbook.rl.problem_env import ProblemEnv, ProblemGroupBuilder, logger
 from tinker_cookbook.rl.types import EnvGroupBuilder, RLDataset, RLDatasetBuilder
-from tinker_cookbook.tokenizer_utils import get_tokenizer
 
 
 class MathEnv(ProblemEnv):
@@ -24,18 +24,16 @@ class MathEnv(ProblemEnv):
         self,
         problem: str,
         answer: str,
-        renderer: renderers.Renderer,
-        convo_prefix: list[renderers.Message] | None = None,
+        renderer: Renderer,
+        convo_prefix: list[Message] | None = None,
         grader: Literal["sympy", "math_verify"] = "sympy",
         timeout: float = 1.0,
         format_coef: float = 0.1,
-        require_stop_sequence_for_format: bool = True,
     ):
         super().__init__(
             renderer,
             convo_prefix,
             format_coef=format_coef,
-            require_stop_sequence_for_format=require_stop_sequence_for_format,
         )
         self.problem = problem
         self.answer = answer
@@ -67,7 +65,7 @@ class MathEnv(ProblemEnv):
         return self.answer
 
     @staticmethod
-    def standard_fewshot_prefix() -> list[renderers.Message]:
+    def standard_fewshot_prefix() -> list[Message]:
         return [
             {
                 "role": "user",
@@ -152,8 +150,8 @@ class MathDataset(RLDataset):
         self,
         batch_size: int,
         group_size: int,
-        renderer: renderers.Renderer,
-        convo_prefix: list[renderers.Message] | None = None,
+        renderer: Renderer,
+        convo_prefix: list[Message] | None = None,
         split: Literal["train", "test"] = "train",
         seed: int = 0,
     ):
@@ -198,24 +196,24 @@ class MathDataset(RLDataset):
 @chz.chz
 class MathDatasetBuilder(RLDatasetBuilder):
     batch_size: int
-    model_name_for_tokenizer: str
-    renderer_name: str
+    renderer: Renderer
     group_size: int
-    convo_prefix: list[renderers.Message] | None | Literal["standard"] = "standard"
+    convo_prefix: list[Message] | None | Literal["standard"] = "standard"
     seed: int = 0
+
+    def get_renderer(self) -> Renderer | None:
+        return self.renderer
 
     async def __call__(self) -> tuple[MathDataset, MathDataset]:
         if self.convo_prefix == "standard":
             convo_prefix = MathEnv.standard_fewshot_prefix()
         else:
             convo_prefix = self.convo_prefix
-        tokenizer = get_tokenizer(self.model_name_for_tokenizer)
-        renderer = renderers.get_renderer(self.renderer_name, tokenizer=tokenizer)
         datasets = [
             MathDataset(
                 batch_size=self.batch_size,
                 group_size=self.group_size,
-                renderer=renderer,
+                renderer=self.renderer,
                 convo_prefix=convo_prefix,
                 split=split,
                 seed=self.seed,
@@ -230,8 +228,8 @@ class PolarisDataset(MathDataset):
         self,
         batch_size: int,
         group_size: int,
-        renderer: renderers.Renderer,
-        convo_prefix: list[renderers.Message] | None = None,
+        renderer: Renderer,
+        convo_prefix: list[Message] | None = None,
         seed: int = 0,
     ):
         # Don't call super().__init__ since we're overriding the dataset loading
@@ -263,17 +261,18 @@ class PolarisDataset(MathDataset):
 @chz.chz
 class PolarisDatasetBuilder(RLDatasetBuilder):
     batch_size: int
-    model_name_for_tokenizer: str
-    renderer_name: str
+    renderer: Renderer
     group_size: int
     seed: int = 0
 
+    def get_renderer(self) -> Renderer | None:
+        return self.renderer
+
     async def __call__(self) -> tuple[PolarisDataset, None]:
-        tokenizer = get_tokenizer(self.model_name_for_tokenizer)
         return PolarisDataset(
             batch_size=self.batch_size,
             group_size=self.group_size,
-            renderer=renderers.get_renderer(self.renderer_name, tokenizer=tokenizer),
+            renderer=self.renderer,
             seed=self.seed,
         ), None
 
@@ -283,8 +282,8 @@ class DeepMathDataset(MathDataset):
         self,
         batch_size: int,
         group_size: int,
-        renderer: renderers.Renderer,
-        convo_prefix: list[renderers.Message] | None = None,
+        renderer: Renderer,
+        convo_prefix: list[Message] | None = None,
         seed: int = 0,
     ):
         # Don't call super().__init__ since we're overriding the dataset loading
@@ -314,17 +313,18 @@ class DeepMathDataset(MathDataset):
 @chz.chz
 class DeepMathDatasetBuilder(RLDatasetBuilder):
     batch_size: int
-    model_name_for_tokenizer: str
-    renderer_name: str
+    renderer: Renderer
     group_size: int
     seed: int = 0
 
+    def get_renderer(self) -> Renderer | None:
+        return self.renderer
+
     async def __call__(self) -> tuple[DeepMathDataset, None]:
-        tokenizer = get_tokenizer(self.model_name_for_tokenizer)
         return DeepMathDataset(
             batch_size=self.batch_size,
             group_size=self.group_size,
-            renderer=renderers.get_renderer(self.renderer_name, tokenizer=tokenizer),
+            renderer=self.renderer,
             seed=self.seed,
         ), None
 
@@ -334,8 +334,8 @@ class Gsm8kDataset(RLDataset):
         self,
         batch_size: int,
         group_size: int,
-        renderer: renderers.Renderer,
-        convo_prefix: list[renderers.Message] | None = None,
+        renderer: Renderer,
+        convo_prefix: list[Message] | None = None,
         split: Literal["train", "test"] = "train",
         seed: int = 0,
     ):
@@ -386,24 +386,24 @@ class Gsm8kDataset(RLDataset):
 @chz.chz
 class Gsm8kDatasetBuilder(RLDatasetBuilder):
     batch_size: int
-    model_name_for_tokenizer: str
-    renderer_name: str
+    renderer: Renderer
     group_size: int
-    convo_prefix: list[renderers.Message] | None | Literal["standard"] = "standard"
+    convo_prefix: list[Message] | None | Literal["standard"] = "standard"
     seed: int = 0
+
+    def get_renderer(self) -> Renderer | None:
+        return self.renderer
 
     async def __call__(self) -> tuple[Gsm8kDataset, Gsm8kDataset]:
         if self.convo_prefix == "standard":
             convo_prefix = MathEnv.standard_fewshot_prefix()
         else:
             convo_prefix = self.convo_prefix
-        tokenizer = get_tokenizer(self.model_name_for_tokenizer)
-        renderer = renderers.get_renderer(self.renderer_name, tokenizer=tokenizer)
         datasets = [
             Gsm8kDataset(
                 batch_size=self.batch_size,
                 group_size=self.group_size,
-                renderer=renderer,
+                renderer=self.renderer,
                 convo_prefix=convo_prefix,
                 split=split,
                 seed=self.seed,
@@ -425,8 +425,7 @@ DATASET_BUILDER_MAP = {
 def get_math_dataset_builder(
     dataset_name: str,
     batch_size: int,
-    model_name_for_tokenizer: str,
-    renderer_name: str,
+    renderer: Renderer,
     group_size: int,
     seed: int = 0,
 ) -> RLDatasetBuilder:
@@ -435,8 +434,7 @@ def get_math_dataset_builder(
     Args:
         dataset_name: One of "math", "polaris", "deepmath", or "gsm8k"
         batch_size: Number of groups per batch
-        model_name_for_tokenizer: Model name for tokenizer
-        renderer_name: Name of the renderer to use
+        renderer: Renderer for the policy model
         group_size: Number of environments per group
         seed: Random seed for data shuffling (default: 0)
     Returns:
@@ -451,8 +449,7 @@ def get_math_dataset_builder(
 
     return builder_class(
         batch_size=batch_size,
-        model_name_for_tokenizer=model_name_for_tokenizer,
-        renderer_name=renderer_name,
+        renderer=renderer,
         group_size=group_size,
         seed=seed,
     )

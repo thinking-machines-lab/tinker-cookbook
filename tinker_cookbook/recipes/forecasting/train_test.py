@@ -53,7 +53,6 @@ def test_final_checkpoint_is_evaluated_once(tmp_path: Path, monkeypatch) -> None
         max_tokens=24_576,
         model_name="Qwen/Qwen3.8-27B",
         base_url=None,
-        effective_rollout_strategy=lambda: "strategy",
     )
 
     train_config = cast(recipe.train.Config, config)

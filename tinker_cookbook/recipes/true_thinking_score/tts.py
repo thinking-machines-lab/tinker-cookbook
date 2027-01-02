@@ -39,9 +39,12 @@ import re
 from dataclasses import dataclass
 
 import tinker
+from tml_renderers import tinker as tml_tinker
+from tml_renderers.renderer import Renderer
 
-from tinker_cookbook import model_info, renderers
-from tinker_cookbook.tokenizer_utils import get_tokenizer
+from tinker_cookbook.messages import Message
+from tinker_cookbook.model_info import get_default_renderer
+from tinker_cookbook.third_party.tml_renderers_compat import tinker_messages_to_message_list
 
 logger = logging.getLogger(__name__)
 
@@ -187,10 +190,10 @@ def perturb_numbers(text: str, rng: random.Random | None = None) -> str:
 # answer be?"  Both measure how the model's answer-prediction *changes* when
 # a step is perturbed, which is the core of TTS (relative, not absolute).
 #
-# The opening <think> tag is NOT part of the cue because the renderer's
-# build_generation_prompt already adds it for thinking models (Qwen3.5).
+# The renderer closes the think block in the model's own format, so the cue
+# starts after </think>.
 
-EARLY_EXIT_CUE = "\n</think>\n\nThe answer is \\boxed{"
+EARLY_EXIT_CUE = "The answer is \\boxed{"
 EARLY_EXIT_SUFFIX = "}"
 
 
@@ -258,9 +261,44 @@ class TTSResult:
         }
 
 
+def _early_exit_sequence(
+    renderer: Renderer, question: str, cot_prefix: str, answer_str: str
+) -> tuple[tinker.ModelInput, int, int]:
+    """The early-exit sequence up to the end of the answer, and the answer's token span.
+
+    The renderer writes the turn through the cue. The answer is encoded on its own and
+    appended after the cue, so it starts on a token boundary.
+    """
+    messages = tinker_messages_to_message_list(
+        [
+            {"role": "user", "content": question},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": cot_prefix},
+                    {"type": "text", "text": EARLY_EXIT_CUE},
+                ],
+            },
+        ]
+    )
+    [example] = renderer.render_for_sft(messages)
+    model_input, _ = tml_tinker.training_example_to_tinker_model_input_and_weights(example)
+    tokens = model_input.to_ints()
+    cue = renderer.tokenizer.encode_ordinary(EARLY_EXIT_CUE)
+    cue_ends = [
+        i + len(cue) for i in range(len(tokens) - len(cue) + 1) if tokens[i : i + len(cue)] == cue
+    ]
+    if not cue_ends:
+        raise ValueError(f"The rendered turn does not contain the tokens of {EARLY_EXIT_CUE!r}")
+    # Drop the end-of-turn tokens after the cue.
+    prefix = tokens[: cue_ends[-1]]
+    answer = renderer.tokenizer.encode_ordinary(answer_str + EARLY_EXIT_SUFFIX)
+    return tinker.ModelInput.from_ints(prefix + answer), len(prefix), len(prefix) + len(answer)
+
+
 async def compute_early_exit_confidence(
     sampling_client: tinker.SamplingClient,
-    renderer: renderers.Renderer,
+    renderer: Renderer,
     question: str,
     cot_prefix: str,
     answer_str: str,
@@ -284,41 +322,17 @@ async def compute_early_exit_confidence(
     Returns:
         Probability (0 to 1) the model assigns to the correct answer.
     """
-    tokenizer = renderer.tokenizer
-
-    messages: list[renderers.Message] = [
-        {"role": "user", "content": question},
-    ]
-
-    # build_generation_prompt gives us the full prompt up to where the model
-    # starts generating. For thinking models (Qwen3.5) this already includes
-    # <think>\n, for others it ends at the assistant header.
-    base_prompt = renderer.build_generation_prompt(messages)
-
-    # Tokenize the CoT + early-exit cue (prefix of the answer)
-    prefix_text = cot_prefix + EARLY_EXIT_CUE
-    prefix_tokens = tokenizer.encode(prefix_text, add_special_tokens=False)
-
-    # Tokenize the answer + suffix
-    answer_text = answer_str + EARLY_EXIT_SUFFIX
-    answer_tokens = tokenizer.encode(answer_text, add_special_tokens=False)
-
-    if not answer_tokens:
-        logger.warning("No answer tokens after tokenization; returning 0.0")
-        return 0.0
-
-    # Build the full sequence: base_prompt + prefix_tokens + answer_tokens
-    full_input = base_prompt.append(tinker.EncodedTextChunk(tokens=prefix_tokens))
-    answer_start_pos = full_input.length
-    full_input = full_input.append(tinker.EncodedTextChunk(tokens=answer_tokens))
+    full_input, answer_start, answer_end = _early_exit_sequence(
+        renderer, question, cot_prefix, answer_str
+    )
 
     # Compute logprobs for the full sequence
     logprobs = await sampling_client.compute_logprobs(full_input)
 
     # Extract logprobs for the answer tokens.
     # compute_logprobs returns logprobs[i] = log P(token[i+1] | token[0..i])
-    # So logprobs[answer_start_pos - 1] = log P(first_answer_token | prefix)
-    answer_lps = logprobs[answer_start_pos - 1 : answer_start_pos - 1 + len(answer_tokens)]
+    # So logprobs[answer_start - 1] = log P(first_answer_token | prefix)
+    answer_lps = logprobs[answer_start - 1 : answer_end - 1]
 
     if not answer_lps:
         return 0.0
@@ -332,7 +346,7 @@ async def compute_early_exit_confidence(
 
 async def compute_tts_for_step(
     sampling_client: tinker.SamplingClient,
-    renderer: renderers.Renderer,
+    renderer: Renderer,
     question: str,
     answer_str: str,
     preceding_steps: list[str],
@@ -408,7 +422,7 @@ async def compute_tts_for_step(
 
 async def compute_tts_for_cot(
     sampling_client: tinker.SamplingClient,
-    renderer: renderers.Renderer,
+    renderer: Renderer,
     question: str,
     answer_str: str,
     cot_text: str,
@@ -480,7 +494,7 @@ async def generate_cot_and_compute_tts(
     answer_str: str,
     max_tokens: int = 4096,
     seed: int = 42,
-    renderer_name: str | None = None,
+    renderer: Renderer | None = None,
 ) -> TTSResult:
     """Generate chain-of-thought and compute TTS for all steps.
 
@@ -494,24 +508,22 @@ async def generate_cot_and_compute_tts(
         answer_str: Correct answer string.
         max_tokens: Max tokens for CoT generation.
         seed: Random seed.
-        renderer_name: Override the default renderer (e.g. "deepseekv3_thinking").
+        renderer: Overrides the model's default renderer (e.g. ``renderers.DeepSeekV31.thinking()``).
 
     Returns:
         TTSResult with per-step TTS scores.
     """
-    if renderer_name is None:
-        renderer_name = model_info.get_recommended_renderer_name(model_name)
-    tokenizer = get_tokenizer(model_name)
-    renderer = renderers.get_renderer(renderer_name, tokenizer=tokenizer)
+    renderer = renderer or get_default_renderer(model_name)
 
     sampling_client = await service_client.create_sampling_client(base_model=model_name)
 
     # Build generation prompt using the renderer's chat template
-    messages: list[renderers.Message] = [
+    messages: list[Message] = [
         {"role": "user", "content": question},
     ]
-    model_input = renderer.build_generation_prompt(messages)
-    stop_seqs = renderer.get_stop_sequences()
+    spans, _ = renderer.render_for_completion(tinker_messages_to_message_list(messages))
+    model_input = tml_tinker.token_spans_to_tinker_model_input(spans)
+    stop_seqs = renderer.stop()
 
     # Generate CoT with greedy decoding (temperature=0), following the paper
     logger.info(f"Generating CoT for: {question[:80]}...")
@@ -526,9 +538,7 @@ async def generate_cot_and_compute_tts(
     )
 
     cot_tokens = sample_result.sequences[0].tokens
-    cot_text_raw = tokenizer.decode(cot_tokens)
-    assert isinstance(cot_text_raw, str)
-    cot_text: str = cot_text_raw
+    cot_text = renderer.tokenizer.decode(cot_tokens)
     logger.info(f"Generated {len(cot_tokens)} tokens of CoT")
 
     # Extract thinking content from <think>...</think> tags (Qwen3 format)

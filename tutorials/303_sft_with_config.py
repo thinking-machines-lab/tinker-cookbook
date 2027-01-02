@@ -43,8 +43,12 @@ def _():
     import chz
     import datasets
 
+    from tinker_cookbook.messages import TrainOnWhat
     from tinker_cookbook.supervised.common import datum_from_model_input_weights
-    from tinker_cookbook.supervised.data import SupervisedDatasetFromHFDataset
+    from tinker_cookbook.supervised.data import (
+        SupervisedDatasetFromHFDataset,
+        build_supervised_examples,
+    )
     from tinker_cookbook.supervised.types import (
         ChatDatasetBuilder,
         ChatDatasetBuilderCommonConfig,
@@ -56,6 +60,8 @@ def _():
         ChatDatasetBuilderCommonConfig,
         SupervisedDataset,
         SupervisedDatasetFromHFDataset,
+        TrainOnWhat,
+        build_supervised_examples,
         chz,
         datasets,
         datum_from_model_input_weights,
@@ -67,6 +73,8 @@ def _(
     ChatDatasetBuilder,
     SupervisedDataset,
     SupervisedDatasetFromHFDataset,
+    TrainOnWhat,
+    build_supervised_examples,
     chz,
     datasets,
     datum_from_model_input_weights,
@@ -102,10 +110,12 @@ def _(
             renderer = self.renderer
 
             def example_to_data(example):
-                model_input, weights = renderer.build_supervised_example(example["messages"])
                 return [
                     datum_from_model_input_weights(
                         model_input, weights, max_length=self.common_config.max_length
+                    )
+                    for model_input, weights in build_supervised_examples(
+                        example["messages"], renderer, TrainOnWhat.LAST_ASSISTANT_MESSAGE
                     )
                 ]
 
@@ -129,6 +139,8 @@ def _(mo):
 
 @app.cell
 def _(ChatDatasetBuilderCommonConfig, SimpleDatasetBuilder):
+    from tml_renderers import renderers
+
     from tinker_cookbook import cli_utils
     from tinker_cookbook.supervised import train
 
@@ -137,8 +149,7 @@ def _(ChatDatasetBuilderCommonConfig, SimpleDatasetBuilder):
 
     dataset_builder = SimpleDatasetBuilder(
         common_config=ChatDatasetBuilderCommonConfig(
-            model_name_for_tokenizer=MODEL_NAME,
-            renderer_name="qwen3_5_disable_thinking",
+            renderer=renderers.Qwen35.disable_thinking(),
             max_length=512,
             batch_size=4,
         ),

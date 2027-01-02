@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
 
-from tinker_cookbook.renderers.base import AudioPart
+from tinker_cookbook.messages import AudioPart
 
 _AUDIO_FORMAT_BY_MIME = {
     "audio/wav": "wav",
@@ -17,7 +17,8 @@ _AUDIO_FORMAT_BY_MIME = {
     "audio/flac": "flac",
     "audio/x-flac": "flac",
 }
-_SUPPORTED_AUDIO_FORMATS = ("wav", "mp3", "flac")
+_MIME_BY_AUDIO_FORMAT = {"wav": "audio/wav", "mp3": "audio/mpeg", "flac": "audio/flac"}
+_SUPPORTED_AUDIO_FORMATS = tuple(_MIME_BY_AUDIO_FORMAT)
 
 
 def _decode_audio_data_uri(source: str, explicit_format: str | None) -> tuple[bytes, str]:
@@ -53,7 +54,7 @@ def _read_local_audio(source: str, explicit_format: str | None) -> tuple[bytes, 
         path = Path(unquote(parsed.path)).expanduser()
     else:
         raise ValueError(
-            f"tml_v0 does not fetch remote audio URLs (scheme {parsed.scheme!r}); "
+            f"cannot read a remote audio URL (scheme {parsed.scheme!r}); "
             "provide encoded bytes, a local path, or a base64 data: URI"
         )
 
@@ -62,6 +63,20 @@ def _read_local_audio(source: str, explicit_format: str | None) -> tuple[bytes, 
     if not audio_format:
         raise ValueError(f"cannot infer audio format from path {str(path)!r}; set AudioPart.format")
     return path.read_bytes(), audio_format
+
+
+def audio_file_data_uri(path: str | Path, audio_format: str | None = None) -> str:
+    """A local audio file as a base64 ``data:`` URI, the only audio location tml-renderers reads.
+
+    The format comes from ``audio_format``, or else from the file suffix.
+    """
+    raw, resolved_format = _read_local_audio(str(path), audio_format)
+    if resolved_format not in _SUPPORTED_AUDIO_FORMATS:
+        raise ValueError(
+            f"unsupported audio format {resolved_format!r}; expected 'wav', 'mp3', or 'flac'"
+        )
+    mime = _MIME_BY_AUDIO_FORMAT[resolved_format]
+    return f"data:{mime};base64," + base64.b64encode(raw).decode("ascii")
 
 
 def audio_part_to_input_audio(part: AudioPart) -> dict[str, Any]:

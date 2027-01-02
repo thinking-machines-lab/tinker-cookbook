@@ -57,6 +57,7 @@ You can list available models with:
 
 ```python
 import tinker
+
 rest_client = tinker.RestClient()
 for m in rest_client.get_server_capabilities().result().supported_models:
     print(m.model_name)
@@ -117,7 +118,7 @@ response = await litellm.acompletion(
 
 # Raw token IDs are in provider_specific_fields
 fields = response.choices[0].message.provider_specific_fields
-prompt_token_ids = fields["prompt_token_ids"]       # list[int]
+prompt_token_ids = fields["prompt_token_ids"]  # list[int]
 completion_token_ids = fields["completion_token_ids"]  # list[int]
 
 # Use these directly with Tinker's training APIs
@@ -138,25 +139,27 @@ completion_token_ids = fields["completion_token_ids"]  # list[int]
 
 ## Tool calling
 
-Tool declarations are supported for models whose renderers implement `create_conversation_prefix_with_tools` (Qwen3, DeepSeek V3, Kimi K2/K2.6/K3.1-Pro, GPT-OSS):
+Tool declarations work with any model whose renderer declares tools:
 
 ```python
 response = await litellm.acompletion(
     model="tinker/my-agent",
     messages=[{"role": "user", "content": "What's the weather in SF?"}],
     base_model="Qwen/Qwen3.5-4B",
-    tools=[{
-        "type": "function",
-        "function": {
-            "name": "get_weather",
-            "description": "Get weather for a city",
-            "parameters": {
-                "type": "object",
-                "properties": {"city": {"type": "string"}},
-                "required": ["city"],
+    tools=[
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Get weather for a city",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                    "required": ["city"],
+                },
             },
-        },
-    }],
+        }
+    ],
 )
 ```
 

@@ -8,7 +8,10 @@ import tempfile
 from typing import Any
 from unittest.mock import MagicMock, patch
 
-from tinker_cookbook import checkpoint_utils, renderers
+from tml_renderers import renderers
+
+from tinker_cookbook import checkpoint_utils
+from tinker_cookbook.messages import TrainOnWhat
 from tinker_cookbook.recipes.chat_sl import chat_datasets
 from tinker_cookbook.supervised import train
 from tinker_cookbook.supervised.types import ChatDatasetBuilderCommonConfig
@@ -59,11 +62,10 @@ def checkpoint_resume():
         # Use the real NoRobots dataset with a small batch size
         model_name = "Qwen/Qwen3.5-9B-Base"
         common_config = ChatDatasetBuilderCommonConfig(
-            model_name_for_tokenizer=model_name,
-            renderer_name="role_colon",
+            renderer=renderers.Qwen35(),
             max_length=1024,
             batch_size=32,
-            train_on_what=renderers.TrainOnWhat.ALL_ASSISTANT_MESSAGES,
+            train_on_what=TrainOnWhat.ALL_ASSISTANT_MESSAGES,
         )
 
         # Create config

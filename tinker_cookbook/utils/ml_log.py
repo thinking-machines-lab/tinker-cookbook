@@ -57,7 +57,7 @@ def dump_config(config: Any) -> Any:
     """Recursively convert a configuration object to a JSON-serializable format.
 
     Handles ``chz`` dataclasses, standard dataclasses, dicts, lists, enums,
-    callables, and plain objects with ``__dict__``.
+    renderers (``to_config()``), callables, and plain objects with ``__dict__``.
 
     Args:
         config (Any): Configuration object to convert.
@@ -67,6 +67,8 @@ def dump_config(config: Any) -> Any:
     """
     if hasattr(config, "to_dict"):
         return config.to_dict()
+    elif hasattr(config, "to_config"):  # tml-renderers renderers
+        return config.to_config()
     elif chz.is_chz(config):
         # Recursively dump values to handle nested non-serializable fields
         return {k: dump_config(v) for k, v in chz.asdict(config).items()}

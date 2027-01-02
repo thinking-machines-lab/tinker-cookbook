@@ -1,9 +1,9 @@
 # Inkling scripts
 
 Minimal scripts for sampling Inkling models with reasoning effort and image inputs, plus audio
-inputs for Inkling and Inkling-Small. Inkling support is included in the default installation.
+inputs for Inkling-Small. Inkling support is included in the default installation.
 
-Every script defaults to `thinkingmachines/Inkling`; pass `model_name` to target
+Every script defaults to `thinkingmachines/Inkling-Small`; pass `model_name` to target
 another model in the family:
 
 ```bash
@@ -26,7 +26,7 @@ See the [reasoning-effort guide](https://tinker-docs.thinkingmachines.ai/cookboo
 
 ## Audio
 
-Audio examples target Inkling and Inkling-Small, which accept audio input.
+Audio examples target Inkling-Small, which accepts audio input.
 
 ```bash
 python -m tinker_cookbook.scripts.inkling.sample_audio

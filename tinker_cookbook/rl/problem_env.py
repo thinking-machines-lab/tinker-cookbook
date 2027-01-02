@@ -4,9 +4,12 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 import tinker
+from tml_renderers import tinker as tml_tinker
+from tml_renderers.renderer import Parser, Renderer
 
-from tinker_cookbook import renderers
 from tinker_cookbook.completers import StopCondition
+from tinker_cookbook.messages import Message, get_text_content
+from tinker_cookbook.parsing import decoded_reply, finished_parts, parse_reply
 from tinker_cookbook.rl.types import (
     Action,
     ActionExtra,
@@ -17,6 +20,7 @@ from tinker_cookbook.rl.types import (
     StepResult,
     Trajectory,
 )
+from tinker_cookbook.third_party.tml_renderers_compat import tinker_messages_to_message_list
 from tinker_cookbook.utils import logtree
 from tinker_cookbook.utils.logtree_formatters import ConversationFormatter
 
@@ -49,25 +53,18 @@ class ProblemEnv(Env):
 
     def __init__(
         self,
-        renderer: renderers.Renderer,
-        convo_prefix: list[renderers.Message] | None = None,
+        renderer: Renderer,
+        convo_prefix: list[Message] | None = None,
         format_coef: float = 0.1,
-        require_stop_sequence_for_format: bool = True,
     ):
         self.renderer = renderer
         self.convo_prefix = convo_prefix or []
         self.format_coef = format_coef
-        # When True, a response that terminates with EOS (instead of the
-        # renderer's stop sequence) does not earn the format reward. This
-        # preserves the strict R1-Zero training behavior from #339, which
-        # treated stop-sequence termination as the only "well-formed" outcome.
-        # Eval grading (EnvFromMessageEnv) is unaffected — it reads
-        # ``termination.is_clean`` directly.
-        self.require_stop_sequence_for_format = require_stop_sequence_for_format
+        self._parser: Parser | None = None
 
     @property
     def stop_condition(self) -> StopCondition:
-        return self.renderer.get_stop_sequences()
+        return self.renderer.stop()
 
     @abstractmethod
     def get_question(self) -> str:
@@ -108,7 +105,11 @@ class ProblemEnv(Env):
         convo = self.convo_prefix + [
             {"role": "user", "content": self.get_question()},
         ]
-        return self.renderer.build_generation_prompt(convo), self.stop_condition
+        spans, self._parser = self.renderer.render_for_completion(
+            tinker_messages_to_message_list(convo)
+        )
+        model_input = tml_tinker.token_spans_to_tinker_model_input(spans)
+        return model_input, self.stop_condition
 
     async def step(self, action: Action, *, extra: ActionExtra | None = None) -> StepResult:
         """Score the model's response for correctness and format compliance.
@@ -118,14 +119,16 @@ class ProblemEnv(Env):
             extra (ActionExtra | None): Optional action metadata (unused).
         """
         convo = self.convo_prefix + [{"role": "user", "content": self.get_question()}]
-        message, termination = self.renderer.parse_response(action)
-        content = renderers.get_text_content(message)
-        well_formed = (
-            termination.is_stop_sequence
-            if self.require_stop_sequence_for_format
-            else termination.is_clean
-        )
-        correct_format = float(well_formed) and float(self.check_format(content))
+        assert self._parser is not None, "step() called before initial_observation()"
+        try:
+            message, finished = parse_reply(self._parser, action), True
+        except ValueError as e:
+            # A cut-off reply keeps its answer credit and loses the format credit.
+            partial = finished_parts(self.renderer, action, e)
+            finished = partial is not None
+            message = partial if partial is not None else decoded_reply(self.renderer, action)
+        content = get_text_content(message)
+        correct_format = float(finished) and float(self.check_format(content))
         correct_answer = float(self.check_answer(content))
         total_reward = self.format_coef * (correct_format - 1) + correct_answer
 

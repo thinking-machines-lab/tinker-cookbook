@@ -1,0 +1,124 @@
+New:
+  - >-
+    Cookbook now renders chat prompts, tool calls, images, audio, and SFT examples with
+    [`tml-renderers`](https://tinker-docs.thinkingmachines.ai/cookbook/inkling/tml-renderers/),
+    Thinking Machines Lab's rendering package for sampling and post-training (installed
+    automatically with `tinker-cookbook`). Call `model_info.get_default_renderer(model_name)` to
+    get the default renderer for a Tinker model ID, or pick a preset from
+    `tml_renderers.renderers`.
+  - >-
+    Pass images to `thinkingmachines/Inkling-2-Mini-Base` with
+    `tml_renderers.renderers.Inkling2RoleColon()`. `tinker_cookbook.scripts.inkling.sample_vision`
+    now accepts this model.
+  - >-
+    Training runs store the full renderer config (`renderer.to_config()`) in checkpoint metadata
+    under `renderer_config` and log it to `config.json`. Call `checkpoint_utils.resolve_renderer`
+    or `checkpoint_utils.get_renderer_from_checkpoint` (or their `*_async` variants) to rebuild a
+    checkpoint's renderer.
+  - >-
+    Use `tinker_cookbook.parsing.parse_reply` (with `finished_parts`, `decoded_reply`, and
+    `with_end_token`) to parse sampled replies, `supervised.data.build_supervised_examples` to
+    build `(model_input, weights)` pairs, and
+    `third_party.tml_renderers_compat.conversation_prefix_with_tools` to build tool prefixes.
+Changes:
+  - >-
+    `EnvFromMessageEnv` builds each next-turn prompt with `renderer.bridge_to_next_turn`, so the
+    prompt extends the sampled tokens.
+  - >-
+    `tinker_cookbook.recipes.distillation.off_policy_reasoning` splits each OpenThoughts3 reply
+    into a thinking block and an answer. It trains replies cut by the teacher's length cap on
+    their reasoning only.
+  - >-
+    `completers.StopCondition` accepts `str | Sequence[str] | Sequence[int] | None`, so callers
+    can pass `renderer.stop()` directly.
+  - >-
+    `ComparisonRendererFromChatRenderer` emits comparison markers as `user` messages instead of
+    mid-conversation `system` messages. This changes rendered tokens for pairwise comparison
+    prompts.
+  - >-
+    Recipes and scripts that still referenced retired models now default to served models:
+    `Qwen/Qwen3.8-27B` (`true_thinking_score`, `chat_sl` sweep),
+    `deepseek-ai/DeepSeek-V4.1-Flash-1017` and `DeepSeek-V4.1-Flash` (`chat_sl` sweep,
+    `test_tool_calling_e2e`), `nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16` (`chat_sl`
+    sweep), and `Qwen/Qwen3.6-35B-A3B` (SDFT examples).
+  - >-
+    `tinker_cookbook.recipes.multiplayer_rl.guess_number` records earlier guesses with role
+    `assistant` instead of `player`.
+Fixed: []
+Deprecations:
+  - >-
+    `tinker_cookbook.renderers` is deprecated in favor of
+    [`tml-renderers`](https://tinker-docs.thinkingmachines.ai/cookbook/inkling/tml-renderers/)
+    and will be removed in `0.10.0`. Migrate rendering to `tml_renderers.renderers` presets or
+    `model_info.get_default_renderer(model_name)`, and import message types from
+    `tinker_cookbook.messages`.
+  - >-
+    `supervised.data.conversation_to_datum` is deprecated and will be removed in `0.10.0`. Use
+    `conversation_to_datums` with a `tml-renderers` renderer.
+  - >-
+    Renderer-name helpers in `model_info` (`get_recommended_renderer_name`,
+    `get_recommended_renderer_names`, `warn_if_renderer_not_recommended`) and `checkpoint_utils`
+    (`RENDERER_NAME_METADATA_KEY`, `add_renderer_name_to_user_metadata`,
+    `get_renderer_name_from_checkpoint`, `resolve_renderer_name_from_checkpoint_or_default`,
+    `check_renderer_name_for_checkpoint`, and their `*_async` variants) are deprecated and will
+    be removed in `0.10.0`. Use `model_info.get_default_renderer` and the `checkpoint_utils`
+    renderer-config helpers instead.
+  - >-
+    The `tokenizer_utils` exports `SupportsTmlTokenizer`, `TmlTokenizerFamily`,
+    `ensure_tml_renderers_importable`, and `is_tml_renderers_model` are deprecated and will be
+    removed in `0.10.0`. Import `is_tml_renderers_model` from `tinker_cookbook.model_info`; the
+    other three have no replacement.
+Breaking changes:
+  - >-
+    Cookbook trainers, dataset builders, evaluators, CLI tools, integrations, and recipes now
+    take a `tml_renderers.renderer.Renderer` instance instead of `renderer_name` (or
+    `policy_renderer_name`). In Python, pass `renderer=get_default_renderer(model_name)` or a
+    preset such as `tml_renderers.renderers.Qwen35()`. On the CLI, pass
+    `renderer=tml_renderers.renderers:Inkling2` (or `--renderer` in `capture.proxy.serve`).
+  - >-
+    `supervised.train.Config` and `rl.train.Config` drop `renderer_name` (and
+    `rl.train.Config.effective_renderer_name()`) and read the renderer from
+    `dataset_builder.get_renderer()`. Custom `SupervisedDatasetBuilder` and `RLDatasetBuilder`
+    subclasses must implement `get_renderer(self) -> Renderer`.
+  - >-
+    Dataset builders, environment group builders, and evaluator configs drop
+    `model_name_for_tokenizer`, `model_name`, and `policy_model_name` fields that only built
+    renderers (including `ChatDatasetBuilderCommonConfig.model_name_for_tokenizer`).
+    `ChatDatasetBuilder` drops its `tokenizer` property; read `renderer.tokenizer` instead.
+  - >-
+    `DecisionRenderer` drops its `effort` keyword argument. Pass a renderer configured with the
+    desired effort or use `decision_chat_renderer(model_name)`.
+  - >-
+    `checkpoint_utils.resolve_renderer` raises `ConfigurationError` when a checkpoint stores only
+    `renderer_name`, stores a `renderer_config` that cannot be rebuilt, or uses a renderer whose
+    tokenizer does not match the model. Pass `renderer=` explicitly when loading older
+    checkpoints.
+  - >-
+    Message types move to `tinker_cookbook.messages`, `ParseTermination` moves to
+    `tinker_cookbook.parsing` (dropping `EOS` and `is_clean`; use `is_stop_sequence`), and
+    `ParseFailureKind` and `classify_parse_failure` move to
+    `tinker_cookbook.rl.rollout_limits`. The old names stay re-exported from deprecated
+    `tinker_cookbook.renderers` until `0.10.0`.
+  - >-
+    `conversation_to_datums` and `build_supervised_examples` train only assistant messages.
+    `tinker_cookbook.messages.TrainOnWhat` drops `ALL_MESSAGES`, `ALL_TOKENS`, and
+    `ALL_USER_AND_SYSTEM_MESSAGES`. Passing a removed mode or marking a non-assistant message
+    `trainable=True` under `CUSTOMIZED` raises `ValueError`; callers that need those modes can
+    use deprecated `conversation_to_datum` with a legacy renderer until `0.10.0`.
+  - >-
+    `model_info` removes `ModelAttributes.recommended_renderers`, `get_llama_info()`, and eleven
+    retired models (six Llama 3 models, `Qwen3-8B-Base`, `Qwen3-30B-A3B-Base`,
+    `DeepSeek-V3.1-Base`, `Qwen3.5-9B-Base`, and `Qwen3.5-35B-A3B-Base`). Callers targeting those
+    models must stay on `tinker-cookbook==0.8.5` or use deprecated `tinker_cookbook.renderers`
+    until `0.10.0`.
+  - >-
+    RL training removes deprecated `0.9.0`-scheduled parameters and helpers: `AsyncConfig.loss_fn`
+    (use `Config.loss_fn`), `Config.rollout_error_tolerance`, `Config.termination`,
+    `Config.effective_rollout_strategy()`, `Config.effective_termination()`,
+    `rollout_strategy_from_config()`, `rl.metric_util.dataset_to_env_group_builders()` (use
+    `dataset_to_rollout_loops()`), and the `strategy` / `termination` arguments on
+    `do_group_rollout`, `do_group_rollout_and_filter_constant_reward`, and `RLTestSetEvaluator`
+    (configure `rollout_strategy()` and `termination_policy()` on each `EnvGroupBuilder` and set
+    `catch_group_errors` on `Config` or `RLTestSetEvaluator`).
+Dependencies:
+  - tml-renderers >=0.5.2 -> >=0.5.3.

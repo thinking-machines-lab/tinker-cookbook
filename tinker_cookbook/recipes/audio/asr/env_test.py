@@ -31,13 +31,12 @@ def _dmel_chunk_cls() -> type:
 
 
 def _renderer_and_tokenizer() -> tuple[Any, Any]:
-    """The recipes' wiring: model name -> TML tokenizer adapter -> tml_v0."""
+    """The recipes' wiring: model name -> the Inkling renderer."""
     _require_tml_renderers()
-    from tinker_cookbook.renderers import get_renderer
-    from tinker_cookbook.tokenizer_utils import get_tokenizer
+    from tinker_cookbook.recipes.audio.data import audio_renderer
 
-    tokenizer = get_tokenizer("thinkingmachines/Inkling")
-    return get_renderer("tml_v0", tokenizer), tokenizer
+    renderer = audio_renderer("thinkingmachines/Inkling")
+    return renderer, renderer.tokenizer
 
 
 def _write_test_wav(path: Path, seconds: float = 0.2, sample_rate: int = 16_000) -> int:
@@ -65,7 +64,7 @@ def _test_clip(tmp_path: Path, text: str = "hello world") -> Clip:
 
 def _model_response_tokens(tokenizer: Any, text: str) -> list[int]:
     """A well-formed sampled stream: model text message closed by MES."""
-    tml = tokenizer.tml_tokenizer
+    tml = tokenizer
     return [
         int(tml.encode_special("message_model")),
         int(tml.encode_special("content_text")),
@@ -93,16 +92,22 @@ def test_asr_messages_are_native_public_types(tmp_path: Path) -> None:
     assert messages[3].author.kind == chat.AuthorKind.Model
 
 
-def test_build_supervised_example_masks_audio_and_trains_transcript_and_stop(
+def test_render_for_sft_masks_audio_and_trains_transcript_and_stop(
     tmp_path: Path,
 ) -> None:
     dmel_chunk_cls = _dmel_chunk_cls()
     import tinker
+    import torch
+    from tml_renderers import tinker as tml_tinker
 
     from tinker_cookbook.recipes.audio.data import asr_messages
 
     renderer, tokenizer = _renderer_and_tokenizer()
-    model_input, weights = renderer.build_supervised_example(asr_messages(_test_clip(tmp_path)))
+    [example] = renderer.render_for_sft(asr_messages(_test_clip(tmp_path)))
+    model_input, weight_list = tml_tinker.training_example_to_tinker_model_input_and_weights(
+        example
+    )
+    weights = torch.tensor(weight_list)
 
     dmel_chunks = [c for c in model_input.chunks if isinstance(c, dmel_chunk_cls)]
     assert len(dmel_chunks) == 1
@@ -113,7 +118,7 @@ def test_build_supervised_example_masks_audio_and_trains_transcript_and_stop(
     # Transcript + model framing + ModelEndSampling are targets; audio and user
     # text are conditioning only.
     assert 0.0 < float(weights.sum()) < len(weights)
-    end_sampling = int(tokenizer.tml_tokenizer.encode_special("content_model_end_sampling"))
+    end_sampling = int(tokenizer.encode_special("content_model_end_sampling"))
     last_chunk = model_input.chunks[-1]
     assert isinstance(last_chunk, tinker.types.EncodedTextChunk)
     assert last_chunk.tokens[-1] == end_sampling, "model turn ends with the stop token"
@@ -131,10 +136,10 @@ def test_generation_prompt_ends_before_model_turn(tmp_path: Path) -> None:
     dmel_chunk_cls = _dmel_chunk_cls()
     import tinker
 
-    from tinker_cookbook.recipes.audio.data import prompt_messages
+    from tinker_cookbook.recipes.audio.data import prompt_messages, render_audio_prompt
 
     renderer, _tokenizer = _renderer_and_tokenizer()
-    prompt = renderer.build_generation_prompt(prompt_messages(_test_clip(tmp_path)))
+    prompt, _parser = render_audio_prompt(renderer, prompt_messages(_test_clip(tmp_path)))
 
     assert any(isinstance(c, dmel_chunk_cls) for c in prompt.chunks)
     assert isinstance(prompt.chunks[-1], tinker.types.EncodedTextChunk)
@@ -183,32 +188,35 @@ def test_step_rewards_perfect_and_garbage_transcripts(tmp_path: Path) -> None:
 
     # Perfect transcript (leading space matches the SFT convention).
     env = AudioASREnv(clip, renderer)
+    asyncio.run(env.initial_observation())
     result = asyncio.run(env.step(_model_response_tokens(tokenizer, " hello world")))
     assert result.episode_done
     assert result.reward == 0.0
     assert result.metrics["wer"] == 0.0
     assert result.metrics["format"] == 1.0
 
-    # Unframed ramble: MALFORMED parse, junk transcript, WER > 1 from
-    # insertions -- the reward cap floors it at -1.
+    # Unframed ramble: no sampled end, so it parses as MALFORMED and grades its decoded text.
+    # Five words against a two-word reference give WER 2.5, and the reward clips at -1.
     env = AudioASREnv(clip, renderer)
-    garbage = tokenizer.tml_tokenizer.encode_ordinary("complete and utter nonsense tokens")
+    asyncio.run(env.initial_observation())
+    garbage = tokenizer.encode_ordinary("complete and utter nonsense tokens")
     result = asyncio.run(env.step(list(garbage)))
     assert result.reward == -1.0
-    assert result.metrics["wer"] > 1.0
+    assert result.metrics["wer"] == 2.5
     assert result.metrics["format"] == 0.0
 
 
 def test_parse_response_text_handles_mid_character_truncation() -> None:
     """A rollout can end mid-character (byte-level BPE); grading must not crash."""
+    from tinker_cookbook.parsing import ParseTermination
     from tinker_cookbook.recipes.audio.grading import parse_response_text
-    from tinker_cookbook.renderers import ParseTermination
 
     renderer, tokenizer = _renderer_and_tokenizer()
-    crab = list(tokenizer.tml_tokenizer.encode_ordinary("🦀"))
+    crab = list(tokenizer.encode_ordinary("🦀"))
     assert len(crab) > 1, "multi-byte char should span several byte-level tokens"
 
-    hyp, termination = parse_response_text(renderer, crab[:-1])
+    _spans, parser = renderer.render_for_completion([])
+    hyp, termination = parse_response_text(renderer, parser, crab[:-1])
     # Depending on the tml-renderers build, decoding a mid-character cut either
     # raises (graded as "") or decodes lossily to U+FFFD; neither may crash and
     # neither yields transcript text.

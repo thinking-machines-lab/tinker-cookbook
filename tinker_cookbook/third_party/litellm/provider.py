@@ -34,15 +34,28 @@ from typing import Any, Union
 
 import httpx
 import tinker
+from tml_renderers import tinker as tml_tinker
+from tml_renderers.renderer import Renderer
 
-from tinker_cookbook import renderers
-from tinker_cookbook.model_info import get_recommended_renderer_name
-from tinker_cookbook.renderers.base import ToolCall
+from tinker_cookbook.completers import StopCondition
+from tinker_cookbook.messages import Message as CookbookMessage
+from tinker_cookbook.messages import ToolCall, format_content_as_string
+from tinker_cookbook.model_info import get_default_renderer
+from tinker_cookbook.parsing import (
+    ParseTermination,
+    decoded_reply,
+    finished_parts,
+    parse_reply,
+    with_end_token,
+)
 from tinker_cookbook.third_party.openai_compat import (
     openai_messages_to_tinker,
     openai_tools_to_tinker,
 )
-from tinker_cookbook.tokenizer_utils import Tokenizer, get_tokenizer
+from tinker_cookbook.third_party.tml_renderers_compat import (
+    conversation_prefix_with_tools,
+    tinker_messages_to_message_list,
+)
 
 try:
     from litellm.llms.custom_llm import CustomLLM
@@ -66,27 +79,26 @@ class _SamplingResult:
     prompt_token_ids: list[int]
     completion_token_ids: list[int]
     logprobs: list[float] | None
-    parsed_message: renderers.Message
-    termination: renderers.ParseTermination
+    parsed_message: CookbookMessage
+    termination: ParseTermination
     model_name: str
 
 
 def _prepare_messages_with_tools(
-    renderer: renderers.Renderer,
-    messages: list[renderers.Message],
+    messages: list[CookbookMessage],
     tools: list[dict[str, Any]],
-) -> list[renderers.Message]:
-    """Inject tool declarations into the message list via the renderer.
+) -> list[CookbookMessage]:
+    """Inject tool declarations into the message list.
 
     Extracts the system message (if any), passes it to
-    ``renderer.create_conversation_prefix_with_tools``, and prepends the
-    resulting prefix messages to the remaining conversation.
+    ``conversation_prefix_with_tools``, and prepends the resulting prefix
+    messages to the remaining conversation.
     """
     tool_specs = openai_tools_to_tinker(tools)
 
     # Split out system message if present
     system_prompt = ""
-    remaining: list[renderers.Message]
+    remaining: list[CookbookMessage]
     if messages and messages[0]["role"] == "system":
         content = messages[0].get("content") or ""
         system_prompt = content if isinstance(content, str) else ""
@@ -94,20 +106,19 @@ def _prepare_messages_with_tools(
     else:
         remaining = list(messages)
 
-    prefix = renderer.create_conversation_prefix_with_tools(tool_specs, system_prompt)
-    return prefix + remaining
+    return conversation_prefix_with_tools(tool_specs, system_prompt) + remaining
 
 
 async def _sample_chat_completion(
     sampling_client: tinker.SamplingClient,
-    renderer: renderers.Renderer,
+    renderer: Renderer,
     messages: list[dict[str, Any]],
     *,
     temperature: float = 1.0,
     max_tokens: int = 128,
     top_p: float = 1.0,
     top_k: int = -1,
-    stop: list[str] | list[int] | None = None,
+    stop: StopCondition = None,
     tools: list[dict[str, Any]] | None = None,
     model_name: str = "tinker",
 ) -> _SamplingResult:
@@ -115,13 +126,15 @@ async def _sample_chat_completion(
     tinker_messages = openai_messages_to_tinker(messages)
 
     if tools:
-        tinker_messages = _prepare_messages_with_tools(renderer, tinker_messages, tools)
+        tinker_messages = _prepare_messages_with_tools(tinker_messages, tools)
 
-    model_input = renderer.build_generation_prompt(tinker_messages)
+    spans, parser = renderer.render_for_completion(tinker_messages_to_message_list(tinker_messages))
+    model_input = tml_tinker.token_spans_to_tinker_model_input(spans)
     prompt_token_ids: list[int] = model_input.to_ints()
 
+    caller_stop = stop is not None
     if stop is None:
-        stop = renderer.get_stop_sequences()
+        stop = renderer.stop()
 
     sample_response = await sampling_client.sample(
         prompt=model_input,
@@ -139,7 +152,19 @@ async def _sample_chat_completion(
     completion_token_ids: list[int] = seq.tokens
     logprobs: list[float] | None = seq.logprobs
 
-    parsed_message, termination = renderer.parse_response(completion_token_ids)
+    reply_tokens = list(completion_token_ids)
+    if caller_stop and seq.stop_reason == "stop":
+        reply_tokens = with_end_token(renderer, reply_tokens)
+    try:
+        parsed_message = parse_reply(parser, reply_tokens)
+        termination = ParseTermination.STOP_SEQUENCE
+    except ValueError as e:
+        partial = finished_parts(renderer, reply_tokens, e)
+        if partial is not None:
+            parsed_message, termination = partial, ParseTermination.STOP_SEQUENCE
+        else:
+            parsed_message = decoded_reply(renderer, reply_tokens)
+            termination = ParseTermination.MALFORMED
 
     return _SamplingResult(
         prompt_token_ids=prompt_token_ids,
@@ -155,7 +180,7 @@ def _sampling_result_to_chat_completion_dict(result: _SamplingResult) -> dict[st
     """Convert a _SamplingResult to an OpenAI ChatCompletion-compatible dict."""
     content = result.parsed_message.get("content", "")
     if isinstance(content, list):
-        content = renderers.format_content_as_string(content)
+        content = format_content_as_string(content)
 
     # Build tool_calls list if present
     tool_calls_out: list[dict[str, Any]] | None = None
@@ -173,9 +198,6 @@ def _sampling_result_to_chat_completion_dict(result: _SamplingResult) -> dict[st
     if tool_calls_out:
         finish_reason = "tool_calls"
     elif result.termination.is_stop_sequence:
-        # Match pre-PR strictness: for RoleColonRenderer, EOS-only termination
-        # is reported as "length" so this provider behaves identically to before
-        # the #685 renderer fix. Eval grading uses is_clean elsewhere.
         finish_reason = "stop"
     else:
         finish_reason = "length"
@@ -310,8 +332,7 @@ class _ClientBundle:
     """Cached group of objects needed to sample from a specific model."""
 
     sampling_client: tinker.SamplingClient
-    renderer: renderers.Renderer
-    tokenizer: Tokenizer
+    renderer: Renderer
     base_model: str
 
 
@@ -334,16 +355,12 @@ class TinkerLiteLLMProvider(CustomLLM):
     def _get_or_create_client(self, base_model: str) -> _ClientBundle:
         """Get or lazily create a client bundle for the given base model."""
         if base_model not in self._clients:
-            tokenizer = get_tokenizer(base_model)
-            renderer_name = get_recommended_renderer_name(base_model)
-            renderer = renderers.get_renderer(renderer_name, tokenizer)
             sampling_client = (
                 self._get_service_client().create_sampling_client(base_model=base_model).result()
             )
             self._clients[base_model] = _ClientBundle(
                 sampling_client=sampling_client,
-                renderer=renderer,
-                tokenizer=tokenizer,
+                renderer=get_default_renderer(base_model),
                 base_model=base_model,
             )
         return self._clients[base_model]
@@ -355,20 +372,16 @@ class TinkerLiteLLMProvider(CustomLLM):
         """Inject a custom SamplingClient (e.g., for a fine-tuned checkpoint).
 
         The base model is read from the client via ``get_base_model()``,
-        and used to resolve the correct renderer and tokenizer. If a bundle
+        and used to pick its default renderer (get_default_renderer). If a bundle
         for that base model already exists, only the sampling client is replaced.
         """
         base_model = sampling_client.get_base_model()
         if base_model in self._clients:
             self._clients[base_model].sampling_client = sampling_client
         else:
-            tokenizer = get_tokenizer(base_model)
-            renderer_name = get_recommended_renderer_name(base_model)
-            renderer = renderers.get_renderer(renderer_name, tokenizer)
             self._clients[base_model] = _ClientBundle(
                 sampling_client=sampling_client,
-                renderer=renderer,
-                tokenizer=tokenizer,
+                renderer=get_default_renderer(base_model),
                 base_model=base_model,
             )
 

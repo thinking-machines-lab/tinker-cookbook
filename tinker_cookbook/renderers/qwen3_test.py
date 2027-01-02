@@ -20,11 +20,11 @@ from tinker_cookbook.renderers import (
     ToolCall,
     get_renderer,
 )
+from tinker_cookbook.renderers._legacy import get_tokenizer
 from tinker_cookbook.renderers.base import ensure_list
 from tinker_cookbook.renderers.qwen3 import Qwen3Renderer
 from tinker_cookbook.renderers.qwen3_5 import Qwen3_5Renderer
 from tinker_cookbook.renderers.testing_utils import extract_token_ids
-from tinker_cookbook.tokenizer_utils import get_tokenizer
 
 
 def _is_message(obj) -> TypeGuard[Message]:
@@ -980,14 +980,14 @@ def test_qwen3_5_trims_list_content_across_whitespace_only_parts(role: str):
 
 
 def test_qwen3_5_preserve_thinking_keeps_history_reasoning():
-    from tinker_cookbook import model_info
+    from tinker_cookbook.renderers import _legacy_model_info as model_info
 
     tokenizer = get_tokenizer("Qwen/Qwen3.6-35B-A3B")
     renderer = get_renderer("qwen3_5_preserve_thinking", tokenizer)
     assert isinstance(renderer, Qwen3_5Renderer)
     assert not renderer.strip_thinking_from_history
     assert not renderer.has_extension_property
-    for model in ["Qwen/Qwen3.5-35B-A3B", "Qwen/Qwen3.6-35B-A3B"]:
+    for model, family in [("Qwen/Qwen3.5-35B-A3B", "qwen3_5"), ("Qwen/Qwen3.6-35B-A3B", "qwen3_6")]:
         names = model_info.get_recommended_renderer_names(model)
-        assert "qwen3_5_preserve_thinking" in names
-        assert names[0] == "qwen3_5"
+        assert f"{family}_preserve_thinking" in names
+        assert names[0] == family

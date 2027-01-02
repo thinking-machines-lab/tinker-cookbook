@@ -5,10 +5,10 @@ by calling api.generate() directly to verify the adapter returns the correct
 content types to inspect_ai.
 
 Test matrix:
-  - Thinking model (Qwen3) + include_reasoning=True  → [ContentReasoning, ContentText]
-  - Thinking model (Qwen3) + include_reasoning=False → plain string, no <think> tags
-  - Non-thinking model (Llama 3.1) + include_reasoning=True  → [ContentText] only
-  - Non-thinking model (Llama 3.1) + include_reasoning=False → plain string
+  - Thinking model (Qwen3.5) + include_reasoning=True  → [ContentReasoning, ContentText]
+  - Thinking model (Qwen3.5) + include_reasoning=False → plain string, no <think> tags
+  - Non-thinking model (Qwen3.5, thinking disabled) + include_reasoning=True  → [ContentText] only
+  - Non-thinking model (Qwen3.5, thinking disabled) + include_reasoning=False → plain string
 """
 
 import asyncio
@@ -24,14 +24,14 @@ from inspect_ai.model import ContentReasoning as InspectAIContentReasoning
 from inspect_ai.model import ContentText as InspectAIContentText
 from inspect_ai.model import GenerateConfig as InspectAIGenerateConfig
 from inspect_ai.model import ModelOutput as InspectAIModelOutput
+from tml_renderers import renderers
+from tml_renderers.renderer import Renderer
 
 from tinker_cookbook.eval.inspect_utils import InspectAPIFromTinkerSampling
 
-THINKING_MODEL = "Qwen/Qwen3-8B"
-THINKING_RENDERER = "qwen3"
-
-NON_THINKING_MODEL = "Qwen/Qwen3.5-9B"
-NON_THINKING_RENDERER = "qwen3_5_disable_thinking"
+MODEL = "Qwen/Qwen3.5-9B"
+THINKING_RENDERER = renderers.Qwen35()
+NON_THINKING_RENDERER = renderers.Qwen35.disable_thinking()
 
 PROMPT: list[InspectAIChatMessage] = [
     InspectAIChatMessageUser(content="What is 1 + 1? Reply with just the number.")
@@ -40,12 +40,12 @@ GENERATE_CONFIG = InspectAIGenerateConfig(temperature=0.6, max_tokens=1024)
 
 
 def _create_api(
-    model_name: str, renderer_name: str, include_reasoning: bool
+    model_name: str, renderer: Renderer, include_reasoning: bool
 ) -> InspectAPIFromTinkerSampling:
     service_client = tinker.ServiceClient()
     sampling_client = service_client.create_sampling_client(base_model=model_name).result()
     return InspectAPIFromTinkerSampling(
-        renderer_name=renderer_name,
+        renderer=renderer,
         model_name=model_name,
         sampling_client=sampling_client,
         include_reasoning=include_reasoning,
@@ -78,7 +78,7 @@ def _log_response(result: InspectAIModelOutput) -> None:
 @pytest.mark.integration
 def test_thinking_model_include_reasoning():
     """Thinking model + include_reasoning=True: response has ContentReasoning + ContentText."""
-    api = _create_api(THINKING_MODEL, THINKING_RENDERER, include_reasoning=True)
+    api = _create_api(MODEL, THINKING_RENDERER, include_reasoning=True)
     result = asyncio.run(_generate(api))
     _log_response(result)
 
@@ -95,7 +95,7 @@ def test_thinking_model_include_reasoning():
 @pytest.mark.integration
 def test_thinking_model_exclude_reasoning():
     """Thinking model + include_reasoning=False: response is plain string without <think> tags."""
-    api = _create_api(THINKING_MODEL, THINKING_RENDERER, include_reasoning=False)
+    api = _create_api(MODEL, THINKING_RENDERER, include_reasoning=False)
     result = asyncio.run(_generate(api))
     _log_response(result)
 
@@ -107,7 +107,7 @@ def test_thinking_model_exclude_reasoning():
 @pytest.mark.integration
 def test_non_thinking_model_include_reasoning():
     """Non-thinking model + include_reasoning=True: response has ContentText only, no crash."""
-    api = _create_api(NON_THINKING_MODEL, NON_THINKING_RENDERER, include_reasoning=True)
+    api = _create_api(MODEL, NON_THINKING_RENDERER, include_reasoning=True)
     result = asyncio.run(_generate(api))
     _log_response(result)
 
@@ -123,7 +123,7 @@ def test_non_thinking_model_include_reasoning():
 @pytest.mark.integration
 def test_non_thinking_model_exclude_reasoning():
     """Non-thinking model + include_reasoning=False: response is plain string (baseline)."""
-    api = _create_api(NON_THINKING_MODEL, NON_THINKING_RENDERER, include_reasoning=False)
+    api = _create_api(MODEL, NON_THINKING_RENDERER, include_reasoning=False)
     result = asyncio.run(_generate(api))
     _log_response(result)
 

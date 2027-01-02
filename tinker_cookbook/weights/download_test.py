@@ -181,20 +181,11 @@ class TestDownload:
                 )
             urlretrieve.assert_not_called()
 
-    def test_sampler_path_is_rejected(self):
-        service_client = MagicMock()
-        with (
-            patch(
-                "tinker_cookbook.weights._download.tinker.ServiceClient",
-                return_value=service_client,
-            ) as service_client_cls,
-            pytest.raises(WeightsDownloadError, match="Sampler checkpoints cannot be downloaded"),
-        ):
-            download(tinker_path="tinker://fake-run/sampler_weights/final", output_dir="unused")
-        service_client_cls.assert_not_called()
-
-    def test_training_path_downloads_a_temporary_export_and_deletes_it(self):
-        tinker_path = "tinker://fake-run/weights/final"
+    @pytest.mark.parametrize(
+        "tinker_path",
+        ["tinker://fake-run/weights/final", "tinker://fake-run/sampler_weights/final"],
+    )
+    def test_training_path_downloads_a_temporary_export_and_deletes_it(self, tinker_path: str):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             files = {

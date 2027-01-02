@@ -20,6 +20,8 @@ from typing import cast
 
 import tinker
 from datasets import Dataset, load_dataset
+from tml_renderers import tinker as tml_tinker
+from tml_renderers.renderer import Renderer
 
 from tinker_cookbook.eval.benchmarks._common import (
     _resolve_trust_remote_code,
@@ -27,9 +29,9 @@ from tinker_cookbook.eval.benchmarks._common import (
     make_example_id,
 )
 from tinker_cookbook.eval.benchmarks._types import BenchmarkBuilder, BenchmarkConfig
-from tinker_cookbook.renderers import Message
-from tinker_cookbook.renderers.base import Renderer
+from tinker_cookbook.messages import Message
 from tinker_cookbook.rl.types import Env, StepResult
+from tinker_cookbook.third_party.tml_renderers_compat import tinker_messages_to_message_list
 
 logger = logging.getLogger(__name__)
 
@@ -126,8 +128,9 @@ class BFCLEnv(Env):
 
     async def initial_observation(self):
         messages: list[Message] = [{"role": "user", "content": self.prompt}]
-        model_input = self.renderer.build_generation_prompt(messages)
-        stop = self.renderer.get_stop_sequences()
+        spans, _ = self.renderer.render_for_completion(tinker_messages_to_message_list(messages))
+        model_input = tml_tinker.token_spans_to_tinker_model_input(spans)
+        stop = self.renderer.stop()
         return model_input, stop
 
     async def step(self, action, *, extra=None):

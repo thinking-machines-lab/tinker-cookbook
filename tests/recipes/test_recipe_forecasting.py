@@ -11,7 +11,7 @@ def test_forecasting():
         MODULE,
         [
             "model_name=Qwen/Qwen3.5-4B",
-            "renderer_name=qwen3_5",
+            "renderer=tml_renderers.renderers:Qwen35",
             "groups_per_batch=8",
             "group_size=4",
             "max_tokens=5",

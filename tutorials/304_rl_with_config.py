@@ -32,11 +32,10 @@ def _():
     from collections.abc import Sequence
 
     import chz
+    from tml_renderers import renderers
 
-    from tinker_cookbook import renderers
     from tinker_cookbook.rl.problem_env import ProblemEnv, ProblemGroupBuilder
     from tinker_cookbook.rl.types import EnvGroupBuilder, RLDataset, RLDatasetBuilder
-    from tinker_cookbook.tokenizer_utils import get_tokenizer
 
     return (
         EnvGroupBuilder,
@@ -46,7 +45,6 @@ def _():
         RLDatasetBuilder,
         Sequence,
         chz,
-        get_tokenizer,
         renderers,
     )
 
@@ -110,11 +108,11 @@ def _(
     RLDatasetBuilder,
     Sequence,
     chz,
-    get_tokenizer,
     random,
-    renderers,
 ):
     from functools import partial
+
+    from tml_renderers.renderer import Renderer
 
     class ArithmeticDataset(RLDataset):
         """Generates batches of arithmetic problems."""
@@ -148,17 +146,18 @@ def _(
 
     @chz.chz
     class ArithmeticDatasetBuilder(RLDatasetBuilder):
-        model_name: str
-        renderer_name: str
+        renderer: Renderer
         batch_size: int = 4
         num_batches: int = 20
         group_size: int = 4
 
+        # The trainer records this renderer with each checkpoint.
+        def get_renderer(self) -> Renderer | None:
+            return self.renderer
+
         async def __call__(self):
-            tokenizer = get_tokenizer(self.model_name)
-            renderer = renderers.get_renderer(self.renderer_name, tokenizer)
             train_ds = ArithmeticDataset(
-                renderer, self.batch_size, self.num_batches, self.group_size
+                self.renderer, self.batch_size, self.num_batches, self.group_size
             )
             return train_ds, None
 
@@ -176,7 +175,7 @@ def _(mo):
 
 
 @app.cell
-def _(ArithmeticDatasetBuilder):
+def _(ArithmeticDatasetBuilder, renderers):
     from tinker_cookbook import cli_utils
     from tinker_cookbook.rl import train as rl_train
 
@@ -187,8 +186,7 @@ def _(ArithmeticDatasetBuilder):
         model_name=MODEL_NAME,
         recipe_name="tutorial_rl",
         dataset_builder=ArithmeticDatasetBuilder(
-            model_name=MODEL_NAME,
-            renderer_name="qwen3_5_disable_thinking",
+            renderer=renderers.Qwen35.disable_thinking(),
             batch_size=4,
             num_batches=20,
             group_size=4,

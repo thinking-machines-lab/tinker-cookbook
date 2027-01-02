@@ -4,7 +4,7 @@ import logging
 import chz
 import tinker
 
-from tinker_cookbook import checkpoint_utils, model_info
+from tinker_cookbook import checkpoint_utils
 from tinker_cookbook.eval.inspect_evaluators import InspectEvaluator, InspectEvaluatorBuilder
 from tinker_cookbook.exceptions import ConfigurationError
 
@@ -23,7 +23,6 @@ async def main(config: Config):
     service_client = tinker.ServiceClient()
     model_path = config.model_path
     model_name = config.model_name
-    renderer_name = config.renderer_name
 
     # Resolve model name from checkpoint when needed, and validate explicit model_name if provided.
     if model_path is not None:
@@ -38,18 +37,13 @@ async def main(config: Config):
     if model_name is None:
         raise ConfigurationError("model_path or model_name must be provided")
 
-    # Resolve renderer with precedence: explicit config > checkpoint metadata > model default.
-    if renderer_name is None and model_path is not None:
-        renderer_name = await checkpoint_utils.get_renderer_name_from_checkpoint_async(
-            service_client, model_path
-        )
-    if renderer_name is None:
-        renderer_name = model_info.get_recommended_renderer_name(model_name)
-
-    config = chz.replace(config, model_name=model_name, renderer_name=renderer_name)
+    renderer = await checkpoint_utils.resolve_renderer_async(
+        model_name=model_name, renderer=config.renderer, load_checkpoint_path=model_path
+    )
+    config = chz.replace(config, model_name=model_name, renderer=renderer)
 
     logger.info(f"Using base model: {config.model_name}")
-    logger.info(f"Using renderer: {config.renderer_name}")
+    logger.info(f"Using renderer: {config.renderer!r}")
 
     sampling_client = service_client.create_sampling_client(
         model_path=config.model_path, base_model=config.model_name

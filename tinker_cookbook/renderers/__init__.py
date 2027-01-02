@@ -1,9 +1,4 @@
-"""
-Renderers for converting message lists into training and sampling prompts.
-
-Use viz_sft_dataset to visualize the output of different renderers. E.g.,
-    python -m tinker_cookbook.supervised.viz_sft_dataset dataset_path=Tulu3Builder renderer_name=role_colon
-"""
+"""Renderers for converting message lists into training and sampling prompts."""
 
 from collections.abc import Callable
 from typing import Any
@@ -44,6 +39,16 @@ from tinker_cookbook.renderers.base import (
     parse_content_blocks,
 )
 from tinker_cookbook.tokenizer_utils import Tokenizer
+from tinker_cookbook.utils.deprecation import warn_deprecated
+
+warn_deprecated(
+    "tinker_cookbook.renderers",
+    removal_version="0.10.0",
+    message="Use tml_renderers (renderer presets), tinker_cookbook.model_info.get_default_renderer "
+    "and tinker_cookbook.messages.",
+    # Point at the module that imports this package.
+    stacklevel=3,
+)
 
 # Global registry for custom renderer factories
 _CUSTOM_RENDERER_REGISTRY: dict[str, Callable[[Tokenizer, Any], Renderer]] = {}
@@ -127,6 +132,7 @@ def get_renderer(
     Args:
         name (str): Renderer name. Supported values:
             - ``"role_colon"``: Simple role:content format
+            - ``"inkling2_role_colon"``: role colon format of Inkling-2-Mini-Base, rendered by tml-renderers
             - ``"llama3"``: Llama 3 chat format
             - ``"qwen3"``: Qwen3 with thinking enabled
             - ``"qwen3_vl"``: Qwen3 vision-language with thinking
@@ -137,10 +143,18 @@ def get_renderer(
             - ``"qwen3_5_disable_thinking"``: Qwen3.5 VL with thinking disabled
             - ``"qwen3_5_preserve_thinking"``: Qwen3.5 VL with thinking, keeping earlier
               reasoning in history so multi-turn episodes have the sequence extension property
+            - ``"qwen3_6"``, ``"qwen3_6_disable_thinking"``, ``"qwen3_6_preserve_thinking"``:
+              Qwen3.6. This registry renders them with the Qwen3.5 renderers;
+              ``tml_renderers.get_default_renderer`` returns ``renderers.Qwen36``
             - ``"qwen3_8_xhigh_reasoning"``: Qwen3.8 with thinking (reasoning effort xhigh, the HF default)
             - ``"qwen3_8_medium_reasoning"``: Qwen3.8 with thinking, reasoning effort medium
             - ``"qwen3_8_low_reasoning"``: Qwen3.8 with thinking, reasoning effort low
             - ``"qwen3_8_disable_thinking"``: Qwen3.8 with thinking disabled
+            - ``"qwen4_high_reasoning"``: Qwen4 with thinking (reasoning effort high, the default)
+            - ``"qwen4_xhigh_reasoning"``: Qwen4 with thinking, reasoning effort xhigh
+            - ``"qwen4_low_reasoning"``: Qwen4 with thinking, reasoning effort low
+            - ``"qwen4_disable_thinking"``: Qwen4 with thinking disabled
+            - ``"qwen4_strip_thinking_history"``: Qwen4 with thinking; reasoning before the last user message is dropped (encoder ``preserve_thinking=False``)
             - ``"deepseekv3"``: DeepSeek V3 (defaults to non-thinking mode)
             - ``"deepseekv3_disable_thinking"``: DeepSeek V3 non-thinking (alias)
             - ``"deepseekv3_thinking"``: DeepSeek V3 thinking mode
@@ -192,8 +206,8 @@ def get_renderer(
         from tinker_cookbook import renderers
         from tinker_cookbook.tokenizer_utils import get_tokenizer
 
-        tokenizer = get_tokenizer("Qwen/Qwen3-8B")
-        renderer = renderers.get_renderer("qwen3", tokenizer)
+        tokenizer = get_tokenizer("Qwen/Qwen3.5-9B")
+        renderer = renderers.get_renderer("qwen3_5", tokenizer)
         prompt = renderer.build_generation_prompt([
             {"role": "user", "content": "Hello!"}
         ])
@@ -231,6 +245,7 @@ def get_renderer(
         Glm5_3Renderer,
     )
     from tinker_cookbook.renderers.gpt_oss import GptOssRenderer
+    from tinker_cookbook.renderers.inkling2_role_colon import Inkling2RoleColonRenderer
     from tinker_cookbook.renderers.kimi_k2 import KimiK2Renderer
     from tinker_cookbook.renderers.kimi_k25 import KimiK25DisableThinkingRenderer, KimiK25Renderer
     from tinker_cookbook.renderers.kimi_k26 import KimiK26PreserveThinkingRenderer
@@ -255,6 +270,7 @@ def get_renderer(
     )
     from tinker_cookbook.renderers.qwen3_5 import Qwen3_5DisableThinkingRenderer, Qwen3_5Renderer
     from tinker_cookbook.renderers.qwen3_8 import Qwen3_8DisableThinkingRenderer, Qwen3_8Renderer
+    from tinker_cookbook.renderers.qwen4 import Qwen4Renderer
     from tinker_cookbook.renderers.role_colon import RoleColonRenderer
     from tinker_cookbook.renderers.tml_v0 import TmlV0Renderer
 
@@ -273,11 +289,11 @@ def get_renderer(
         renderer = Qwen3DisableThinkingRenderer(tokenizer)
     elif name == "qwen3_instruct":
         renderer = Qwen3InstructRenderer(tokenizer)
-    elif name == "qwen3_5":
+    elif name in ("qwen3_5", "qwen3_6"):
         renderer = Qwen3_5Renderer(tokenizer, image_processor=image_processor)
-    elif name == "qwen3_5_disable_thinking":
+    elif name in ("qwen3_5_disable_thinking", "qwen3_6_disable_thinking"):
         renderer = Qwen3_5DisableThinkingRenderer(tokenizer, image_processor=image_processor)
-    elif name == "qwen3_5_preserve_thinking":
+    elif name in ("qwen3_5_preserve_thinking", "qwen3_6_preserve_thinking"):
         renderer = Qwen3_5Renderer(
             tokenizer, image_processor=image_processor, strip_thinking_from_history=False
         )
@@ -293,6 +309,16 @@ def get_renderer(
         )
     elif name == "qwen3_8_disable_thinking":
         renderer = Qwen3_8DisableThinkingRenderer(tokenizer, image_processor=image_processor)
+    elif name == "qwen4_high_reasoning":
+        renderer = Qwen4Renderer(tokenizer, reasoning_effort="high")
+    elif name == "qwen4_xhigh_reasoning":
+        renderer = Qwen4Renderer(tokenizer, reasoning_effort="xhigh")
+    elif name == "qwen4_low_reasoning":
+        renderer = Qwen4Renderer(tokenizer, reasoning_effort="low")
+    elif name == "qwen4_disable_thinking":
+        renderer = Qwen4Renderer(tokenizer, support_thinking=False)
+    elif name == "qwen4_strip_thinking_history":
+        renderer = Qwen4Renderer(tokenizer, strip_thinking_from_history=True)
     elif name == "deepseekv3":
         # Default to non-thinking mode (matches HF template default behavior)
         renderer = DeepSeekV3DisableThinkingRenderer(tokenizer)
@@ -367,6 +393,8 @@ def get_renderer(
         renderer = GptOssRenderer(tokenizer, use_system_prompt=True, reasoning_effort="high")
     elif name == "tml_v0":
         renderer = TmlV0Renderer(tokenizer)
+    elif name == "inkling2_role_colon":
+        renderer = Inkling2RoleColonRenderer(tokenizer)
     else:
         raise RendererError(
             f"Unknown renderer: {name}. If this is a custom renderer, please register it via register_renderer()."

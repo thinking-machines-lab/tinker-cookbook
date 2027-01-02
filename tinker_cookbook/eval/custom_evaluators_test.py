@@ -6,14 +6,17 @@ import sys
 from collections.abc import Callable
 from concurrent.futures import Future
 from types import ModuleType, SimpleNamespace
+from typing import cast
+from unittest.mock import AsyncMock
 
 import pytest
 import tinker
 from tinker import types
 from tinker.lib.public_interfaces.api_future import AwaitableConcurrentFuture
 
-from tinker_cookbook import renderers, tokenizer_utils
-from tinker_cookbook.renderers.base import Message
+from tinker_cookbook import tokenizer_utils
+from tinker_cookbook.messages import Message
+from tinker_cookbook.model_info import get_default_renderer
 
 _MODULE = "tinker_cookbook.eval.custom_evaluators"
 
@@ -83,25 +86,23 @@ def test_explicit_main_preserves_demo_flow(
     request: pytest.FixtureRequest,
 ) -> None:
     module = _fresh_import(monkeypatch, request)
-    tokenizer = object()
     events: list[tuple[object, ...]] = []
     prompts: list[list[Message]] = []
     samples: list[tuple[types.ModelInput, int, types.SamplingParams]] = []
     responses = ["Paris", "Munich", "Rome"]
 
     class FakeRenderer:
-        def get_stop_sequences(self) -> list[str]:
+        def stop(self) -> list[str]:
             return ["<stop>"]
 
-        def build_generation_prompt(self, messages: list[Message]) -> types.ModelInput:
-            prompts.append(messages)
-            return types.ModelInput.from_ints([len(prompts)])
+    def render_prompt(
+        renderer: FakeRenderer, messages: list[Message]
+    ) -> tuple[types.ModelInput, None]:
+        prompts.append(messages)
+        return types.ModelInput.from_ints([len(prompts)]), None
 
-        def parse_response(self, tokens: list[int]) -> tuple[Message, renderers.ParseTermination]:
-            return {
-                "role": "assistant",
-                "content": responses[tokens[0] - 1],
-            }, renderers.ParseTermination.STOP_SEQUENCE
+    def parse_reply(parser: None, tokens: list[int]) -> Message:
+        return {"role": "assistant", "content": responses[tokens[0] - 1]}
 
     class FakeSamplingClient:
         def sample(
@@ -125,27 +126,27 @@ def test_explicit_main_preserves_demo_flow(
             future.set_result(FakeSamplingClient())
             return AwaitableConcurrentFuture(future)
 
-    def get_tokenizer(model_name: str) -> object:
-        events.append(("tokenizer", model_name))
-        return tokenizer
-
-    def get_renderer(*, name: str, tokenizer: object) -> FakeRenderer:
-        events.append(("renderer", name, tokenizer))
+    def disable_thinking() -> FakeRenderer:
+        events.append(("renderer", "Qwen35.disable_thinking"))
         return FakeRenderer()
 
     def service_client() -> FakeServiceClient:
         events.append(("service_client",))
         return FakeServiceClient()
 
-    monkeypatch.setattr(module, "get_tokenizer", get_tokenizer)
-    monkeypatch.setattr(renderers, "get_renderer", get_renderer)
+    monkeypatch.setattr(
+        module,
+        "renderers",
+        SimpleNamespace(Qwen35=SimpleNamespace(disable_thinking=disable_thinking)),
+    )
+    monkeypatch.setattr(module, "_render_prompt", render_prompt)
+    monkeypatch.setattr(module, "parse_reply", parse_reply)
     monkeypatch.setattr(tinker, "ServiceClient", service_client)
 
     asyncio.run(module.main())
 
     assert events == [
-        ("tokenizer", "Qwen/Qwen3.5-9B"),
-        ("renderer", "qwen3_5_disable_thinking", tokenizer),
+        ("renderer", "Qwen35.disable_thinking"),
         ("service_client",),
         ("sampling_client", "Qwen/Qwen3.5-9B"),
     ]
@@ -160,3 +161,24 @@ def test_explicit_main_preserves_demo_flow(
         assert params.stop == ["<stop>"]
     assert capsys.readouterr().out == f"{{'accuracy': {2 / 3}}}\n"
     assert external_calls == []
+
+
+def test_cut_off_reply_is_graded_on_its_text(
+    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    module = _fresh_import(monkeypatch, request)
+    renderer = get_default_renderer("Qwen/Qwen3.5-9B")
+    # No end token: the reply hit max_tokens.
+    tokens = renderer.tokenizer.encode_ordinary("The capital is Paris, a city")
+    sampling_client = SimpleNamespace(
+        sample=AsyncMock(return_value=SimpleNamespace(sequences=[SimpleNamespace(tokens=tokens)]))
+    )
+    evaluator = module.CustomEvaluator(
+        dataset=[{"input": "What is the capital of France?", "output": "Paris"}],
+        grader_fn=module.grader_fn,
+        renderer=renderer,
+    )
+
+    metrics = asyncio.run(evaluator(cast(tinker.SamplingClient, sampling_client)))
+
+    assert metrics == {"accuracy": 1.0}

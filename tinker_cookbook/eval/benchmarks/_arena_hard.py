@@ -22,6 +22,8 @@ from typing import cast
 
 import tinker
 from datasets import Dataset
+from tml_renderers import tinker as tml_tinker
+from tml_renderers.renderer import Parser, Renderer
 
 from tinker_cookbook.completers import TinkerMessageCompleter
 from tinker_cookbook.eval.benchmarks._common import (
@@ -36,9 +38,9 @@ from tinker_cookbook.eval.benchmarks._types import (
     BenchmarkResult,
     Metrics,
 )
-from tinker_cookbook.renderers import Message
-from tinker_cookbook.renderers.base import Renderer
+from tinker_cookbook.messages import Message
 from tinker_cookbook.rl.types import Env, StepResult
+from tinker_cookbook.third_party.tml_renderers_compat import tinker_messages_to_message_list
 
 logger = logging.getLogger(__name__)
 
@@ -94,25 +96,30 @@ class ArenaHardEnv(Env):
         self.cluster = cluster
         self.judge_completer = judge_completer
         self.renderer = renderer
+        self._parser: Parser | None = None
         self.example_id = example_id
 
     async def initial_observation(self):
         messages: list[Message] = [{"role": "user", "content": self.question}]
-        model_input = self.renderer.build_generation_prompt(messages)
-        stop = self.renderer.get_stop_sequences()
+        spans, self._parser = self.renderer.render_for_completion(
+            tinker_messages_to_message_list(messages)
+        )
+        model_input = tml_tinker.token_spans_to_tinker_model_input(spans)
+        stop = self.renderer.stop()
         return model_input, stop
 
     async def step(self, action, *, extra=None):
-        answer = decode_response(action, self.renderer)
+        assert self._parser is not None, "step() called before initial_observation()"
+        answer = decode_response(action, self.renderer, self._parser)
 
         # Judge the response
         judge_prompt = _JUDGE_PROMPT_TEMPLATE.format(question=self.question, answer=answer)
         judge_messages: list[Message] = [{"role": "user", "content": judge_prompt}]
         try:
-            from tinker_cookbook import renderers
+            from tinker_cookbook.messages import get_text_content
 
             judge_response = await self.judge_completer(judge_messages)
-            judge_text = renderers.get_text_content(judge_response)
+            judge_text = get_text_content(judge_response)
             score = _extract_judge_score(judge_text)
         except Exception as e:
             logger.warning(f"Arena-Hard judge failed: {e}")

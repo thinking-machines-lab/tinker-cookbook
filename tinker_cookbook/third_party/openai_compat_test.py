@@ -7,7 +7,7 @@ from typing import Any, cast
 
 import pytest
 
-from tinker_cookbook.renderers.base import Message, ToolCall, ToolSpec, UnparsedToolCall
+from tinker_cookbook.messages import Message, ToolCall, ToolSpec, UnparsedToolCall
 from tinker_cookbook.third_party.openai_compat import (
     openai_messages_to_tinker,
     openai_tools_to_tinker,

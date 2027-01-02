@@ -75,7 +75,7 @@ updates. Our runs used 8 groups of 8 rollouts per step:
 ```bash
 python -m tinker_cookbook.recipes.rl_numerics_check.train \
     model_name=Qwen/Qwen3.6-35B-A3B:peft:262144 \
-    renderer_name=qwen3_5_disable_thinking \
+    renderer=tml_renderers.renderers:Qwen36.disable_thinking \
     group_size=8 groups_per_batch=8
 ```
 
@@ -149,14 +149,9 @@ count the model learned to stop answering. Use `max_tokens=8192`, and raise
 ```bash
 python -m tinker_cookbook.recipes.rl_numerics_check.train \
     model_name=Qwen/Qwen3.6-35B-A3B:peft:262144 \
-    renderer_name=qwen3_5_preserve_thinking \
+    renderer=tml_renderers.renderers:Qwen36.preserve_thinking_history \
     max_tokens=8192 max_trajectory_tokens=196608
 ```
-
-`qwen3_5_preserve_thinking` keeps earlier reasoning in the history, so a turn that reasons merges
-into the same sequence as the next; `qwen3_5` strips it. A turn with no reasoning does not merge,
-because history tokenizes its empty think block differently from how it was sampled;
-`env/all/extension_rate` shows how often this happens.
 
 ### Appendix
 
@@ -171,10 +166,7 @@ previous observation and action; see Renderers.
 
 #### Renderers
 
-Each episode trains as a single sequence only if the renderer has the sequence extension
-property for tool-calling turns. `qwen3_5_disable_thinking` and the GLM-5.3 renderers do, and
-`qwen3_5_preserve_thinking` does for turns that reason (see Thinking). With `renderer_name` unset,
-Qwen3.5 and Qwen3.6 use their recommended `qwen3_5` renderer, which strips earlier reasoning
-from the history, so each turn of a 30+ turn episode becomes its own long training sequence.
-`env/all/extension_rate` shows this directly (1.0 when every turn merges), and the recipe logs a
-warning when most turns of an episode fail to extend.
+Each episode trains as a single sequence unless an env rewrites its history. `EnvFromMessageEnv`
+builds each next prompt with the renderer's `bridge_to_next_turn`, which extends the sampled tokens,
+so the next observation extends the previous observation and action with any renderer.
+`env/all/extension_rate` is 1.0 when every turn extends.

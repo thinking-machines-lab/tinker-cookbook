@@ -13,9 +13,12 @@ import chz
 import tinker
 import torch
 from tinker import SamplingClient, types
+from tml_renderers import tinker as tml_tinker
+from tml_renderers.renderer import Renderer, Tokenizer
 
-from tinker_cookbook import renderers
-from tinker_cookbook.tokenizer_utils import Tokenizer, get_tokenizer
+from tinker_cookbook.messages import Message, TrainOnWhat
+from tinker_cookbook.supervised.data import build_supervised_examples
+from tinker_cookbook.third_party.tml_renderers_compat import tinker_messages_to_message_list
 
 logger = logging.getLogger(__name__)
 
@@ -28,10 +31,10 @@ class Comparison:
     candidate responses that can be compared by a human or a preference model.
 
     Attributes:
-        prompt_conversation (list[renderers.Message]): The shared prompt
+        prompt_conversation (list[Message]): The shared prompt
             messages that precede both completions.
-        completion_A (list[renderers.Message]): First candidate completion.
-        completion_B (list[renderers.Message]): Second candidate completion.
+        completion_A (list[Message]): First candidate completion.
+        completion_B (list[Message]): Second candidate completion.
 
     Example::
 
@@ -42,9 +45,9 @@ class Comparison:
         )
     """
 
-    prompt_conversation: list[renderers.Message]
-    completion_A: list[renderers.Message]
-    completion_B: list[renderers.Message]
+    prompt_conversation: list[Message]
+    completion_A: list[Message]
+    completion_B: list[Message]
 
     def swap(self) -> "Comparison":
         """Return a new Comparison with A and B swapped.
@@ -137,24 +140,25 @@ class ComparisonRendererFromChatRenderer(ComparisonRenderer):
     """Wraps a chat Renderer to render Comparisons for preference training.
 
     Formats comparisons by concatenating the prompt conversation with labeled
-    sections for Completion A and Completion B, separated by system markers.
+    sections for Completion A and Completion B, separated by user-message markers.
 
     Args:
         convo_renderer: The underlying chat Renderer to delegate to.
     """
 
     # TODO probably shouldn't be in types.py
-    def __init__(self, convo_renderer: renderers.Renderer):
+    def __init__(self, convo_renderer: Renderer):
         self.convo_renderer = convo_renderer
 
-    def _comparison_to_convo(self, comparison: Comparison) -> list[renderers.Message]:
+    def _comparison_to_convo(self, comparison: Comparison) -> list[Message]:
+        # User, not system: Qwen3.5 to Qwen3.8 renderers reject a system message after the first.
         return [
             *comparison.prompt_conversation,
-            {"role": "system", "content": "==== Completion A ===="},
+            {"role": "user", "content": "==== Completion A ===="},
             *comparison.completion_A,
-            {"role": "system", "content": "==== Completion B ===="},
+            {"role": "user", "content": "==== Completion B ===="},
             *comparison.completion_B,
-            {"role": "system", "content": "==== Preference ===="},
+            {"role": "user", "content": "==== Preference ===="},
         ]
 
     def build_generation_prompt(self, comparison: Comparison) -> types.ModelInput:
@@ -167,14 +171,20 @@ class ComparisonRendererFromChatRenderer(ComparisonRenderer):
             types.ModelInput: Token-level model input ending at the
                 ``"==== Preference ===="`` marker, ready for sampling.
         """
-        return self.convo_renderer.build_generation_prompt(self._comparison_to_convo(comparison))
+        return tml_tinker.token_spans_to_tinker_model_input(
+            self.convo_renderer.render_for_completion(
+                tinker_messages_to_message_list(self._comparison_to_convo(comparison))
+            )[0]
+        )
 
     def to_model_input_weights(
         self, labeled_comparison: LabeledComparison
     ) -> tuple[types.ModelInput, torch.Tensor]:
         convo = self._comparison_to_convo(labeled_comparison.comparison)
         convo_with_pref = convo + [{"role": "assistant", "content": labeled_comparison.label}]
-        model_input, weights = self.convo_renderer.build_supervised_example(convo_with_pref)
+        [(model_input, weights)] = build_supervised_examples(
+            convo_with_pref, self.convo_renderer, TrainOnWhat.LAST_ASSISTANT_MESSAGE
+        )
         # TODO: support images in preference learning
         assert all(isinstance(c, tinker.types.EncodedTextChunk) for c in model_input.chunks), (
             "Preference learning currently only supports text-only content."
@@ -246,7 +256,7 @@ class PreferenceModelFromChatRenderer(PreferenceModel):
         sampling_client: Tinker sampling client for generating preference labels.
     """
 
-    def __init__(self, convo_renderer: renderers.Renderer, sampling_client: SamplingClient):
+    def __init__(self, convo_renderer: Renderer, sampling_client: SamplingClient):
         self.comparison_renderer = ComparisonRendererFromChatRenderer(convo_renderer)
         self.sampling_client = sampling_client
 
@@ -292,23 +302,20 @@ class PreferenceModelBuilderFromChatRenderer(PreferenceModelBuilder):
     configuration to training scripts.
 
     Attributes:
-        renderer_name (str): Name of the chat renderer (e.g. ``"llama3"``).
-        model_name (str): Model name used to select the tokenizer.
+        renderer (Renderer): The chat renderer, for example ``renderers.Qwen35()``.
         rm_weights_path (str): Path to the reward/preference model weights.
         base_url (str | None): Optional override for the Tinker service URL.
 
     Example::
 
         builder = PreferenceModelBuilderFromChatRenderer(
-            renderer_name="qwen3_5_disable_thinking",
-            model_name="Qwen/Qwen3.5-9B",
+            renderer=renderers.Qwen35.disable_thinking(),
             rm_weights_path="path/to/rm_weights",
         )
         pref_model = builder()
     """
 
-    renderer_name: str
-    model_name: str
+    renderer: Renderer
     rm_weights_path: str
     base_url: str | None = None
 
@@ -319,7 +326,6 @@ class PreferenceModelBuilderFromChatRenderer(PreferenceModelBuilder):
             PreferenceModel: An initialized preference model backed by a
                 Tinker sampling client.
         """
-        convo_renderer = renderers.get_renderer(self.renderer_name, get_tokenizer(self.model_name))
         sampling_client = (
             tinker.ServiceClient(base_url=self.base_url)
             .create_sampling_client(
@@ -327,4 +333,4 @@ class PreferenceModelBuilderFromChatRenderer(PreferenceModelBuilder):
             )
             .result()
         )
-        return PreferenceModelFromChatRenderer(convo_renderer, sampling_client)
+        return PreferenceModelFromChatRenderer(self.renderer, sampling_client)

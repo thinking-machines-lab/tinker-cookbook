@@ -33,6 +33,7 @@ from tinker_cookbook.renderers import (
     get_renderer,
     get_text_content,
 )
+from tinker_cookbook.renderers._legacy import get_tokenizer
 from tinker_cookbook.renderers.base import (
     UNTERMINATED_TOOL_BLOCK_ERROR,
     ParseFailureKind,
@@ -47,7 +48,6 @@ from tinker_cookbook.renderers.glm5_3 import (
     Glm5_3LowReasoningRenderer,
     Glm5_3Renderer,
 )
-from tinker_cookbook.tokenizer_utils import get_tokenizer
 
 GLM5_3_MODEL = "zai-org/GLM-5.3"
 

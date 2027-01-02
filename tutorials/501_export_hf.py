@@ -55,10 +55,9 @@ async def _(api_key, mo):
     import os
 
     import tinker
+    from tml_renderers import renderers
 
-    from tinker_cookbook import renderers
-    from tinker_cookbook.supervised.data import conversation_to_datum
-    from tinker_cookbook.tokenizer_utils import get_tokenizer
+    from tinker_cookbook.supervised.data import conversation_to_datums
 
     mo.stop(
         "TINKER_API_KEY" not in os.environ and not api_key.value,
@@ -76,16 +75,15 @@ async def _(api_key, mo):
     )
 
     # Build a minimal training example
-    _tokenizer = get_tokenizer(BASE_MODEL)
-    _renderer = renderers.get_renderer("qwen3_5_disable_thinking", _tokenizer)
+    _renderer = renderers.Qwen35.disable_thinking()
     _messages = [
         {"role": "user", "content": "What is Tinker?"},
         {"role": "assistant", "content": "Tinker is a cloud training API for LLM fine-tuning."},
     ]
-    _datum = conversation_to_datum(_messages, _renderer, max_length=512)
+    _datums = conversation_to_datums(_messages, _renderer, max_length=512)
 
     # One training step + save
-    _fwd = training_client.forward_backward([_datum], loss_fn="cross_entropy")
+    _fwd = training_client.forward_backward(_datums, loss_fn="cross_entropy")
     _opt = training_client.optim_step(tinker.AdamParams(learning_rate=1e-4))
     await _fwd
     await _opt

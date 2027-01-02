@@ -7,21 +7,26 @@ import asyncio
 from datetime import datetime
 
 import chz
+from tml_renderers import renderers
+from tml_renderers.renderer import Renderer
 
-from tinker_cookbook import checkpoint_utils, cli_utils, renderers
+from tinker_cookbook import checkpoint_utils, cli_utils
 from tinker_cookbook.eval.evaluators import EvaluatorBuilder
+from tinker_cookbook.messages import TrainOnWhat
 from tinker_cookbook.recipes.chat_sl import chat_datasets
 from tinker_cookbook.supervised import train
 from tinker_cookbook.supervised.data import FromConversationFileBuilder
 from tinker_cookbook.supervised.types import ChatDatasetBuilder, ChatDatasetBuilderCommonConfig
 from tinker_cookbook.utils.lr_scheduling import LRSchedule
 
+DEFAULT_MODEL_NAME = "thinkingmachines/Inkling-2-Mini-Base"
+
 
 @chz.chz
 class CLIConfig:
     # Required parameters
     log_path: str | None = None
-    model_name: str = "Qwen/Qwen3.5-9B-Base"
+    model_name: str = DEFAULT_MODEL_NAME
     load_checkpoint_path: str | None = None
     dataset: str = "no_robots"
 
@@ -43,8 +48,8 @@ class CLIConfig:
     inline_evals: str | None = None
 
     # Dataset-specific parameters
-    renderer_name: str | None = None
-    train_on_what: renderers.TrainOnWhat | None = None  # TrainOnWhat option
+    renderer: Renderer | None = None
+    train_on_what: TrainOnWhat | None = None
     max_length: int | None = 16384
     batch_size: int = 256
 
@@ -67,15 +72,14 @@ class CLIConfig:
 def get_dataset_builder(
     dataset: str,
     model_name: str,
-    renderer_name: str,
+    renderer: Renderer,
     max_length: int | None,
     batch_size: int,
-    train_on_what: renderers.TrainOnWhat | None = None,
+    train_on_what: TrainOnWhat | None = None,
 ) -> ChatDatasetBuilder:
     # Note that sft/train can work with non-chat datasets, but this CLI only supports chat datasets
     common_config = ChatDatasetBuilderCommonConfig(
-        model_name_for_tokenizer=model_name,
-        renderer_name=renderer_name,
+        renderer=renderer,
         max_length=max_length,
         batch_size=batch_size,
         train_on_what=train_on_what,
@@ -96,7 +100,7 @@ def get_dataset_builder(
 
 
 def get_infrequent_evaluator_builders(
-    inline_evals: str | None, renderer_name: str, model_name: str
+    inline_evals: str | None, renderer: Renderer, model_name: str
 ) -> list[EvaluatorBuilder]:
     if inline_evals is None:
         return []
@@ -105,7 +109,7 @@ def get_infrequent_evaluator_builders(
 
         builder = InspectEvaluatorBuilder(
             tasks=["inspect_evals/gsm8k", "inspect_evals/ifeval"],
-            renderer_name=renderer_name,
+            renderer=renderer,
             model_name=model_name,
             temperature=0.6,
             max_tokens=1000,
@@ -118,6 +122,25 @@ def get_infrequent_evaluator_builders(
         return [builder]
     else:
         raise ValueError(f"Unknown inline evaluator: {inline_evals}")
+
+
+def _renderer(
+    model_name: str,
+    renderer: Renderer | None,
+    load_checkpoint_path: str | None,
+    base_url: str | None,
+) -> Renderer:
+    if renderer is not None:
+        return renderer
+    if model_name.split(":", 1)[0] == DEFAULT_MODEL_NAME:
+        # Teach Mini-Base the Inkling chat format, not its default Inkling2RoleColon format.
+        return renderers.Inkling2()
+    return checkpoint_utils.resolve_renderer(
+        model_name=model_name,
+        renderer=None,
+        load_checkpoint_path=load_checkpoint_path,
+        base_url=base_url,
+    )
 
 
 def cli_main(cli_config: CLIConfig):
@@ -136,22 +159,21 @@ def cli_main(cli_config: CLIConfig):
         wandb_name = run_name
 
     cli_utils.check_log_dir(log_path, behavior_if_exists=cli_config.behavior_if_log_dir_exists)
-    renderer_name = checkpoint_utils.resolve_renderer_name_from_checkpoint_or_default(
-        model_name=cli_config.model_name,
-        explicit_renderer_name=cli_config.renderer_name,
-        load_checkpoint_path=cli_config.load_checkpoint_path,
-        base_url=cli_config.base_url,
+    renderer = _renderer(
+        cli_config.model_name,
+        cli_config.renderer,
+        cli_config.load_checkpoint_path,
+        cli_config.base_url,
     )
     config = train.Config(
         log_path=log_path,
         model_name=cli_config.model_name,
         recipe_name="recipe_chat_sl",
-        renderer_name=renderer_name,
         load_checkpoint_path=cli_config.load_checkpoint_path,
         dataset_builder=get_dataset_builder(
             cli_config.dataset,
             cli_config.model_name,
-            renderer_name,
+            renderer,
             cli_config.max_length,
             cli_config.batch_size,
             cli_config.train_on_what,
@@ -159,7 +181,7 @@ def cli_main(cli_config: CLIConfig):
         evaluator_builders=[],
         infrequent_evaluator_builders=get_infrequent_evaluator_builders(
             cli_config.inline_evals,
-            renderer_name,
+            renderer,
             cli_config.model_name,
         ),
         learning_rate=cli_config.learning_rate,

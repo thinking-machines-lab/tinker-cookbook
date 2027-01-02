@@ -4,7 +4,7 @@ Example (the three difficulty settings differ only in the ``task.*`` hints):
 
     python -m tinker_cookbook.recipes.rl_numerics_check.train \
         model_name=Qwen/Qwen3.6-35B-A3B:peft:262144 \
-        renderer_name=qwen3_5_disable_thinking \
+        renderer=tml_renderers.renderers:Qwen36.disable_thinking \
         task.num_pages_hint=range task.word_hint=exact
 """
 
@@ -13,8 +13,10 @@ from datetime import datetime
 
 import chz
 from tinker.types import LossFnType
+from tml_renderers.renderer import Renderer
 
-from tinker_cookbook import cli_utils, model_info
+from tinker_cookbook import cli_utils
+from tinker_cookbook.model_info import get_default_renderer
 from tinker_cookbook.recipes.rl_numerics_check.env import (
     DEFAULT_MAX_TRAJECTORY_TOKENS,
     CountingDatasetBuilder,
@@ -26,7 +28,7 @@ from tinker_cookbook.rl import train
 @chz.chz
 class CLIConfig:
     model_name: str = "Qwen/Qwen3.6-35B-A3B:peft:262144"
-    renderer_name: str | None = None
+    renderer: Renderer | None = None
     lora_rank: int = 32
     learning_rate: float = 4e-5
     loss_fn: LossFnType = "importance_sampling"
@@ -53,9 +55,7 @@ class CLIConfig:
 
 
 def build_config(cli_config: CLIConfig) -> train.Config:
-    renderer_name = cli_config.renderer_name or model_info.get_recommended_renderer_name(
-        cli_config.model_name
-    )
+    renderer = cli_config.renderer or get_default_renderer(cli_config.model_name)
     task = cli_config.task
     date_and_time = datetime.now().strftime("%Y-%m-%d-%H-%M")
     run_name = (
@@ -68,8 +68,7 @@ def build_config(cli_config: CLIConfig) -> train.Config:
     dataset_builder = CountingDatasetBuilder(
         batch_size=cli_config.groups_per_batch,
         group_size=cli_config.group_size,
-        model_name_for_tokenizer=cli_config.model_name,
-        renderer_name=renderer_name,
+        renderer=renderer,
         task=task,
         seed=cli_config.seed,
         max_trajectory_tokens=cli_config.max_trajectory_tokens,
@@ -79,7 +78,6 @@ def build_config(cli_config: CLIConfig) -> train.Config:
     return train.Config(
         model_name=cli_config.model_name,
         recipe_name="recipe_rl_numerics_check",
-        renderer_name=renderer_name,
         log_path=log_path,
         dataset_builder=dataset_builder,
         learning_rate=cli_config.learning_rate,

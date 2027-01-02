@@ -86,7 +86,7 @@ def build_lora_adapter(
     adapters. No merging into base model weights is performed.
 
     Args:
-        base_model: HuggingFace model name (e.g. ``"Qwen/Qwen3-8B"``)
+        base_model: HuggingFace model name (e.g. ``"Qwen/Qwen3.5-9B"``)
             or local path. Needed to resolve model-specific weight naming.
         adapter_path: Local path to the Tinker adapter directory
             (must contain ``adapter_model.safetensors`` and

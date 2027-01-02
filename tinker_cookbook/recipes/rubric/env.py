@@ -7,16 +7,18 @@ import chz
 import tinker
 from termcolor import colored
 from tinker.types import ModelInput
+from tml_renderers import tinker as tml_tinker
+from tml_renderers.renderer import Parser, Renderer
 
-from tinker_cookbook import model_info
 from tinker_cookbook.completers import MessageCompleter, StopCondition, TinkerMessageCompleter
+from tinker_cookbook.messages import get_text_content
+from tinker_cookbook.parsing import ParseTermination, decoded_reply, finished_parts, parse_reply
 from tinker_cookbook.recipes.rubric.data import (
     Conversation,
     Rubric,
     RubricBasedDatapoint,
     RubricDatapointListBuilder,
 )
-from tinker_cookbook.renderers import Renderer, get_renderer, get_text_content
 from tinker_cookbook.rl.types import (
     Action,
     ActionExtra,
@@ -26,7 +28,7 @@ from tinker_cookbook.rl.types import (
     RLDatasetBuilder,
     StepResult,
 )
-from tinker_cookbook.tokenizer_utils import get_tokenizer
+from tinker_cookbook.third_party.tml_renderers_compat import tinker_messages_to_message_list
 from tinker_cookbook.utils import logtree
 from tinker_cookbook.utils.logtree_formatters import ConversationFormatter
 
@@ -45,6 +47,7 @@ class RubricGradedEnv(Env):
         creates a response, and then the grader language model grades the response based on the rubric.
         """
         self.renderer = renderer
+        self._parser: Parser | None = None
         self.datapoint = datapoint
         self.grader_llm = grader_llm
         self.debug = debug
@@ -60,10 +63,14 @@ class RubricGradedEnv(Env):
 
     @property
     def stop_condition(self) -> StopCondition:
-        return self.renderer.get_stop_sequences()
+        return self.renderer.stop()
 
     async def initial_observation(self) -> tuple[ModelInput, StopCondition]:
-        return self.renderer.build_generation_prompt(self.convo), self.stop_condition
+        spans, self._parser = self.renderer.render_for_completion(
+            tinker_messages_to_message_list(self.convo)
+        )
+        model_input = tml_tinker.token_spans_to_tinker_model_input(spans)
+        return model_input, self.stop_condition
 
     async def _grade_with_rubric(self, convo: Conversation, rubric: Rubric) -> tuple[float, str]:
         # this is the conversation for the grader
@@ -92,11 +99,17 @@ class RubricGradedEnv(Env):
             logtree.log_formatter(ConversationFormatter(messages=self.convo))
 
         # obtain the policy action message
-        (policy_action_message, termination) = self.renderer.parse_response(action)
-        # Mirrors ProblemEnv's strict default: stop-sequence termination is the
-        # only "well-formed" outcome for format-reward shaping. EOS-only
-        # termination (relevant only for RoleColonRenderer) does not earn the
-        # format reward — keep eval grading and RL training consistent.
+        assert self._parser is not None, "step() called before initial_observation()"
+        try:
+            policy_action_message = parse_reply(self._parser, action)
+            termination = ParseTermination.STOP_SEQUENCE
+        except ValueError as e:
+            partial = finished_parts(self.renderer, action, e)
+            if partial is not None:
+                policy_action_message, termination = partial, ParseTermination.STOP_SEQUENCE
+            else:
+                policy_action_message = decoded_reply(self.renderer, action)
+                termination = ParseTermination.MALFORMED
         format_valid = termination.is_stop_sequence
         format_score = float(format_valid)
 
@@ -160,7 +173,9 @@ class RubricGradedEnv(Env):
         return StepResult(
             reward=total_reward,
             episode_done=True,
-            next_observation=self.renderer.build_generation_prompt(convo),
+            next_observation=tml_tinker.token_spans_to_tinker_model_input(
+                self.renderer.render_for_completion(tinker_messages_to_message_list(convo))[0]
+            ),
             next_stop_condition=self.stop_condition,
             metrics={
                 "format": format_score,
@@ -218,8 +233,7 @@ class RubricGradedDataset(RLDataset):
 
 @chz.chz
 class RubricGradedDatasetBuilder(RLDatasetBuilder):
-    renderer_name: str
-    model_name_for_tokenizer: str
+    renderer: Renderer
     batch_size: int
     train_group_size: int
     test_group_size: int = 1
@@ -229,20 +243,18 @@ class RubricGradedDatasetBuilder(RLDatasetBuilder):
 
     base_url: str | None = None
     grader_llm_name: str = "Qwen/Qwen3.6-35B-A3B"
-    grader_renderer_name: str | None = None
+    grader_renderer: Renderer
+
+    def get_renderer(self) -> Renderer | None:
+        return self.renderer
 
     def _get_grader_llm(self) -> MessageCompleter:
-        tokenizer = get_tokenizer(self.grader_llm_name)
-        renderer_name = self.grader_renderer_name or model_info.get_recommended_renderer_name(
-            self.grader_llm_name
-        )
-        renderer = get_renderer(name=renderer_name, tokenizer=tokenizer)
         service_client = tinker.ServiceClient(base_url=self.base_url)
         sampling_client = service_client.create_sampling_client(
             base_model=self.grader_llm_name
         ).result()
         return TinkerMessageCompleter(
-            sampling_client=sampling_client, renderer=renderer, max_tokens=2048
+            sampling_client=sampling_client, renderer=self.grader_renderer, max_tokens=2048
         )
 
     async def __call__(self) -> tuple[RubricGradedDataset, RubricGradedDataset | None]:
@@ -251,13 +263,9 @@ class RubricGradedDatasetBuilder(RLDatasetBuilder):
         if self.test_datapoint_list_builder is not None:
             test_datapoints = self.test_datapoint_list_builder()
 
-        renderer = get_renderer(
-            name=self.renderer_name, tokenizer=get_tokenizer(self.model_name_for_tokenizer)
-        )
-
         assert train_datapoints is not None, "Train datapoints are required"
         train_dataset = RubricGradedDataset(
-            renderer=renderer,
+            renderer=self.renderer,
             batch_size=self.batch_size,
             group_size=self.train_group_size,
             datapoints=train_datapoints,
@@ -267,7 +275,7 @@ class RubricGradedDatasetBuilder(RLDatasetBuilder):
             return train_dataset, None
         else:
             test_dataset = RubricGradedDataset(
-                renderer=renderer,
+                renderer=self.renderer,
                 batch_size=len(test_datapoints),
                 group_size=self.test_group_size,
                 datapoints=test_datapoints,

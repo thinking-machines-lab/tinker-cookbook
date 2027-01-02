@@ -21,8 +21,12 @@ from openai.resources.chat.completions import AsyncCompletions as OpenAIAsyncCha
 from openai.resources.completions import AsyncCompletions as OpenAIAsyncCompletions
 from openai.types.chat.chat_completion import ChatCompletion
 from openai.types.completion import Completion
+from tml_renderers import tinker as tml_tinker
+from tml_renderers.renderer import Renderer
 
-from tinker_cookbook import renderers
+from tinker_cookbook.messages import format_content_as_string
+from tinker_cookbook.parsing import decoded_reply, finished_parts, parse_reply, with_end_token
+from tinker_cookbook.third_party.tml_renderers_compat import tinker_messages_to_message_list
 from tinker_cookbook.tokenizer_utils import Tokenizer
 
 
@@ -34,7 +38,7 @@ class TinkerAsyncOpenAIClient(AsyncOpenAI):
     def __init__(
         self,
         sampling_client: tinker.SamplingClient,
-        renderer: renderers.Renderer,
+        renderer: Renderer,
         tokenizer: Tokenizer,
     ) -> None:
         super().__init__(api_key="tinker", base_url="http://localhost")
@@ -80,10 +84,13 @@ class TinkerChatCompletions(OpenAIAsyncChatCompletions):
             raise ValueError("stream=True not supported by TinkerAsyncOpenAIClient")
         sampling_args = {k: v for k, v in kwargs.items() if k not in ("model", "messages", "tools")}
 
-        stop = sampling_args.get("stop", self._parent.renderer.get_stop_sequences())
+        stop = sampling_args.get("stop", self._parent.renderer.stop())
         max_tokens = sampling_args.get("max_tokens") or sampling_args.get("max_completion_tokens")
 
-        model_input = self._parent.renderer.build_generation_prompt(messages)
+        spans, parser = self._parent.renderer.render_for_completion(
+            tinker_messages_to_message_list(messages)
+        )
+        model_input = tml_tinker.token_spans_to_tinker_model_input(spans)
         prompt_token_ids: list[int] = model_input.to_ints()
 
         sample = await self._parent.sampling_client.sample(
@@ -101,15 +108,21 @@ class TinkerChatCompletions(OpenAIAsyncChatCompletions):
         completion_token_ids: list[int] = seq.tokens
         logprobs: list[float] = seq.logprobs or [0.0] * len(completion_token_ids)
 
-        assistant_message, termination = self._parent.renderer.parse_response(completion_token_ids)
-        # Match the strict pre-PR semantics: only stop-sequence termination
-        # counts as a clean "stop". For RoleColonRenderer, EOS-only termination
-        # is reported as "length" so this client behaves identically to before
-        # the #685 renderer fix.
-        finish_reason = "stop" if termination.is_stop_sequence else "length"
+        reply_tokens = list(completion_token_ids)
+        if "stop" in sampling_args and seq.stop_reason == "stop":
+            reply_tokens = with_end_token(self._parent.renderer, reply_tokens)
+        renderer = self._parent.renderer
+        try:
+            assistant_message, finish_reason = parse_reply(parser, reply_tokens), "stop"
+        except ValueError as e:
+            partial = finished_parts(renderer, reply_tokens, e)
+            if partial is not None:
+                assistant_message, finish_reason = partial, "stop"
+            else:
+                assistant_message, finish_reason = decoded_reply(renderer, reply_tokens), "length"
 
         # Convert list content to string for OpenAI compatibility
-        openai_content = renderers.format_content_as_string(assistant_message["content"])
+        openai_content = format_content_as_string(assistant_message["content"])
 
         # Build OpenAI-compatible message
         openai_message: dict[str, Any] = {

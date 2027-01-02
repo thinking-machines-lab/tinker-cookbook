@@ -243,7 +243,7 @@ class CostTracker:
 
     Example::
 
-        tracker = CostTracker(fetch_model_pricing("Qwen/Qwen3-8B"))
+        tracker = CostTracker(fetch_model_pricing("Qwen/Qwen3.5-9B"))
         metrics.update(tracker.record_step(TokenUsage(trained=4096)))
     """
 

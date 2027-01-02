@@ -11,6 +11,8 @@ from unittest.mock import AsyncMock, Mock
 import chz
 import pytest
 import tinker
+from tml_renderers import renderers
+from tml_renderers.renderer import Renderer
 
 from tinker_cookbook import tokenizer_utils
 from tinker_cookbook.distillation.train_on_policy import Config as DistillationConfig
@@ -23,9 +25,11 @@ from tinker_cookbook.recipes.distillation.harbor_multiturn import (
 )
 from tinker_cookbook.recipes.harbor_rl import harbor_env
 from tinker_cookbook.sandbox import SandboxInterface
+from tinker_cookbook.sandbox.modal_sandbox import ModalSandbox
 
 NON_CALLABLE_FACTORY = 17
 TASKS = [harbor_env.HarborTask("synthetic", "complete the task", Path("synthetic-task"))]
+RESOLVED_RENDERER = renderers.KimiK25()
 
 
 async def custom_factory(env_dir: Path, timeout: int) -> SandboxInterface:
@@ -59,14 +63,14 @@ class _Boundary:
 def boundary(monkeypatch: pytest.MonkeyPatch) -> _Boundary:
     mocked = _Boundary(
         train_main=AsyncMock(),
-        renderer_resolver=AsyncMock(return_value="resolved-renderer"),
+        renderer_resolver=AsyncMock(return_value=RESOLVED_RENDERER),
         log_dir_check=Mock(),
         task_loader=Mock(return_value=TASKS),
     )
     monkeypatch.setattr(recipe.train_on_policy, "main", mocked.train_main)
     monkeypatch.setattr(
         recipe.checkpoint_utils,
-        "resolve_renderer_name_from_checkpoint_or_default_async",
+        "resolve_renderer_async",
         mocked.renderer_resolver,
     )
     monkeypatch.setattr(recipe.cli_utils, "check_log_dir", mocked.log_dir_check)
@@ -74,7 +78,7 @@ def boundary(monkeypatch: pytest.MonkeyPatch) -> _Boundary:
     monkeypatch.setattr(harbor_env, "load_harbor_tasks", mocked.task_loader)
     monkeypatch.setattr(tinker, "ServiceClient", _forbidden)
     monkeypatch.setattr(tokenizer_utils, "get_tokenizer", _forbidden)
-    monkeypatch.setattr(harbor_env.ModalSandbox, "create", _forbidden)
+    monkeypatch.setattr(ModalSandbox, "create", _forbidden)
     return mocked
 
 
@@ -106,7 +110,10 @@ def test_programmatic_factory_reaches_runtime_builder(boundary: _Boundary) -> No
     asyncio.run(recipe.cli_main(config, TASKS))
     builder = _captured_builder(boundary)
     assert builder.sandbox_factory is custom_factory
-    assert builder._make_env_group_builders(config.group_size)[0].sandbox_factory is custom_factory
+    assert (
+        builder._make_env_group_builders(TASKS, config.group_size)[0].sandbox_factory
+        is custom_factory
+    )
     boundary.task_loader.assert_not_called()
     boundary.log_dir_check.assert_called_once_with("synthetic-output", behavior_if_exists="ask")
 
@@ -122,14 +129,17 @@ def test_falsey_factory_reaches_runtime_builder(
         asyncio.run(recipe.cli_main(config, TASKS))
     builder = _captured_builder(boundary)
     assert builder.sandbox_factory is FALSEY_FACTORY
-    assert builder._make_env_group_builders(builder.group_size)[0].sandbox_factory is FALSEY_FACTORY
+    assert (
+        builder._make_env_group_builders(TASKS, builder.group_size)[0].sandbox_factory
+        is FALSEY_FACTORY
+    )
 
 
 def test_existing_two_argument_call_keeps_default_backend(boundary: _Boundary) -> None:
     config = recipe.CLIConfig(log_path="synthetic-output")
     asyncio.run(recipe.cli_main(config, TASKS))
     builder = _captured_builder(boundary)
-    runtime_builder = builder._make_env_group_builders(config.group_size)[0]
+    runtime_builder = builder._make_env_group_builders(TASKS, config.group_size)[0]
     assert runtime_builder.sandbox_factory is harbor_env.default_sandbox_factory
 
 
@@ -139,7 +149,10 @@ def test_real_entrypoint_accepts_an_annotated_async_factory(
     _run_entrypoint(monkeypatch, f"sandbox_factory={__name__}:custom_factory")
     builder = _captured_builder(boundary)
     assert builder.sandbox_factory is custom_factory
-    assert builder._make_env_group_builders(builder.group_size)[0].sandbox_factory is custom_factory
+    assert (
+        builder._make_env_group_builders(TASKS, builder.group_size)[0].sandbox_factory
+        is custom_factory
+    )
     boundary.task_loader.assert_called_once_with("terminal-bench-2.0")
     boundary.log_dir_check.assert_called_once_with("synthetic-output", behavior_if_exists="ask")
 
@@ -150,7 +163,7 @@ def test_real_entrypoint_preserves_default_backend(
 ) -> None:
     _run_entrypoint(monkeypatch, *(["sandbox_factory=None"] if explicit_none else []))
     builder = _captured_builder(boundary)
-    runtime_builder = builder._make_env_group_builders(builder.group_size)[0]
+    runtime_builder = builder._make_env_group_builders(TASKS, builder.group_size)[0]
     assert runtime_builder.sandbox_factory is harbor_env.default_sandbox_factory
     boundary.task_loader.assert_called_once_with("terminal-bench-2.0")
 
@@ -177,16 +190,16 @@ def test_callable_config_survives_chz_and_pickle(boundary: _Boundary) -> None:
     assert _captured_builder(boundary).sandbox_factory is custom_factory
 
 
-@pytest.mark.parametrize("renderer_name", [None, "explicit-renderer"])
+@pytest.mark.parametrize("renderer", [None, renderers.KimiK25(support_thinking=False)])
 def test_factory_does_not_change_renderer_or_training_config(
-    boundary: _Boundary, renderer_name: str | None
+    boundary: _Boundary, renderer: Renderer | None
 ) -> None:
     config = recipe.CLIConfig(
         log_path="synthetic-output",
         sandbox_factory=custom_factory,
         model_name="student-model",
         teacher_model="teacher-model",
-        renderer_name=renderer_name,
+        renderer=renderer,
         load_checkpoint_path="tinker://synthetic/state/checkpoint",
         teacher_checkpoint="tinker://teacher/state/checkpoint",
         base_url="https://example.invalid",
@@ -200,14 +213,14 @@ def test_factory_does_not_change_renderer_or_training_config(
     asyncio.run(recipe.cli_main(config, TASKS))
     boundary.renderer_resolver.assert_awaited_once_with(
         model_name="student-model",
-        explicit_renderer_name=renderer_name,
+        renderer=renderer,
         load_checkpoint_path=config.load_checkpoint_path,
         base_url=config.base_url,
     )
     forwarded = _captured_config(boundary)
     builder = _captured_builder(boundary)
-    assert builder.renderer_name == forwarded.renderer_name == "resolved-renderer"
-    assert builder.model_name == forwarded.model_name == "student-model"
+    assert builder.renderer is RESOLVED_RENDERER
+    assert forwarded.model_name == "student-model"
     assert builder.group_size == 2
     assert builder.batch_size == 3
     assert builder.max_turns == 7
@@ -240,3 +253,28 @@ def test_noncallable_cli_factory_fails_before_task_or_training_work(
     boundary.renderer_resolver.assert_not_awaited()
     boundary.log_dir_check.assert_not_called()
     boundary.train_main.assert_not_awaited()
+
+
+def test_distillation_builder_shuffles_training_tasks_and_has_no_eval_dataset() -> None:
+    tasks = [
+        harbor_env.HarborTask(f"synthetic-{i:02d}", "complete the task", Path("synthetic-task"))
+        for i in range(20)
+    ]
+    builder = HarborDistillationDatasetBuilder(
+        tasks=tasks,
+        batch_size=len(tasks),
+        group_size=2,
+        renderer=RESOLVED_RENDERER,
+        reward_fn=zero_reward,
+    )
+
+    train_dataset, eval_dataset = asyncio.run(builder())
+
+    assert eval_dataset is None
+    names = []
+    for group in train_dataset.get_batch(0):
+        assert isinstance(group, harbor_env.HarborEnvGroupBuilder)
+        assert group.reward_fn is zero_reward
+        names.append(group.task.task_name)
+    assert sorted(names) == [task.task_name for task in tasks]
+    assert names != [task.task_name for task in tasks]

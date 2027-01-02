@@ -15,7 +15,7 @@ Full module path (works for any recipe with CLIConfig + cli_main)::
 
     python -m tinker_cookbook.recipes.chat_sl.sweep \\
         recipe=tinker_cookbook.recipes.harbor_rl.train \\
-        base.model_name=Qwen/Qwen3-8B
+        base.model_name=Qwen/Qwen3.6-35B-A3B
 
 Quick smoke test (5 steps)::
 

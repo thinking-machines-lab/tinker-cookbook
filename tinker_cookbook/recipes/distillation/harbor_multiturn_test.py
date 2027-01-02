@@ -5,7 +5,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from tinker_cookbook.renderers.base import Message
+from tinker_cookbook.messages import Message
 
 
 class TestZeroReward:
@@ -37,8 +37,7 @@ class TestZeroReward:
         )
         builder = harbor_env.HarborEnvGroupBuilder(
             task=MagicMock(),
-            model_name="test",
-            renderer_name="test",
+            renderer=MagicMock(),
             max_turns=5,
             group_size=2,
             reward_fn=mod.zero_reward,

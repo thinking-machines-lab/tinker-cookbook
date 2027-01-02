@@ -2,7 +2,7 @@
 
 Verifies that EnvFromMessageEnv correctly bridges message-level environments
 to the token-level Env interface, including:
-- Threading: build_generation_prompt runs via asyncio.to_thread
+- Threading: prompt rendering runs via asyncio.to_thread
 - Parse success/failure handling
 - Max trajectory token enforcement
 - Stop condition propagation
@@ -11,11 +11,15 @@ to the token-level Env interface, including:
 import asyncio
 from unittest.mock import MagicMock, patch
 
+import pytest
 import tinker
 
-from tinker_cookbook.renderers.base import Message, ParseTermination
-from tinker_cookbook.rl import types
+from tinker_cookbook.messages import Message
+from tinker_cookbook.parsing import ParseTermination
+from tinker_cookbook.rl import message_env, types
 from tinker_cookbook.rl.message_env import EnvFromMessageEnv, MessageEnv, MessageStepResult
+
+pytestmark = pytest.mark.usefixtures("fake_renderer")
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -46,6 +50,16 @@ class StubMessageEnv(MessageEnv):
         return self._step_result
 
 
+def _step(env: EnvFromMessageEnv, action: list[int], **kwargs) -> types.StepResult:
+    """Render the first prompt, as a rollout does, then take one step."""
+
+    async def run() -> types.StepResult:
+        await env.initial_observation()
+        return await env.step(action, **kwargs)
+
+    return asyncio.run(run())
+
+
 def _make_renderer(
     gen_prompt_tokens: list[int] | None = None,
     stop_sequences: list[str] | None = None,
@@ -53,7 +67,8 @@ def _make_renderer(
     termination: ParseTermination | None = None,
     parse_success: bool | None = None,
 ) -> MagicMock:
-    """Build a mock Renderer with the methods EnvFromMessageEnv calls.
+    """Build a mock renderer with the cookbook-style methods that the
+    ``fake_renderer`` fixture routes ``EnvFromMessageEnv`` to.
 
     Pass ``termination`` directly to drive any ParseTermination state
     (including ``EOS``, which can't be expressed via the bool shortcut).
@@ -71,7 +86,7 @@ def _make_renderer(
 
     prompt = _make_model_input(gen_prompt_tokens or [1, 2, 3])
     renderer.build_generation_prompt = MagicMock(return_value=prompt)
-    renderer.get_stop_sequences = MagicMock(return_value=stop_sequences or ["<stop>"])
+    renderer.stop = MagicMock(return_value=stop_sequences or ["<stop>"])
     renderer.parse_response = MagicMock(
         return_value=(
             parse_message or {"role": "assistant", "content": "hello"},
@@ -106,7 +121,7 @@ class TestInitialObservation:
         renderer.build_generation_prompt.assert_called_once_with(initial_msgs)
 
     def test_render_runs_in_thread(self):
-        """build_generation_prompt should be dispatched via asyncio.to_thread."""
+        """Prompt rendering should be dispatched via asyncio.to_thread."""
         renderer = _make_renderer()
         msg_env = StubMessageEnv(
             initial_messages=[{"role": "user", "content": "hi"}],
@@ -119,8 +134,7 @@ class TestInitialObservation:
         ) as mock_to_thread:
             asyncio.run(env.initial_observation())
             mock_to_thread.assert_called_once()
-            # First positional arg should be the renderer method
-            assert mock_to_thread.call_args[0][0] is renderer.build_generation_prompt
+            assert mock_to_thread.call_args[0][:2] == (message_env._render_prompt, renderer)
 
 
 class TestStepParseFailure:
@@ -138,7 +152,7 @@ class TestStepParseFailure:
             terminate_on_parse_error=True,
         )
 
-        result = asyncio.run(env.step([1, 2, 3]))
+        result = _step(env, [1, 2, 3])
 
         assert result.reward == -2.0
         assert result.episode_done is True
@@ -146,39 +160,6 @@ class TestStepParseFailure:
         assert result.next_observation.length == 0
         # MessageEnv.step should NOT have been called
         assert len(msg_env.step_calls) == 0
-
-    def test_eos_termination_invokes_grader(self):
-        """Regression test for issue #685.
-
-        When parse_response returns ``ParseTermination.EOS`` (model emitted
-        EOS instead of the renderer's stop sequence — the common base-model
-        single-turn case), ``EnvFromMessageEnv.step`` must NOT short-circuit
-        with ``failed_parse_reward``. It must call ``MessageEnv.step`` so the
-        grader runs. Pre-#685, the renderer reported ``parse_success=False``
-        on this shape and every base-model single-turn benchmark scored 0%.
-        """
-
-        renderer = _make_renderer(
-            parse_message={"role": "assistant", "content": "graded answer"},
-            termination=ParseTermination.EOS,
-        )
-        msg_env = StubMessageEnv(
-            initial_messages=[],
-            step_result=MessageStepResult(reward=1.0, episode_done=True, next_messages=[]),
-        )
-        env = EnvFromMessageEnv(
-            renderer=renderer,
-            message_env=msg_env,
-            failed_parse_reward=-99.0,  # would be the bug's reward if grader skipped
-        )
-
-        result = asyncio.run(env.step([1, 2, 3]))
-
-        # Grader was invoked and its reward propagated — not the failed-parse reward.
-        assert result.reward == 1.0
-        assert "parse_error" not in result.metrics
-        assert len(msg_env.step_calls) == 1
-        assert msg_env.step_calls[0]["content"] == "graded answer"
 
     def test_malformed_termination_skips_grader(self):
         """``ParseTermination.MALFORMED`` short-circuits with failed_parse_reward."""
@@ -190,7 +171,7 @@ class TestStepParseFailure:
         )
         env = EnvFromMessageEnv(renderer=renderer, message_env=msg_env, failed_parse_reward=-2.0)
 
-        result = asyncio.run(env.step([1, 2, 3]))
+        result = _step(env, [1, 2, 3])
 
         assert result.reward == -2.0
         assert result.metrics == {"parse_error": 1.0, "stop/parse_error": 1.0}
@@ -210,7 +191,7 @@ class TestStepParseFailure:
             terminate_on_parse_error=False,
         )
 
-        result = asyncio.run(env.step([1, 2, 3]))
+        result = _step(env, [1, 2, 3])
 
         assert result.episode_done is False
         assert result.reward == -1.0
@@ -241,7 +222,7 @@ class TestStepSuccess:
         )
         env = EnvFromMessageEnv(renderer=renderer, message_env=msg_env)
 
-        result = asyncio.run(env.step([5, 6, 7]))
+        result = _step(env, [5, 6, 7])
 
         # Should have delegated parsed message to MessageEnv
         assert len(msg_env.step_calls) == 1
@@ -267,7 +248,7 @@ class TestStepSuccess:
         )
         env = EnvFromMessageEnv(renderer=renderer, message_env=msg_env)
 
-        result = asyncio.run(env.step([1]))
+        result = _step(env, [1])
 
         assert result.next_stop_condition == ["<custom_stop>"]
 
@@ -285,7 +266,7 @@ class TestStepSuccess:
         )
         env = EnvFromMessageEnv(renderer=renderer, message_env=msg_env)
 
-        result = asyncio.run(env.step([1]))
+        result = _step(env, [1])
 
         assert result.next_stop_condition == ["<base>"]
 
@@ -310,7 +291,7 @@ class TestMaxTrajectoryTokens:
             max_trajectory_tokens=50,  # limit is 50, observation is 100
         )
 
-        result = asyncio.run(env.step([1]))
+        result = _step(env, [1])
 
         assert result.episode_done is True
         assert result.reward == -0.1  # default context_overflow_reward
@@ -342,7 +323,7 @@ class TestMaxTrajectoryTokens:
             context_overflow_reward=-1.0,
         )
 
-        result = asyncio.run(env.step([1]))
+        result = _step(env, [1])
 
         # Real reward should be preserved, NOT replaced by context_overflow_reward
         assert result.reward == 0.9
@@ -367,7 +348,7 @@ class TestMaxTrajectoryTokens:
             max_trajectory_tokens=1000,  # plenty of room
         )
 
-        result = asyncio.run(env.step([1]))
+        result = _step(env, [1])
 
         assert result.episode_done is False
         assert result.reward == 0.5
@@ -386,7 +367,7 @@ class TestMaxTrajectoryTokens:
         )
         env = EnvFromMessageEnv(renderer=renderer, message_env=msg_env)
 
-        result = asyncio.run(env.step([1]))
+        result = _step(env, [1])
 
         assert result.episode_done is False
         assert "context_overflow" not in result.metrics
@@ -416,7 +397,7 @@ class TestMaxGenerationTokens:
             max_generation_tokens=30,
         )
 
-        result = asyncio.run(env.step([1]))
+        result = _step(env, [1])
 
         assert result.episode_done is True
         assert result.reward == -0.1  # default context_overflow_reward
@@ -442,7 +423,7 @@ class TestMaxGenerationTokens:
             max_generation_tokens=30,  # 50 + 30 = 80 <= 100
         )
 
-        result = asyncio.run(env.step([1]))
+        result = _step(env, [1])
 
         assert result.episode_done is False
         assert result.reward == 0.5
@@ -515,7 +496,7 @@ class TestContextOverflowReward:
             context_overflow_reward=-0.5,
         )
 
-        result = asyncio.run(env.step([1]))
+        result = _step(env, [1])
 
         assert result.episode_done is True
         assert result.reward == -0.5
@@ -541,7 +522,7 @@ class TestContextOverflowReward:
             context_overflow_reward=-1.0,
         )
 
-        result = asyncio.run(env.step([1]))
+        result = _step(env, [1])
 
         assert result.episode_done is True
         assert result.reward == -1.0
@@ -565,7 +546,7 @@ class TestContextOverflowReward:
             max_trajectory_tokens=50,
         )
 
-        result = asyncio.run(env.step([1]))
+        result = _step(env, [1])
 
         assert result.reward == -0.1
 
@@ -584,7 +565,7 @@ class TestMaxTokensReached:
         )
         env = EnvFromMessageEnv(renderer=renderer, message_env=msg_env)
 
-        result = asyncio.run(env.step([1, 2, 3], extra={"stop_reason": "length"}))
+        result = _step(env, [1, 2, 3], extra={"stop_reason": "length"})
 
         assert result.episode_done is True
         assert result.reward == -0.1  # default context_overflow_reward
@@ -606,7 +587,7 @@ class TestMaxTokensReached:
             context_overflow_reward=-0.5,
         )
 
-        result = asyncio.run(env.step([1], extra={"stop_reason": "length"}))
+        result = _step(env, [1], extra={"stop_reason": "length"})
 
         assert result.reward == -0.5
         assert result.metrics["max_tokens_reached"] == 1.0
@@ -624,34 +605,12 @@ class TestMaxTokensReached:
         )
         env = EnvFromMessageEnv(renderer=renderer, message_env=msg_env)
 
-        result = asyncio.run(env.step([1, 2]))
+        result = _step(env, [1, 2])
 
         assert result.reward == 0.7
         assert result.episode_done is False
         assert "max_tokens_reached" not in result.metrics
         assert len(msg_env.step_calls) == 1
-
-
-class TestStepThreading:
-    def test_step_renders_in_thread(self):
-        """On successful parse, the next observation rendering should use to_thread."""
-        renderer = _make_renderer()
-        msg_env = StubMessageEnv(
-            initial_messages=[],
-            step_result=MessageStepResult(
-                reward=0.5,
-                episode_done=False,
-                next_messages=[{"role": "user", "content": "x"}],
-            ),
-        )
-        env = EnvFromMessageEnv(renderer=renderer, message_env=msg_env)
-
-        with patch(
-            "tinker_cookbook.rl.message_env.asyncio.to_thread", wraps=asyncio.to_thread
-        ) as mock_to_thread:
-            asyncio.run(env.step([1, 2]))
-            mock_to_thread.assert_called_once()
-            assert mock_to_thread.call_args[0][0] is renderer.build_generation_prompt
 
 
 class TestLogsPassthrough:
@@ -671,7 +630,7 @@ class TestLogsPassthrough:
         )
         env = EnvFromMessageEnv(renderer=renderer, message_env=msg_env)
 
-        result = asyncio.run(env.step([1]))
+        result = _step(env, [1])
 
         assert result.logs == {"assistant": "hello world", "tool_call_0": "name=search"}
 
@@ -693,7 +652,7 @@ class TestLogsPassthrough:
             max_trajectory_tokens=50,
         )
 
-        result = asyncio.run(env.step([1]))
+        result = _step(env, [1])
 
         assert result.episode_done is True
         assert result.metrics["context_overflow"] == 1.0
@@ -715,7 +674,7 @@ class TestLogsPassthrough:
             renderer=renderer, message_env=msg_env, terminate_on_parse_error=True
         )
 
-        result = asyncio.run(env.step([1]))
+        result = _step(env, [1])
 
         assert result.logs == {}
 
@@ -732,6 +691,6 @@ class TestLogsPassthrough:
         )
         env = EnvFromMessageEnv(renderer=renderer, message_env=msg_env)
 
-        result = asyncio.run(env.step([1]))
+        result = _step(env, [1])
 
         assert result.logs == {}

@@ -10,8 +10,9 @@ import pickle
 import pytest
 
 from tinker_cookbook.renderers import get_renderer, register_renderer, unregister_renderer
+from tinker_cookbook.renderers._legacy import get_tokenizer
 from tinker_cookbook.renderers.base import Renderer
-from tinker_cookbook.tokenizer_utils import Tokenizer, get_tokenizer
+from tinker_cookbook.tokenizer_utils import Tokenizer
 
 # Models that don't require special access / are commonly available in CI.
 # Each entry is (renderer_name, model_name).

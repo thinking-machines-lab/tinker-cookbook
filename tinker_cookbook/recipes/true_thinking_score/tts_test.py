@@ -2,7 +2,11 @@
 
 import random
 
+import pytest
+from tml_renderers import renderers
+
 from tinker_cookbook.recipes.true_thinking_score.tts import (
+    _early_exit_sequence,
     has_numbers,
     is_self_verification_step,
     perturb_numbers,
@@ -137,3 +141,17 @@ class TestIsSelfVerification:
     def test_non_verification(self):
         assert not is_self_verification_step("The sum of 1 to 10 is 55")
         assert not is_self_verification_step("Using the formula n*(n+1)/2")
+
+
+@pytest.mark.parametrize(
+    "renderer",
+    [renderers.Qwen35(), renderers.Qwen38(), renderers.DeepSeekV41()],
+    ids=["Qwen35", "Qwen38", "DeepSeekV41"],
+)
+def test_early_exit_answer_starts_on_its_own_token(renderer):
+    # Encoded with the cue, BPE merges "{-"; the scored span must start at "-".
+    model_input, start, end = _early_exit_sequence(renderer, "What is 4 - 7?", "It is -3.", "-3")
+    tokens = model_input.to_ints()
+    assert end == len(tokens)
+    assert renderer.tokenizer.decode(tokens[start:end]) == "-3}"
+    assert renderer.tokenizer.decode(tokens[:start]).endswith("The answer is \\boxed{")

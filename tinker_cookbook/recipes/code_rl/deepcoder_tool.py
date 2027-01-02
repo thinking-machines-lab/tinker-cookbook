@@ -4,12 +4,11 @@ import json
 from dataclasses import dataclass
 from typing import Annotated, Any
 
+from tinker_cookbook.messages import Message, get_text_content
 from tinker_cookbook.recipes.code_rl.code_grading import (
     extract_code_from_model,
     sandbox_check_correctness,
 )
-from tinker_cookbook.renderers import get_text_content
-from tinker_cookbook.renderers.base import Message
 from tinker_cookbook.sandbox import SandboxBackend
 from tinker_cookbook.tool_use import ToolResult, simple_tool_result, tool
 from tinker_cookbook.utils import logtree

@@ -7,10 +7,11 @@ from datetime import datetime
 from pathlib import Path
 
 import chz
+from tml_renderers.renderer import Renderer
 
 from tinker_cookbook import checkpoint_utils, cli_utils
+from tinker_cookbook.messages import TrainOnWhat
 from tinker_cookbook.recipes.prompt_distillation.create_data import DEFAULT_OUTPUT_FILE
-from tinker_cookbook.renderers import TrainOnWhat
 from tinker_cookbook.supervised import train
 from tinker_cookbook.supervised.data import FromConversationFileBuilder
 from tinker_cookbook.supervised.types import ChatDatasetBuilderCommonConfig
@@ -41,7 +42,7 @@ class CLIConfig:
     eval_every: int = 5
 
     # Dataset-specific parameters
-    renderer_name: str | None = None
+    renderer: Renderer | None = None
     train_on_what: TrainOnWhat = TrainOnWhat.ALL_ASSISTANT_MESSAGES
     max_length: int = 32768
     batch_size: int = 128
@@ -80,16 +81,15 @@ def cli_main(cli_config: CLIConfig):
 
     cli_utils.check_log_dir(log_path, behavior_if_exists=cli_config.behavior_if_log_dir_exists)
 
-    renderer_name = checkpoint_utils.resolve_renderer_name_from_checkpoint_or_default(
+    renderer = checkpoint_utils.resolve_renderer(
         model_name=cli_config.model_name,
-        explicit_renderer_name=cli_config.renderer_name,
+        renderer=cli_config.renderer,
         load_checkpoint_path=cli_config.load_checkpoint_path,
         base_url=cli_config.base_url,
     )
 
     common_config = ChatDatasetBuilderCommonConfig(
-        model_name_for_tokenizer=cli_config.model_name,
-        renderer_name=renderer_name,
+        renderer=renderer,
         max_length=cli_config.max_length,
         batch_size=cli_config.batch_size,
         train_on_what=cli_config.train_on_what,
@@ -104,7 +104,6 @@ def cli_main(cli_config: CLIConfig):
         log_path=log_path,
         model_name=cli_config.model_name,
         recipe_name="recipe_prompt_distillation",
-        renderer_name=renderer_name,
         load_checkpoint_path=cli_config.load_checkpoint_path,
         dataset_builder=dataset,
         learning_rate=cli_config.learning_rate,

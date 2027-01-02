@@ -1,12 +1,11 @@
 import asyncio
 
 import tinker
+from tml_renderers import renderers
 
 from tinker_cookbook.completers import TinkerMessageCompleter, TinkerTokenCompleter
 from tinker_cookbook.recipes.rubric.env import Rubric, RubricBasedDatapoint, RubricGradedEnv
-from tinker_cookbook.renderers import get_renderer
 from tinker_cookbook.rl.rollouts import do_single_rollout
-from tinker_cookbook.tokenizer_utils import get_tokenizer
 
 
 def get_addition_datapoint() -> RubricBasedDatapoint:
@@ -36,9 +35,9 @@ def get_prometheus_datapoint() -> RubricBasedDatapoint:
 async def main(datapoint: RubricBasedDatapoint):
     # Configuration parameters
     policy_name = "Qwen/Qwen3.5-9B"
-    policy_renderer_name = "qwen3_5_disable_thinking"
+    policy_renderer = renderers.Qwen35.disable_thinking()
     grader_name = "Qwen/Qwen3.6-35B-A3B"
-    grader_renderer_name = "qwen3_5_disable_thinking"
+    grader_renderer = renderers.Qwen36.disable_thinking()
     policy_max_tokens = 64
     grader_max_tokens = 64
 
@@ -47,10 +46,9 @@ async def main(datapoint: RubricBasedDatapoint):
         sampling_client=service_client.create_sampling_client(base_model=policy_name).result(),
         max_tokens=policy_max_tokens,
     )
-    policy_renderer = get_renderer(policy_renderer_name, get_tokenizer(policy_name))
     grader = TinkerMessageCompleter(
         sampling_client=service_client.create_sampling_client(base_model=grader_name).result(),
-        renderer=get_renderer(grader_renderer_name, get_tokenizer(grader_name)),
+        renderer=grader_renderer,
         max_tokens=grader_max_tokens,
     )
 

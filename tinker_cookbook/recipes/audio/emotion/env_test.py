@@ -96,16 +96,18 @@ def test_load_clips_resolves_paths_and_shuffles_deterministically(tmp_path: Path
     assert load_clips(str(tmp_path), "dev", 2, seed=0) == loaded[:2]
 
 
-def test_prompt_messages_carries_instruction_and_audio_pointer() -> None:
+def test_prompt_messages_carries_instruction_and_audio_pointer(tmp_path: Path) -> None:
     pytest.importorskip("tml_renderers.chat")
     from tml_renderers import chat  # pyright: ignore[reportMissingImports]
 
-    clip = _clip()
+    wav = tmp_path / "clip.wav"
+    wav.write_bytes(b"RIFF-test-bytes")
+    clip = _clip(path=str(wav))
     messages = prompt_messages(clip)
     assert len(messages) == 2
     assert isinstance(messages[0].content, chat.Text)
     pointer = messages[1].content
     assert isinstance(pointer, chat.AudioPointer)
-    assert pointer.location == clip["path"]
+    assert pointer.location == "data:audio/wav;base64,UklGRi10ZXN0LWJ5dGVz"
     assert pointer.num_frames == clip["num_frames"]
     assert pointer.sample_rate == clip["sample_rate"]

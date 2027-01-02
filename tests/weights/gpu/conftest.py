@@ -31,13 +31,12 @@ import pytest
 import tinker
 import torch
 from safetensors.torch import load_file
+from tml_renderers.renderer import Renderer
 
-from tinker_cookbook import renderers
 from tinker_cookbook.supervised.data import (
     SupervisedDatasetFromHFDataset,
-    conversation_to_datum,
+    conversation_to_datums,
 )
-from tinker_cookbook.tokenizer_utils import get_tokenizer
 from tinker_cookbook.weights import download
 from tinker_cookbook.weights._export._quantized import _weight_scale_key
 
@@ -126,7 +125,7 @@ LORA_RANK = 8
 
 def train_one_step(
     model_name: str,
-    renderer_name: str,
+    renderer: Renderer,
     checkpoint_name: str,
     *,
     train_unembed: bool = False,
@@ -138,17 +137,16 @@ def train_one_step(
             Default False because many models tie embeddings, making
             the unembed weight absent from the shard-by-shard state dict.
     """
-    tokenizer = get_tokenizer(model_name)
-    renderer = renderers.get_renderer(renderer_name, tokenizer)
-
     ds = datasets.load_dataset("allenai/tulu-3-sft-mixture")
     ds = cast(datasets.DatasetDict, ds)
     train_ds = ds["train"].take(BATCH_SIZE)
 
-    def map_fn(row: dict) -> tinker.Datum:
-        return conversation_to_datum(row["messages"], renderer, MAX_LENGTH)
+    def flatmap_fn(row: dict) -> list[tinker.Datum]:
+        return conversation_to_datums(row["messages"], renderer, MAX_LENGTH)
 
-    sft_dataset = SupervisedDatasetFromHFDataset(train_ds, batch_size=BATCH_SIZE, map_fn=map_fn)
+    sft_dataset = SupervisedDatasetFromHFDataset(
+        train_ds, batch_size=BATCH_SIZE, flatmap_fn=flatmap_fn
+    )
 
     async def _run() -> str:
         sc = tinker.ServiceClient()

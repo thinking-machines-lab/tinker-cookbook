@@ -1,6 +1,7 @@
 """Tests for provenance and stable_reinforce support in the RL training loop."""
 
 import asyncio
+import json
 import logging
 from concurrent.futures import Future
 from types import SimpleNamespace
@@ -12,11 +13,17 @@ import pytest
 import tinker
 from tinker.lib.public_interfaces.api_future import AwaitableConcurrentFuture
 from tinker.types import LossFnType, SamplingClientKind
+from tml_renderers import renderers
+from tml_renderers.renderer import Renderer
 
+from tinker_cookbook.checkpoint_utils import RENDERER_CONFIG_METADATA_KEY, CheckpointRecord
 from tinker_cookbook.completers import TokensWithLogprobs
 from tinker_cookbook.exceptions import ConfigurationError
+from tinker_cookbook.preference.preference_datasets import ComparisonDatasetBuilder
 from tinker_cookbook.rl import train as train_module
 from tinker_cookbook.rl.data_processing import trajectory_to_data
+from tinker_cookbook.rl.interleaved import InterleavedRLDatasetBuilder
+from tinker_cookbook.rl.preference_envs import PairwisePreferenceRLDatasetBuilder
 from tinker_cookbook.rl.train import (
     AsyncConfig,
     Config,
@@ -88,34 +95,37 @@ class _UnusedDatasetBuilder(RLDatasetBuilder):
     async def __call__(self) -> tuple[RLDataset, RLDataset | None]:
         raise NotImplementedError
 
+    def get_renderer(self) -> Renderer | None:
+        return None
+
 
 def _config(**kwargs: Any) -> Config:
-    return Config(
-        learning_rate=1e-5,
-        dataset_builder=_UnusedDatasetBuilder(),
-        model_name="fake-model",
-        recipe_name="train_test",
-        max_tokens=4,
-        log_path="/unused",
-        **kwargs,
-    )
+    defaults: dict[str, Any] = {
+        "learning_rate": 1e-5,
+        "dataset_builder": _UnusedDatasetBuilder(),
+        "model_name": "fake-model",
+        "recipe_name": "train_test",
+        "max_tokens": 4,
+        "log_path": "/unused",
+    }
+    defaults.update(kwargs)
+    return Config(**defaults)
 
 
-def test_kl_discount_is_rejected_with_stable_reinforce():
-    config = _config(loss_fn="stable_reinforce", kl_penalty_coef=0.1, kl_discount_factor=0.9)
+def test_kl_discount_is_rejected_with_the_default_loss():
+    config = _config(kl_penalty_coef=0.1, kl_discount_factor=0.9)
     with pytest.raises(ConfigurationError, match="kl_discount_factor"):
         asyncio.run(main(config))
 
 
-def test_training_loss_fn_comes_from_the_active_config():
+def test_training_loss_fn_defaults_to_stable_reinforce():
     async_config = AsyncConfig(sampling_steps_ahead=1, groups_per_batch=2)
-    assert _config().training_loss_fn() == "importance_sampling"
-    assert not _config().records_stability_info()
-    assert _config(loss_fn="stable_reinforce").training_loss_fn() == "stable_reinforce"
+    assert _config().training_loss_fn() == "stable_reinforce"
+    assert _config().records_stability_info()
     assert _config(async_config=async_config).training_loss_fn() == "stable_reinforce"
     assert _config(async_config=async_config).records_stability_info()
-    ppo_async = AsyncConfig(sampling_steps_ahead=1, groups_per_batch=2, loss_fn="ppo")
-    assert _config(async_config=ppo_async).training_loss_fn() == "ppo"
+    assert _config(loss_fn="ppo").training_loss_fn() == "ppo"
+    assert _config(loss_fn="ppo", async_config=async_config).training_loss_fn() == "ppo"
 
 
 def test_inflight_weight_updates_default_on_for_async_runs_only():
@@ -337,30 +347,31 @@ def test_checkpoint_due_after_an_early_publish_is_saved_after_it():
     assert events == ["publish", "checkpoint"]
 
 
-def test_conflicting_config_loss_fn_is_rejected_in_async_runs():
-    """Config.loss_fn would be ignored in an async run, so a conflicting value is an error."""
-    async_config = AsyncConfig(sampling_steps_ahead=1, groups_per_batch=2)
-    with pytest.raises(ConfigurationError, match=r"AsyncConfig\.loss_fn"):
-        asyncio.run(main(_config(async_config=async_config, loss_fn="ppo")))
-
-
 class _PastConfigChecks(Exception):
     pass
 
 
-def test_matching_config_loss_fn_is_accepted_in_async_runs(monkeypatch):
-    """Recipes pass their loss to both configs; a matching value isn't a conflict."""
-
+def _stop_after_config_checks(monkeypatch: pytest.MonkeyPatch) -> None:
     def stop(*args: Any, **kwargs: Any) -> None:
         raise _PastConfigChecks
 
-    # main() sets up logging right after its config checks; stop there.
-    monkeypatch.setattr(train_module.ml_log, "setup_logging", stop)
-    async_config = AsyncConfig(sampling_steps_ahead=1, groups_per_batch=2, loss_fn="ppo")
-    config = _config(async_config=async_config, loss_fn="ppo")
-    assert config.training_loss_fn() == "ppo"
-    with pytest.raises(_PastConfigChecks):
+    monkeypatch.setattr(
+        train_module.ml_log, "setup_logging", lambda **kwargs: SimpleNamespace(store=None)
+    )
+    monkeypatch.setattr(train_module.checkpoint_utils, "get_last_checkpoint", stop)
+
+
+def test_config_importance_sampling_is_used_and_warned_in_async_runs(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    _stop_after_config_checks(monkeypatch)
+    async_config = AsyncConfig(sampling_steps_ahead=1, groups_per_batch=2)
+    config = _config(loss_fn="importance_sampling", async_config=async_config)
+    assert config.training_loss_fn() == "importance_sampling"
+    assert not config.records_stability_info()
+    with caplog.at_level(logging.WARNING), pytest.raises(_PastConfigChecks):
         asyncio.run(main(config))
+    assert any("off-policy" in r.getMessage() for r in caplog.records)
 
 
 # ---------------------------------------------------------------------------
@@ -444,3 +455,185 @@ def test_negative_steps_ahead_is_rejected(field: str):
 def test_zero_groups_per_batch_is_rejected():
     with pytest.raises(ConfigurationError, match="groups_per_batch >= 1"):
         AsyncConfig(sampling_steps_ahead=1, groups_per_batch=0)
+
+
+# ---------------------------------------------------------------------------
+# RLDatasetBuilder.get_renderer
+# ---------------------------------------------------------------------------
+
+
+@chz.chz
+class _RendererDatasetBuilder(RLDatasetBuilder):
+    renderer: Renderer | None = None
+
+    def get_renderer(self) -> Renderer | None:
+        return self.renderer
+
+    async def __call__(self) -> tuple[RLDataset, RLDataset | None]:
+        raise NotImplementedError
+
+
+def test_get_renderer_comes_from_the_dataset_builder():
+    pref_builder = PairwisePreferenceRLDatasetBuilder(
+        comparison_builder=cast(ComparisonDatasetBuilder, object()),
+        batch_size=1,
+        policy_renderer=renderers.Qwen3(),
+        group_size=2,
+        preference_model_builder=cast(Any, object()),
+    )
+    assert pref_builder.get_renderer() == renderers.Qwen3()
+
+    def interleaved(*sources: RLDatasetBuilder) -> Renderer | None:
+        builder = InterleavedRLDatasetBuilder(
+            sources=list(sources), weights=[1.0] * len(sources), groups_per_batch=2
+        )
+        return builder.get_renderer()
+
+    qwen = _RendererDatasetBuilder(renderer=renderers.Qwen35())
+    # Equal renderers that are separate instances collapse to one.
+    assert interleaved(qwen, _RendererDatasetBuilder(renderer=renderers.Qwen35())) == (
+        renderers.Qwen35()
+    )
+    assert interleaved(qwen, _RendererDatasetBuilder(renderer=renderers.Qwen3())) is None
+    assert interleaved(qwen, _UnusedDatasetBuilder()) is None
+    assert interleaved() is None
+
+
+class _PastClientSetup(Exception):
+    pass
+
+
+@pytest.mark.parametrize("startup_mode", ["fresh", "load_checkpoint", "resume"])
+@pytest.mark.parametrize(
+    "renderer", [renderers.Qwen35.disable_thinking(), None], ids=["builder_renderer", "none"]
+)
+def test_main_passes_the_builder_renderer_to_metadata_and_checkpoint_checks(
+    monkeypatch: pytest.MonkeyPatch,
+    startup_mode: str,
+    renderer: Renderer | None,
+):
+    recorded_metadata: list[dict[str, str]] = []
+    check_calls: list[tuple[str, Renderer | None]] = []
+
+    class _ServiceClient:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def __enter__(self) -> "_ServiceClient":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            pass
+
+        async def create_lora_training_client(
+            self, model_name: str, rank: int, user_metadata: dict[str, str]
+        ) -> None:
+            recorded_metadata.append(dict(user_metadata))
+            raise _PastClientSetup
+
+        async def create_training_client_from_state(
+            self, path: str, user_metadata: dict[str, str]
+        ) -> None:
+            recorded_metadata.append(dict(user_metadata))
+            raise _PastClientSetup
+
+        async def create_training_client_from_state_with_optimizer(
+            self, path: str, user_metadata: dict[str, str]
+        ) -> None:
+            recorded_metadata.append(dict(user_metadata))
+            raise _PastClientSetup
+
+    async def fake_check(service_client: Any, checkpoint_path: str, renderer: Renderer | None):
+        check_calls.append((checkpoint_path, renderer))
+
+    monkeypatch.setattr(
+        train_module.ml_log,
+        "setup_logging",
+        lambda **kwargs: SimpleNamespace(store=None, get_logger_url=lambda: None),
+    )
+    monkeypatch.setattr(train_module, "fetch_model_pricing", lambda model_name: None)
+    monkeypatch.setattr(
+        train_module.checkpoint_utils,
+        "get_last_checkpoint",
+        lambda log_path: (
+            CheckpointRecord(name="step-1", batch=1, state_path="tinker://resume/state")
+            if startup_mode == "resume"
+            else None
+        ),
+    )
+    monkeypatch.setattr(train_module.tinker, "ServiceClient", _ServiceClient)
+    monkeypatch.setattr(
+        train_module.checkpoint_utils,
+        "check_renderer_for_checkpoint_async",
+        fake_check,
+    )
+
+    config = _config(
+        model_name="Qwen/Qwen3.5-9B",
+        dataset_builder=_RendererDatasetBuilder(renderer=renderer),
+        load_checkpoint_path="tinker://init/state" if startup_mode == "load_checkpoint" else None,
+    )
+    with pytest.raises(_PastClientSetup):
+        asyncio.run(main(config))
+
+    if renderer is None:
+        assert recorded_metadata == [{}]
+    else:
+        stored = json.dumps(renderer.to_config(), sort_keys=True)
+        assert recorded_metadata == [{RENDERER_CONFIG_METADATA_KEY: stored}]
+
+    if startup_mode == "resume":
+        assert check_calls == [("tinker://resume/state", renderer)]
+    elif startup_mode == "load_checkpoint":
+        assert check_calls == [("tinker://init/state", renderer)]
+    else:
+        assert check_calls == []
+
+
+def test_main_renderer_consumers_noop_when_the_builder_has_no_renderer(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    recorded_metadata: list[dict[str, str]] = []
+    rest_client_calls = 0
+
+    class _ServiceClient:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def __enter__(self) -> "_ServiceClient":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            pass
+
+        def create_rest_client(self) -> Any:
+            nonlocal rest_client_calls
+            rest_client_calls += 1
+            raise AssertionError("REST client should not be called when the renderer is None")
+
+        async def create_training_client_from_state(
+            self, path: str, user_metadata: dict[str, str]
+        ) -> None:
+            recorded_metadata.append(dict(user_metadata))
+            raise _PastClientSetup
+
+    monkeypatch.setattr(
+        train_module.ml_log,
+        "setup_logging",
+        lambda **kwargs: SimpleNamespace(store=None, get_logger_url=lambda: None),
+    )
+    monkeypatch.setattr(train_module, "fetch_model_pricing", lambda model_name: None)
+    monkeypatch.setattr(train_module.checkpoint_utils, "get_last_checkpoint", lambda log_path: None)
+    monkeypatch.setattr(train_module.tinker, "ServiceClient", _ServiceClient)
+
+    config = _config(
+        model_name="Qwen/Qwen3.5-9B",
+        dataset_builder=_UnusedDatasetBuilder(),
+        load_checkpoint_path="tinker://init/state",
+    )
+    with caplog.at_level(logging.WARNING), pytest.raises(_PastClientSetup):
+        asyncio.run(main(config))
+
+    assert recorded_metadata == [{}]
+    assert rest_client_calls == 0
+    assert not any("renderer" in r.getMessage().lower() for r in caplog.records)

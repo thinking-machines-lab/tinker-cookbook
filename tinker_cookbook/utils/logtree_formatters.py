@@ -11,7 +11,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from tinker_cookbook.renderers.base import Content, Message, message_to_jsonable
+from tinker_cookbook.messages import Content, Message, message_to_jsonable
 
 
 def _render_content_html(content: Content) -> str:

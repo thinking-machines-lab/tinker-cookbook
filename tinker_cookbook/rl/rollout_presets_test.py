@@ -12,17 +12,13 @@ import pickle
 from collections.abc import Sequence
 from typing import Any, cast
 
+import pytest
 import tinker
+from tml_renderers.renderer import Renderer
 
 from tinker_cookbook.completers import TokenCompleter, TokensWithLogprobs
-from tinker_cookbook.renderers import Renderer
-from tinker_cookbook.renderers.base import (
-    Message,
-    ParseTermination,
-    ToolCall,
-    ToolSpec,
-    UnparsedToolCall,
-)
+from tinker_cookbook.messages import Message, ToolCall, ToolSpec, UnparsedToolCall
+from tinker_cookbook.parsing import ParseTermination
 from tinker_cookbook.rl.rollout_limits import (
     ParseErrorPolicy,
     RolloutLimits,
@@ -36,6 +32,7 @@ from tinker_cookbook.rl.rollout_presets import (
     simple,
 )
 from tinker_cookbook.rl.rollout_runner import run_rollout
+from tinker_cookbook.rl.rollout_settings import with_rollout_settings
 from tinker_cookbook.rl.rollout_strategy import (
     FailFast,
     MinViableGroup,
@@ -50,6 +47,8 @@ from tinker_cookbook.tool_use.agent_tool_message_env import (
 )
 from tinker_cookbook.tool_use.tools import simple_tool_result
 from tinker_cookbook.tool_use.types import ToolInput, ToolResult
+
+pytestmark = pytest.mark.usefixtures("fake_renderer")
 
 # ---------------------------------------------------------------------------
 # Preset construction
@@ -151,7 +150,7 @@ class _ScriptedRenderer:
         self._parse_results = list(parse_results)
         self.tokens_per_message = tokens_per_message
 
-    def get_stop_sequences(self) -> list[str]:
+    def stop(self) -> list[str]:
         return ["<stop>"]
 
     def build_generation_prompt(self, messages: list[Message], **kwargs: Any) -> tinker.ModelInput:
@@ -319,10 +318,12 @@ class TestAgenticEndToEnd:
         # clamped to min(reward, 0.0) after compute_group_rewards.
         group = asyncio.run(
             do_group_rollout(
-                _NoEnvsBuilder(),
+                with_rollout_settings(
+                    _NoEnvsBuilder(),
+                    strategy=_PrebuiltStrategy([traj], [env]),
+                    termination=cfg.termination,
+                ),
                 policy,
-                strategy=_PrebuiltStrategy([traj], [env]),
-                termination=cfg.termination,
             )
         )
         assert group.get_total_rewards() == [0.0]
@@ -372,7 +373,13 @@ class TestModelDefaults:
         assert default_rollout_config_for_model("thinkingmachines/Inkling-Untabled") == agentic()
 
     def test_other_models_default_to_simple(self):
-        for name in ("Qwen/Qwen3.5-4B", "meta-llama/Llama-3.2-1B", "thinkingmachines/Model"):
+        for name in (
+            "Qwen/Qwen3.5-4B",
+            "meta-llama/Llama-3.2-1B",
+            "thinkingmachines/Model",
+            "thinkingmachines/Inkling-2-Mini-Base",
+            "thinkingmachines/Inkling-2-Mini-Base:peft:262144",
+        ):
             assert default_rollout_config_for_model(name) == simple()
 
     def test_inkling_strategy_is_min_viable_group(self):
@@ -385,7 +392,8 @@ class TestModelDefaults:
         )
 
     def test_other_models_strategy_is_fail_fast(self):
-        assert isinstance(default_rollout_strategy_for_model("Qwen/Qwen3.5-4B"), FailFast)
+        for name in ("Qwen/Qwen3.5-4B", "thinkingmachines/Inkling-2-Mini-Base"):
+            assert isinstance(default_rollout_strategy_for_model(name), FailFast)
 
 
 class TestTrainerDefaultResolution:
@@ -397,30 +405,27 @@ class TestTrainerDefaultResolution:
         @dataclass
         class _Cfg:
             model_name: str
-            termination: Any = None
-            rollout_error_tolerance: Any = None
+            catch_group_errors: bool | None = None
 
         return train, cast(Any, _Cfg(model_name=model_name, **overrides))
 
     def test_inkling_gets_agentic_termination_and_min_viable_group(self):
         train, cfg = self._config("thinkingmachines/Inkling")
-        assert train.Config.effective_termination(cfg) == agentic().termination
-        assert isinstance(train.Config.effective_rollout_strategy(cfg), MinViableGroup)
+        assert train._default_termination(cfg) == agentic().termination
+        assert isinstance(train._default_rollout_strategy(cfg), MinViableGroup)
+        assert train.Config.effective_catch_group_errors(cfg) is True
 
     def test_other_models_get_no_termination_and_fail_fast(self):
         train, cfg = self._config("Qwen/Qwen3.5-4B")
-        assert train.Config.effective_termination(cfg) is None
-        assert isinstance(train.Config.effective_rollout_strategy(cfg), FailFast)
+        assert train._default_termination(cfg) is None
+        assert isinstance(train._default_rollout_strategy(cfg), FailFast)
+        assert train.Config.effective_catch_group_errors(cfg) is False
 
-    def test_explicit_values_win_over_model_default(self):
-        explicit = TerminationRewardPolicy(zero_reward_on_limit=False)
-        train, cfg = self._config(
-            "thinkingmachines/Inkling",
-            termination=explicit,
-            rollout_error_tolerance=False,
-        )
-        assert train.Config.effective_termination(cfg) is explicit
-        assert isinstance(train.Config.effective_rollout_strategy(cfg), FailFast)
+    def test_explicit_catch_group_errors_wins_over_model_default(self):
+        train, cfg = self._config("thinkingmachines/Inkling", catch_group_errors=False)
+        assert train.Config.effective_catch_group_errors(cfg) is False
+        train, cfg = self._config("Qwen/Qwen3.5-4B", catch_group_errors=True)
+        assert train.Config.effective_catch_group_errors(cfg) is True
 
 
 class TestModelNameDefault:

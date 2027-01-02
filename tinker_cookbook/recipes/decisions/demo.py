@@ -20,9 +20,12 @@ import json
 import chz
 import tinker
 
-from tinker_cookbook import model_info, renderers
-from tinker_cookbook.recipes.decisions import Decision, DecisionRenderer, sample_decision
-from tinker_cookbook.tokenizer_utils import get_tokenizer
+from tinker_cookbook.recipes.decisions import (
+    Decision,
+    DecisionRenderer,
+    decision_chat_renderer,
+    sample_decision,
+)
 from tinker_cookbook.utils.git_rev import recipe_user_metadata
 
 TEAMS = [
@@ -49,11 +52,7 @@ async def main(config: Config) -> None:
     sampling_client = await service_client.create_sampling_client(
         model_path=config.model_path, base_model=config.model_name
     )
-    renderer = renderers.get_renderer(
-        model_info.get_recommended_renderer_name(config.model_name),
-        get_tokenizer(config.model_name),
-    )
-    decision_renderer = DecisionRenderer(renderer)
+    decision_renderer = DecisionRenderer(decision_chat_renderer(config.model_name))
 
     while True:
         try:

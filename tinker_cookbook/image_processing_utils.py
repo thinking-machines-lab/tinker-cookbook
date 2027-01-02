@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, TypeAlias
 
 from PIL import Image
 
-from tinker_cookbook.tokenizer_utils import is_tml_renderers_model
+from tinker_cookbook.model_info import is_tml_renderers_model
 
 if TYPE_CHECKING:
     # this import takes a few seconds, so avoid it on the module import when possible

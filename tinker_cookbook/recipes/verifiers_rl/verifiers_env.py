@@ -6,6 +6,7 @@ from contextvars import ContextVar
 import chz
 import tinker
 import verifiers as vf
+from tml_renderers.renderer import Renderer
 
 from tinker_cookbook.completers import TokensWithLogprobs
 from tinker_cookbook.rl.types import (
@@ -113,10 +114,15 @@ class VerifiersRLDataset(RLDataset):
 @chz.chz
 class VerifiersRLDatasetBuilder(RLDatasetBuilder):
     vf_env_id: str
+    # The policy renderer; the trainer records it with checkpoints.
+    renderer: Renderer
     vf_env_args: dict = chz.field(default_factory=dict)
     groups_per_batch: int = 32
     dataset_n: int = -1
     dataset_seed: int | None = None
+
+    def get_renderer(self) -> Renderer | None:
+        return self.renderer
 
     async def __call__(self) -> tuple[RLDataset, RLDataset | None]:
         vf_env = get_vf_env()

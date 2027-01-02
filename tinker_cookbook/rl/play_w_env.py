@@ -16,15 +16,16 @@ import asyncio
 
 import tinker
 from termcolor import colored
+from tml_renderers.renderer import Renderer
 
 from tinker_cookbook.completers import (
     StopCondition,
     TokenCompleter,
     TokensWithLogprobs,
 )
+from tinker_cookbook.parsing import with_end_token
 from tinker_cookbook.rl.rollouts import do_single_rollout
 from tinker_cookbook.rl.types import Env, Trajectory
-from tinker_cookbook.tokenizer_utils import Tokenizer, encode_without_special_tokens
 
 
 async def get_async_input(prompt: str, multiline: bool = False) -> str:
@@ -49,8 +50,8 @@ async def get_async_input(prompt: str, multiline: bool = False) -> str:
 
 
 class ManualPolicy(TokenCompleter):
-    def __init__(self, tokenizer: Tokenizer, multiline: bool = True, show_observation: bool = True):
-        self.tokenizer = tokenizer
+    def __init__(self, renderer: Renderer, multiline: bool = True, show_observation: bool = True):
+        self.renderer = renderer
         self.step_count = 0
         self.multiline = multiline
         self.show_observation = show_observation
@@ -59,7 +60,7 @@ class ManualPolicy(TokenCompleter):
         self, ob: tinker.ModelInput, stop: StopCondition, *, max_tokens: int | None = None
     ) -> TokensWithLogprobs:
         if self.show_observation:
-            observation_str = self.tokenizer.decode(ob.to_ints())
+            observation_str = self.renderer.tokenizer.decode(ob.to_ints())
             print(colored(f"\n--- Step {self.step_count} ---", "green"))
             print(colored("Observation:", "blue"))
             print(observation_str)
@@ -67,7 +68,10 @@ class ManualPolicy(TokenCompleter):
 
         prompt_text = "Your action:" if self.multiline else "Your action: "
         action_str = await get_async_input(colored(prompt_text, "yellow"), multiline=self.multiline)
-        action_tokens = encode_without_special_tokens(self.tokenizer, action_str)
+        # Add the end token so parse_reply reads the typed reply as finished.
+        action_tokens = with_end_token(
+            self.renderer, self.renderer.tokenizer.encode_ordinary(action_str)
+        )
         self.step_count += 1
         return TokensWithLogprobs(tokens=action_tokens, maybe_logprobs=None)
 
@@ -89,13 +93,13 @@ def print_trajectory_summary(trajectory: Trajectory):
 
 
 async def play_env(
-    env: Env, tokenizer: Tokenizer, multiline: bool = True, show_observation: bool = True
+    env: Env, renderer: Renderer, multiline: bool = True, show_observation: bool = True
 ):
     """Play a single-player environment interactively."""
     print(colored("Starting interactive environment session...", "cyan", attrs=["bold"]))
     print("Type your actions when prompted. The episode will end when the episode is done.")
 
-    policy = ManualPolicy(tokenizer, multiline=multiline, show_observation=show_observation)
+    policy = ManualPolicy(renderer, multiline=multiline, show_observation=show_observation)
     trajectory = await do_single_rollout(policy, env)
 
     print_trajectory_summary(trajectory)
@@ -109,7 +113,7 @@ async def main():
 
     answer = "apple"
     env = construct_minimal_20q_env(answer)
-    await play_env(env, env.renderer.tokenizer)
+    await play_env(env, env.renderer)
 
 
 if __name__ == "__main__":

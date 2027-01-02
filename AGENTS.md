@@ -6,6 +6,13 @@ Quick reference for agents working on `tinker-cookbook`. Detailed guidance is in
 
 **Skills:** This repo ships four Claude Code skills in `skills/`: `research` (SFT, RL, DPO, distillation, evaluation, model selection, experiment methodology), `debug` (performance, correctness, renderer, and error triage), `inkling` (thinking effort, rendering, post-training, and multimodal input for all Inkling models), and `rollout-ui` (rollout content, messages, tool calls, transcript comparisons, and browser validation; metrics stay in W&B). Install via `/plugin marketplace add thinking-machines-lab/tinker-cookbook`, then install the `tinker` plugin from Discover (`/plugin`). Use `/tinker:research`, `/tinker:debug`, `/tinker:inkling`, or `/tinker:rollout-ui`.
 
+## Lore
+
+Architectural rationale and codebase invariants live in [`lore/`](lore/README.md). Before editing cookbook internals:
+
+1. Check [`lore/rules/README.md`](lore/rules/README.md) for any rule file covering the boundary your change touches.
+2. Skim [`lore/knowledge/README.md`](lore/knowledge/README.md) for the subsystem you are changing to understand why existing seams are shaped the way they are.
+
 ## Composing Types
 
 Agents often struggle with the nested type hierarchy.
@@ -19,8 +26,8 @@ Agents often struggle with the nested type hierarchy.
 **Helper functions** (use these instead of manual construction):
 
 - `datum_from_model_input_weights(model_input, weights, max_length)` - SL datum creation (`supervised/common.py`)
-- `conversation_to_datum(messages, renderer, max_length, train_on_what)` - Full pipeline (`supervised/data.py`)
-- `renderer.build_supervised_example(messages)` - Returns (ModelInput, weights)
+- `conversation_to_datums(messages, renderer, max_length, train_on_what)` - Full pipeline (`supervised/data.py`)
+- `build_supervised_examples(messages, renderer, train_on_what)` - Returns a list of (ModelInput, weights) (`supervised/data.py`)
 - `ModelInput.from_ints(tokens)` - Create from token list
 - `TensorData.from_numpy(arr)` / `TensorData.from_torch(tensor)` - Wrap arrays
 
@@ -35,7 +42,7 @@ Agents often struggle with the nested type hierarchy.
 - SL: `tinker_cookbook/supervised/train.py`
 - RL: `tinker_cookbook/rl/train.py`
 - DPO: `tinker_cookbook/preference/train_dpo.py`
-- Renderers: `tinker_cookbook/renderers/`
+- Renderers: the `tml-renderers` package (`tml_renderers.renderers`); `tinker_cookbook/model_info.py` has `get_default_renderer`; `tinker_cookbook/parsing.py` has `parse_reply`
 - Completers: `tinker_cookbook/completers.py`
 - RL types: `tinker_cookbook/rl/types.py`
 - Rollout strategies: `tinker_cookbook/rl/rollout_strategy.py` (FailFast, RetryOnFailure)
@@ -85,9 +92,9 @@ For an identifier to pass to the SDK, call `tinker.RestClient().get_server_capab
 
 4. **LoRA LR:** Follow the research skill's [Hyperparameters workflow](skills/research/SKILL.md#hyperparameters) and read [Hyperparameter Selection](skills/research/references/hyperparams.md) before choosing, scaling or transferring an LR.
 
-5. **Renderer mismatch:** Use `model_info.get_recommended_renderer_name()` — never hardcode renderer names. Pass effort explicitly where supported.
+5. **Renderer mismatch:** Pass a renderer instance as `renderer=`. A recipe either uses the model default (`tinker_cookbook.model_info.get_default_renderer(model_name)`) or builds a preset in code, for example `renderers.Qwen35.disable_thinking()`. On the command line, write `renderer=tml_renderers.renderers:Qwen35.disable_thinking`. For Inkling models, the model default is `renderers.Inkling()` or `renderers.Inkling2()`. These constructors default to `effort=0.9`.
 
-   **Never call `tokenizer.encode(prompt)` directly on a chat-tuned model** (gpt-oss, Llama-3-Instruct, Qwen-Instruct, etc.). Raw encoding skips the chat template, producing OOD prompt tokens. The sampler and trainer then take subtly different code paths on those OOD inputs, and per-token sampler/trainer logprob KL can inflate by 5×+ (max ratios in the tens), silently breaking PPO/CISPO/GRPO importance ratios. Use `tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=True)` (take `["input_ids"]` from the returned `BatchEncoding`) or a cookbook renderer for the prompt. Raw `encode` is correct only for base / continued-pretraining / NLL-eval workflows where there is no conversation.
+   **Never call `tokenizer.encode(prompt)` directly on a chat-tuned model** (gpt-oss, Llama-3-Instruct, Qwen-Instruct, etc.). Raw encoding skips the chat template, producing OOD prompt tokens. The sampler and trainer then take subtly different code paths on those OOD inputs, and per-token sampler/trainer logprob KL can inflate by 5×+ (max ratios in the tens), silently breaking PPO/CISPO/GRPO importance ratios. Use `tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=True)` (take `["input_ids"]` from the returned `BatchEncoding`) or `renderer.render_for_completion` for the prompt. Raw `encode` is correct only for base / continued-pretraining / NLL-eval workflows where there is no conversation.
 
 6. **Context length:** Be mindful of the context length of the model you pick. Each model's maximum sequence length is listed on <https://tinker-docs.thinkingmachines.ai/tinker/models/>, and sequences that exceed it get truncated or rejected. For long-horizon tasks (multi-turn agentic RL, long tool-use trajectories, long documents), always prefer the extended-context variant of the model if one is available — these are the `:peft:<length>` model IDs in `get_server_capabilities().result().supported_models` (e.g. `...:peft:131072` for 128K, `...:peft:262144` for 256K). Also check trajectory caps like `max_trajectory_tokens` and datum `max_length` — a model with a large context window still truncates if the loop's limits are smaller.
 
@@ -95,7 +102,9 @@ For an identifier to pass to the SDK, call `tinker.RestClient().get_server_capab
 
 8. **Group semantics:** RL advantages are centered within each group.
 
-9. **DPO:** Start with `dpo_beta=0.1`; choose the LR using [Hyperparameter Selection](skills/research/references/hyperparams.md).
+9. **Unshuffled RL data:** The RL loop doesn't shuffle; each dataset builder must, with a fixed seed. See [Running training experiments](#running-training-experiments).
+
+10. **DPO:** Start with `dpo_beta=0.1`; choose the LR using [Hyperparameter Selection](skills/research/references/hyperparams.md).
 
 ---
 
@@ -124,6 +133,8 @@ Defaults to follow when launching training runs for a user. Deviating from any o
 9. **Cost**, `cost/cumulative_usd` and `cost/step_usd`. These are estimates, not a bill. Use them as the x-axis for reward-per-dollar comparisons.
 10. **Time and progress**, `time/total` (seconds per step), the per-phase `time/<span>` timings the tracer logs, and `progress/done_frac`. Use them to find the bottleneck and estimate time to completion. Derive throughput yourself: completed updates, rollouts, or `tokens/sampled` per elapsed second. Keep per-step counts separate from cumulative ones (e.g. `tokens/cumulative/sampled`).
 
+**Run defaults.**
+
 1. **Train on the intended dataset.** Use the full training split unless the user asked for a subset. Don't silently train on a tiny repeated subset; label diagnostic runs as diagnostics. Before launch, report train and held-out row counts, unique prompts (and pairs or groups, if the recipe builds them), train/held-out overlap (should be zero), updates per pass, and the total budget.
 
 2. **Track held-out performance from the start.** Enable the recipe's periodic held-out evaluation, including at the initial and final checkpoints. Evaluate a fixed, deterministic subset so points are comparable, sized so eval cost stays small relative to training, and run the full held-out set at the endpoint. Log held-out reward against checkpoint step, cumulative estimated training cost, and elapsed training time, using the values at the checkpoint snapshot rather than when the eval finished. Report eval cost separately, and mark unknown values as unavailable instead of estimating them. Confirm the metrics actually reach the logger early in the run.
@@ -140,6 +151,12 @@ Defaults to follow when launching training runs for a user. Deviating from any o
 5. **Use precise units.** Distinguish groups per batch, `group_size`, and total datums per update; step index vs. completed updates; per-batch vs. cumulative values. Always include average decode tokens per turn in training metrics.
 
 6. **Be explicit about initialization and continuity.** State whether a run starts from the base model or a checkpoint, and whether optimizer state is fresh. When stopping, resuming, or restarting, say what training and optimizer state carries over. Don't call a run healthy from a heartbeat alone; check that steps and metrics are advancing.
+
+7. **Shuffle RL training data before batching.** The RL loop takes `dataset.get_batch(i)` in order and never shuffles, so the order of the batches is whatever the dataset builder produces. Shuffle individual prompts/rows across contexts with a fixed seed, and log that seed in the run config. Every new RL dataset builder or loader must do this itself; a file that happens to be sorted (by context, source or category) otherwise trains on one block at a time, which narrows each update and makes training reward spiky.
+   - Before launch, check how many distinct contexts or sources the first few batches contain.
+   - Held-out and eval order can stay fixed.
+   - Leaving training data unshuffled is an explicit choice, justified in the config and the run notes.
+   - Resumes keep the same permutation and data position (see below); a new permutation is a new run.
 
 ### Resuming an interrupted run
 

@@ -1,10 +1,10 @@
 import asyncio
 
+from tinker_cookbook.messages import Message
 from tinker_cookbook.recipes.multiplayer_rl.text_arena.tictactoe import (
     OptimalOpponent,
     RandomOpponent,
 )
-from tinker_cookbook.renderers import Message
 
 
 def test_random_opponent_picks_valid_move():

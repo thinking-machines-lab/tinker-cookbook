@@ -16,6 +16,8 @@ from typing import cast
 
 import tinker
 from datasets import Dataset
+from tml_renderers import tinker as tml_tinker
+from tml_renderers.renderer import Parser, Renderer
 
 from tinker_cookbook.eval.benchmarks._common import (
     decode_response,
@@ -30,9 +32,9 @@ from tinker_cookbook.eval.benchmarks._types import (
     BenchmarkResult,
     Metrics,
 )
-from tinker_cookbook.renderers import Message
-from tinker_cookbook.renderers.base import Renderer
+from tinker_cookbook.messages import Message
 from tinker_cookbook.rl.types import Env, StepResult
+from tinker_cookbook.third_party.tml_renderers_compat import tinker_messages_to_message_list
 
 logger = logging.getLogger(__name__)
 
@@ -110,16 +112,21 @@ class IFBenchEnv(Env):
         self.instruction_ids = instruction_ids
         self.kwargs_list = kwargs_list
         self.renderer = renderer
+        self._parser: Parser | None = None
         self.example_id = example_id
 
     async def initial_observation(self):
         messages: list[Message] = [{"role": "user", "content": self.prompt}]
-        model_input = self.renderer.build_generation_prompt(messages)
-        stop = self.renderer.get_stop_sequences()
+        spans, self._parser = self.renderer.render_for_completion(
+            tinker_messages_to_message_list(messages)
+        )
+        model_input = tml_tinker.token_spans_to_tinker_model_input(spans)
+        stop = self.renderer.stop()
         return model_input, stop
 
     async def step(self, action, *, extra=None):
-        response = decode_response(action, self.renderer)
+        assert self._parser is not None, "step() called before initial_observation()"
+        response = decode_response(action, self.renderer, self._parser)
         fraction, all_satisfied = _verify_constraints(
             response, self.instruction_ids, self.kwargs_list, prompt=self.prompt
         )

@@ -74,7 +74,7 @@ export TINKER_API_KEY=<your-key>
 ```bash
 # SDFT on tool-use (top-K distillation, K=20)
 python -m tinker_cookbook.recipes.sdft.train \
-    model_name=Qwen/Qwen3.5-35B-A3B \
+    model_name=Qwen/Qwen3.6-35B-A3B \
     dataset=toolalpaca \
     toolalpaca_data_path=Self-Distillation/data/tooluse_data/train_data \
     groups_per_batch=128 \
@@ -89,7 +89,8 @@ The key experiment: train sequentially on two tasks and measure retention.
 
 ```bash
 python -m tinker_cookbook.recipes.sdft.run_continual_learning \
-    model_name=Qwen/Qwen3.5-35B-A3B \
+    model_name=Qwen/Qwen3.6-35B-A3B \
+    renderer=tml_renderers.renderers:Qwen36 \
     data_dir=Self-Distillation/data \
     methods=sft,sdft_topk \
     learning_rates=5e-4 \
@@ -103,7 +104,7 @@ python -m tinker_cookbook.recipes.sdft.run_continual_learning \
 
 ```bash
 python -m tinker_cookbook.recipes.sdft.train \
-    model_name=Qwen/Qwen3.5-35B-A3B \
+    model_name=Qwen/Qwen3.6-35B-A3B \
     dataset=sciknoweval \
     groups_per_batch=4 \
     max_tokens=256 \
@@ -120,12 +121,14 @@ python -m tinker_cookbook.recipes.sdft.train \
 | `topk` | `20` | Top-K tokens for distillation (0 = importance sampling fallback) |
 | `learning_rate` | `2e-5` | Adam learning rate. For LoRA, use 5e-4 to 1e-3 |
 | `groups_per_batch` | `32` | Problems per training batch |
-| `lora_rank` | `128` | LoRA adapter rank (64 for `Qwen/Qwen3.5-35B-A3B`) |
+| `lora_rank` | `64` | LoRA adapter rank |
 | `max_tokens` | `2048` | Max completion length |
 | `thinking_format` | `false` | Convert data for thinking models (e.g., Qwen3.5) |
 | `teacher_sync_every` | `None` | Optional periodic teacher weight sync |
 
 ## Results
+
+> **Note:** these results come from `Qwen/Qwen3.5-35B-A3B`, which Tinker no longer serves.
 
 ### Continual Learning: `Qwen/Qwen3.5-35B-A3B` (Tinker, LoRA 64)
 

@@ -33,10 +33,25 @@ def _():
     warnings.filterwarnings("ignore", message="IProgress not found")
 
     import tinker
+    from tml_renderers import renderers
+    from tml_renderers import tinker as tml_tinker
 
-    from tinker_cookbook.renderers import get_renderer, get_text_content
+    from tinker_cookbook.messages import get_text_content
+    from tinker_cookbook.parsing import decoded_reply, parse_reply
+    from tinker_cookbook.third_party.tml_renderers_compat import tinker_messages_to_message_list
 
-    return asyncio, get_renderer, get_text_content, os, time, tinker
+    return (
+        asyncio,
+        get_text_content,
+        os,
+        decoded_reply,
+        parse_reply,
+        renderers,
+        time,
+        tinker,
+        tinker_messages_to_message_list,
+        tml_tinker,
+    )
 
 
 @app.cell(hide_code=True)
@@ -44,7 +59,7 @@ def _(mo):
     mo.md(r"""
     ## Setup
 
-    We create a `SamplingClient` for the base Qwen3.5-4B model (no fine-tuning needed for this tutorial). We also set up a renderer to handle the chat template and a list of diverse prompts to sample from.
+    We create a `SamplingClient` for the base Qwen3.5-4B model (no fine-tuning needed for this tutorial). We also set up a renderer to handle the chat template and a list of diverse prompts to sample from. The renderer has thinking disabled, so each short answer fits in `max_tokens=150`.
     """)
     return
 
@@ -57,7 +72,7 @@ def _(mo):
 
 
 @app.cell
-async def _(api_key, get_renderer, mo, os, tinker):
+async def _(api_key, mo, os, renderers, tinker):
     mo.stop(
         "TINKER_API_KEY" not in os.environ and not api_key.value,
         "Paste your API key above",
@@ -70,10 +85,9 @@ async def _(api_key, get_renderer, mo, os, tinker):
 
     service_client = tinker.ServiceClient()
     sampling_client = await service_client.create_sampling_client(base_model=BASE_MODEL)
-    tokenizer = sampling_client.get_tokenizer()
-    renderer = get_renderer("qwen3_5", tokenizer)
+    renderer = renderers.Qwen35.disable_thinking()
 
-    stop_sequences = renderer.get_stop_sequences()
+    stop_sequences = renderer.stop()
     params = tinker.SamplingParams(max_tokens=150, temperature=0.7, stop=stop_sequences)
 
     # A diverse set of prompts to sample from
@@ -105,22 +119,30 @@ def _(mo):
 
 @app.cell
 async def _(
+    decoded_reply,
     get_text_content,
     params,
+    parse_reply,
     prompts,
     renderer,
     sampling_client,
     time,
+    tinker_messages_to_message_list,
+    tml_tinker,
 ):
     _start = time.time()
     sequential_results = []
     for _prompt_text in prompts:
         _messages = [{"role": "user", "content": _prompt_text}]
-        _model_input = renderer.build_generation_prompt(_messages)
+        _spans, _parser = renderer.render_for_completion(tinker_messages_to_message_list(_messages))
+        _model_input = tml_tinker.token_spans_to_tinker_model_input(_spans)
         _result = await sampling_client.sample(
             prompt=_model_input, num_samples=1, sampling_params=params
         )
-        _response_msg, _ = renderer.parse_response(_result.sequences[0].tokens)
+        try:
+            _response_msg = parse_reply(_parser, _result.sequences[0].tokens)
+        except ValueError:
+            _response_msg = decoded_reply(renderer, _result.sequences[0].tokens)
         sequential_results.append(
             get_text_content(_response_msg)
         )  # Block on each request before sending the next
@@ -147,29 +169,38 @@ def _(mo):
 @app.cell
 async def _(
     asyncio,
+    decoded_reply,
     get_text_content,
     params,
+    parse_reply,
     prompts,
     renderer,
     sampling_client,
     sequential_time,
     time,
+    tinker_messages_to_message_list,
+    tml_tinker,
 ):
     _start = time.time()
 
     # Step 1: Submit ALL requests concurrently using asyncio.gather
     async def _sample_one(_prompt_text):
         _messages = [{"role": "user", "content": _prompt_text}]
-        _model_input = renderer.build_generation_prompt(_messages)
-        return await sampling_client.sample(
+        _spans, _parser = renderer.render_for_completion(tinker_messages_to_message_list(_messages))
+        _model_input = tml_tinker.token_spans_to_tinker_model_input(_spans)
+        _result = await sampling_client.sample(
             prompt=_model_input, num_samples=1, sampling_params=params
         )
+        return _parser, _result
 
     _results = await asyncio.gather(*[_sample_one(p) for p in prompts])
     concurrent_results = []
-    for _result in _results:
+    for _parser, _result in _results:
         # Step 2: Parse results (all requests were running in parallel)
-        _response_msg, _ = renderer.parse_response(_result.sequences[0].tokens)
+        try:
+            _response_msg = parse_reply(_parser, _result.sequences[0].tokens)
+        except ValueError:
+            _response_msg = decoded_reply(renderer, _result.sequences[0].tokens)
         concurrent_results.append(get_text_content(_response_msg))
     concurrent_time = time.time() - _start
     for _prompt_text, _answer in zip(prompts, concurrent_results):
@@ -192,11 +223,22 @@ def _(mo):
 
 
 @app.cell
-async def _(get_text_content, params, renderer, sampling_client, time):
+async def _(
+    decoded_reply,
+    get_text_content,
+    params,
+    parse_reply,
+    renderer,
+    sampling_client,
+    time,
+    tinker_messages_to_message_list,
+    tml_tinker,
+):
     _GROUP_SIZE = 4
     test_prompt = "Name a famous scientist and explain their key contribution in one sentence."
     _messages = [{"role": "user", "content": test_prompt}]
-    _model_input = renderer.build_generation_prompt(_messages)
+    _spans, _parser = renderer.render_for_completion(tinker_messages_to_message_list(_messages))
+    _model_input = tml_tinker.token_spans_to_tinker_model_input(_spans)
     _start = time.time()
     _result = await sampling_client.sample(
         prompt=_model_input, num_samples=_GROUP_SIZE, sampling_params=params
@@ -206,7 +248,10 @@ async def _(get_text_content, params, renderer, sampling_client, time):
     multi_time = time.time() - _start
     print(f"Prompt: {test_prompt}\n")
     for i, _seq in enumerate(_result.sequences):
-        _response_msg, _ = renderer.parse_response(_seq.tokens)
+        try:
+            _response_msg = parse_reply(_parser, _seq.tokens)
+        except ValueError:
+            _response_msg = decoded_reply(renderer, _seq.tokens)
         text = get_text_content(_response_msg)
         print(f"Completion {i + 1}: {text[:150]}\n")
 
@@ -235,12 +280,16 @@ def _(mo):
 @app.cell
 async def _(
     asyncio,
+    decoded_reply,
     get_text_content,
     params,
+    parse_reply,
     prompts,
     renderer,
     sampling_client,
     time,
+    tinker_messages_to_message_list,
+    tml_tinker,
 ):
     _GROUP_SIZE = 4
     _start = time.time()
@@ -248,19 +297,23 @@ async def _(
     # Submit all requests concurrently using asyncio.gather, each with num_samples=GROUP_SIZE
     async def _sample_group(_prompt_text):
         _messages = [{"role": "user", "content": _prompt_text}]
-        _model_input = renderer.build_generation_prompt(_messages)
+        _spans, _parser = renderer.render_for_completion(tinker_messages_to_message_list(_messages))
+        _model_input = tml_tinker.token_spans_to_tinker_model_input(_spans)
         _result = await sampling_client.sample(
             prompt=_model_input, num_samples=_GROUP_SIZE, sampling_params=params
         )
-        return _prompt_text, _result
+        return _prompt_text, _parser, _result
 
     _results = await asyncio.gather(*[_sample_group(p) for p in prompts])
     total_completions = 0
-    for _prompt_text, _result in _results:
+    for _prompt_text, _parser, _result in _results:
         completions = []
         for _seq in _result.sequences:
             # Collect all results
-            _response_msg, _ = renderer.parse_response(_seq.tokens)
+            try:
+                _response_msg = parse_reply(_parser, _seq.tokens)
+            except ValueError:
+                _response_msg = decoded_reply(renderer, _seq.tokens)
             completions.append(get_text_content(_response_msg))
         total_completions += len(completions)
         print(f"Q: {_prompt_text}")

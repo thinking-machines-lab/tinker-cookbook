@@ -220,6 +220,22 @@ class TestMakeDeprecatedModuleGetattr:
         assert "mymod.OldPath" in str(w[0].message)
         assert "os.path.join" in str(w[0].message)
 
+    def test_guidance_replaces_the_target_in_the_warning(self):
+        getattr_fn = make_deprecated_module_getattr(
+            "mymod",
+            {"OldPath": ("os.path.join", "99.0.0", "Use pathlib instead.")},
+        )
+
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter("always")
+            result = getattr_fn("OldPath")
+
+        import os.path
+
+        assert result is os.path.join
+        assert "Use pathlib instead." in str(w[0].message)
+        assert "os.path.join" not in str(w[0].message)
+
     def test_bad_path_raises(self):
         getattr_fn = make_deprecated_module_getattr(
             "mymod",

@@ -9,12 +9,15 @@ import numpy as np
 import tinker
 from PIL import Image
 from tinker import types
+from tml_renderers import tinker as tml_tinker
+from tml_renderers.renderer import Parser, Renderer
 
-from tinker_cookbook import checkpoint_utils, model_info, renderers
+from tinker_cookbook import checkpoint_utils
 from tinker_cookbook.eval.evaluators import EvaluatorBuilder, SamplingClientEvaluator
-from tinker_cookbook.image_processing_utils import get_image_processor, resize_image
-from tinker_cookbook.renderers import ImagePart, Message, TextPart, get_text_content
-from tinker_cookbook.tokenizer_utils import get_tokenizer
+from tinker_cookbook.image_processing_utils import resize_image
+from tinker_cookbook.messages import ImagePart, Message, TextPart, get_text_content
+from tinker_cookbook.parsing import decoded_reply, finished_parts, parse_reply
+from tinker_cookbook.third_party.tml_renderers_compat import tinker_messages_to_message_list
 from tinker_cookbook.utils.git_rev import recipe_user_metadata
 from tinker_cookbook.utils.misc_utils import timed
 
@@ -34,8 +37,7 @@ class ClassifierEvaluatorConfig:
     image_column_name: str = "image"
     label_column_name: str = "label"
 
-    model_name_for_tokenizer: str
-    renderer_name: str
+    renderer: Renderer
 
     temperature: float = 0.0
     max_tokens: int = 128
@@ -56,6 +58,9 @@ class ClassifierOutput(TypedDict):
     predicted_class_name: str
 
 
+_PREFILL = "The subject in this photo is:"
+
+
 class ClassifierEvaluator(SamplingClientEvaluator):
     """
     Evaluator that runs image classification evaluation.
@@ -73,12 +78,8 @@ class ClassifierEvaluator(SamplingClientEvaluator):
 
         self.config = config
 
-        tokenizer = get_tokenizer(self.config.model_name_for_tokenizer)
-        image_processor = get_image_processor(self.config.model_name_for_tokenizer)
-
-        self.renderer = renderers.get_renderer(
-            name=self.config.renderer_name, tokenizer=tokenizer, image_processor=image_processor
-        )
+        self.renderer = self.config.renderer
+        self.prefill_tokens = self.renderer.tokenizer.encode_ordinary(_PREFILL)
 
         dataset = datasets.load_dataset(self.config.dataset)
         dataset = cast(datasets.DatasetDict, dataset)
@@ -97,7 +98,7 @@ class ClassifierEvaluator(SamplingClientEvaluator):
     def build_generation_prompt(
         self,
         example: dict[str, Any],
-    ) -> tinker.ModelInput:
+    ) -> tuple[tinker.ModelInput, Parser]:
         """
         Generate an input to prompt the model.
         """
@@ -126,14 +127,17 @@ class ClassifierEvaluator(SamplingClientEvaluator):
             Message(role="user", content=content_parts),
         ]
 
-        # TODO: refactor this in the future, we should not do build_generation_prompt, prefill etc.
-        return self.renderer.build_generation_prompt(
-            messages=messages, role="assistant", prefill="The subject in this photo is:"
+        spans, parser = self.renderer.render_for_completion(
+            tinker_messages_to_message_list(messages)
         )
+        model_input = tml_tinker.token_spans_to_tinker_model_input(spans)
+        prefill = types.EncodedTextChunk(tokens=self.prefill_tokens)
+        return tinker.ModelInput(chunks=[*model_input.chunks, prefill]), parser
 
     async def generate_output(
         self,
         model_input: tinker.ModelInput,
+        parser: Parser,
         sampling_client: tinker.SamplingClient,
         sampling_params: types.SamplingParams,
     ) -> ClassifierOutput:
@@ -146,7 +150,14 @@ class ClassifierEvaluator(SamplingClientEvaluator):
             prompt=model_input, num_samples=1, sampling_params=sampling_params
         )
         tokens: list[int] = r.sequences[0].tokens
-        response = self.renderer.parse_response(tokens)[0]
+        # The reply continues the prefill, so the parser reads both.
+        reply = self.prefill_tokens + tokens
+        try:
+            response = parse_reply(parser, reply)
+        except ValueError as e:
+            response = finished_parts(self.renderer, reply, e) or decoded_reply(
+                self.renderer, reply
+            )
 
         predicted_class_name = get_text_content(response).split(":")[-1].strip().lower()
 
@@ -182,7 +193,7 @@ class ClassifierEvaluator(SamplingClientEvaluator):
             temperature=self.config.temperature,
             top_p=self.config.top_p,
             top_k=self.config.top_k,
-            stop=self.renderer.get_stop_sequences(),
+            stop=self.renderer.stop(),
         )
 
         num_examples = min(
@@ -194,8 +205,9 @@ class ClassifierEvaluator(SamplingClientEvaluator):
 
         async def bounded_generate_output(example: dict[str, Any]) -> ClassifierOutput:
             async with semaphore:
+                model_input, parser = self.build_generation_prompt(example)
                 return await self.generate_output(
-                    self.build_generation_prompt(example), sampling_client, sampling_params
+                    model_input, parser, sampling_client, sampling_params
                 )
 
         # Sample from the model in parallel
@@ -241,8 +253,7 @@ class Caltech101EvaluatorBuilder:
     Configuration for classifier evaluation.
     """
 
-    model_name_for_tokenizer: str
-    renderer_name: str
+    renderer: Renderer
 
     temperature: float = 0.0
     max_tokens: int = 128
@@ -258,8 +269,7 @@ class Caltech101EvaluatorBuilder:
         config = ClassifierEvaluatorConfig(
             dataset="dpdl-benchmark/caltech101",
             dataset_split="test",
-            renderer_name=self.renderer_name,
-            model_name_for_tokenizer=self.model_name_for_tokenizer,
+            renderer=self.renderer,
             temperature=self.temperature,
             max_tokens=self.max_tokens,
             top_p=self.top_p,
@@ -280,8 +290,7 @@ class Flowers102EvaluatorBuilder:
     Configuration for classifier evaluation.
     """
 
-    model_name_for_tokenizer: str
-    renderer_name: str
+    renderer: Renderer
 
     temperature: float = 0.0
     max_tokens: int = 128
@@ -297,8 +306,7 @@ class Flowers102EvaluatorBuilder:
         config = ClassifierEvaluatorConfig(
             dataset="dpdl-benchmark/oxford_flowers102",
             dataset_split="test",
-            renderer_name=self.renderer_name,
-            model_name_for_tokenizer=self.model_name_for_tokenizer,
+            renderer=self.renderer,
             temperature=self.temperature,
             max_tokens=self.max_tokens,
             top_p=self.top_p,
@@ -319,8 +327,7 @@ class OxfordPetsEvaluatorBuilder:
     Configuration for classifier evaluation.
     """
 
-    model_name_for_tokenizer: str
-    renderer_name: str
+    renderer: Renderer
 
     temperature: float = 0.0
     max_tokens: int = 128
@@ -336,8 +343,7 @@ class OxfordPetsEvaluatorBuilder:
         config = ClassifierEvaluatorConfig(
             dataset="dpdl-benchmark/oxford_iiit_pet",
             dataset_split="test",
-            renderer_name=self.renderer_name,
-            model_name_for_tokenizer=self.model_name_for_tokenizer,
+            renderer=self.renderer,
             temperature=self.temperature,
             max_tokens=self.max_tokens,
             top_p=self.top_p,
@@ -358,8 +364,7 @@ class StanfordCarsEvaluatorBuilder:
     Configuration for classifier evaluation.
     """
 
-    model_name_for_tokenizer: str
-    renderer_name: str
+    renderer: Renderer
 
     temperature: float = 0.0
     max_tokens: int = 128
@@ -375,8 +380,7 @@ class StanfordCarsEvaluatorBuilder:
         config = ClassifierEvaluatorConfig(
             dataset="tanganke/stanford_cars",
             dataset_split="test",
-            renderer_name=self.renderer_name,
-            model_name_for_tokenizer=self.model_name_for_tokenizer,
+            renderer=self.renderer,
             temperature=self.temperature,
             max_tokens=self.max_tokens,
             top_p=self.top_p,
@@ -401,8 +405,7 @@ EVALUATORS = {
 
 def get_evaluator_builder(
     dataset: str,
-    model_name_for_tokenizer: str,
-    renderer_name: str,
+    renderer: Renderer,
     temperature: float = 0.0,
     max_tokens: int = 128,
     top_p: float = 1.0,
@@ -416,8 +419,7 @@ def get_evaluator_builder(
     """
 
     return EVALUATORS[dataset](
-        model_name_for_tokenizer=model_name_for_tokenizer,
-        renderer_name=renderer_name,
+        renderer=renderer,
         temperature=temperature,
         max_tokens=max_tokens,
         top_p=top_p,
@@ -437,7 +439,7 @@ class EvalConfig:
     dataset: str
     model_path: str
 
-    renderer_name: str | None = None
+    renderer: Renderer | None = None
     model_name: str | None = None
 
     # Infrastructure parameters
@@ -474,18 +476,18 @@ def run_eval(eval_config: EvalConfig):
             f"Model name {eval_config.model_name} does not match training run base model {training_run.base_model}"
         )
     model_name = eval_config.model_name or training_run.base_model
-    renderer_name = eval_config.renderer_name or checkpoint_utils.get_renderer_name_from_checkpoint(
-        service_client, eval_config.model_path
+    renderer = checkpoint_utils.resolve_renderer(
+        model_name=model_name,
+        renderer=eval_config.renderer,
+        load_checkpoint_path=eval_config.model_path,
+        base_url=eval_config.base_url,
     )
-    if renderer_name is None:
-        renderer_name = model_info.get_recommended_renderer_name(model_name)
     logger.info(f"Using model: {model_name}")
-    logger.info(f"Using renderer: {renderer_name}")
+    logger.info(f"Using renderer: {renderer!r}")
 
     evaluator_builder = get_evaluator_builder(
         dataset=eval_config.dataset,
-        model_name_for_tokenizer=model_name,
-        renderer_name=renderer_name,
+        renderer=renderer,
         temperature=eval_config.temperature,
         max_tokens=eval_config.max_tokens,
         top_p=eval_config.top_p,

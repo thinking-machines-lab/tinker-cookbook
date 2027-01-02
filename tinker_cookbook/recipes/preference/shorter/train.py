@@ -2,8 +2,11 @@ import asyncio
 from datetime import datetime
 
 import chz
+from tml_renderers import renderers
+from tml_renderers.renderer import Renderer
 
-from tinker_cookbook import cli_utils, model_info
+from tinker_cookbook import cli_utils
+from tinker_cookbook.model_info import get_default_renderer
 from tinker_cookbook.recipes.preference.shorter.env import (
     ShorterComparisonBuilder,
     ShorterPreferenceModelBuilder,
@@ -15,7 +18,7 @@ from tinker_cookbook.rl.preference_envs import PairwisePreferenceRLDatasetBuilde
 @chz.chz
 class CLIConfig:
     model_name: str = "Qwen/Qwen3.5-4B"
-    renderer_name: str | None = "qwen3_5_disable_thinking"
+    renderer: Renderer | None = renderers.Qwen35.disable_thinking()
 
     # Training parameters
     batch_size: int = 32
@@ -39,7 +42,7 @@ class CLIConfig:
 
 def cli_main(cli_config: CLIConfig):
     model_name = cli_config.model_name
-    renderer_name = cli_config.renderer_name or model_info.get_recommended_renderer_name(model_name)
+    renderer = cli_config.renderer or get_default_renderer(model_name)
 
     date_and_time = datetime.now().strftime("%Y-%m-%d-%H-%M")
     model_tag = model_name.replace("/", "-")
@@ -52,8 +55,7 @@ def cli_main(cli_config: CLIConfig):
     dataset_builder = PairwisePreferenceRLDatasetBuilder(
         comparison_builder=comparison_builder,
         batch_size=cli_config.batch_size,
-        policy_renderer_name=renderer_name,
-        policy_model_name=model_name,
+        policy_renderer=renderer,
         group_size=cli_config.group_size,
         preference_model_builder=ShorterPreferenceModelBuilder(),
     )
@@ -61,7 +63,6 @@ def cli_main(cli_config: CLIConfig):
     config = train.Config(
         model_name=model_name,
         recipe_name="recipe_preference_shorter",
-        renderer_name=renderer_name,
         log_path=log_path,
         dataset_builder=dataset_builder,
         learning_rate=cli_config.learning_rate,

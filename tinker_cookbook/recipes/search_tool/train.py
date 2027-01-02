@@ -4,8 +4,11 @@ import asyncio
 from datetime import datetime
 
 import chz
+from tml_renderers import renderers
+from tml_renderers.renderer import Renderer
 
-from tinker_cookbook import cli_utils, model_info
+from tinker_cookbook import cli_utils
+from tinker_cookbook.model_info import get_default_renderer
 from tinker_cookbook.recipes.search_tool.search_env import SearchR1DatasetBuilder
 from tinker_cookbook.recipes.search_tool.tools import (
     EmbeddingConfig,
@@ -19,7 +22,7 @@ class CLIConfig:
     # Model parameters
     model_name: str = "Qwen/Qwen3.5-4B"
     lora_rank: int = 32
-    renderer_name: str | None = "qwen3_5_disable_thinking"
+    renderer: Renderer | None = renderers.Qwen35.disable_thinking()
 
     # Training parameters
     learning_rate: float = 4e-5
@@ -69,16 +72,12 @@ async def cli_main(cli_config: CLIConfig) -> None:
         ),
     )
 
-    # Get renderer name
-    renderer_name = cli_config.renderer_name or model_info.get_recommended_renderer_name(
-        cli_config.model_name
-    )
+    renderer = cli_config.renderer or get_default_renderer(cli_config.model_name)
 
     builder = SearchR1DatasetBuilder(
         batch_size=cli_config.batch_size,
         group_size=cli_config.group_size,
-        renderer_name=renderer_name,
-        model_name_for_tokenizer=cli_config.model_name,
+        renderer=renderer,
         chroma_host=cli_config.chroma_host,
         chroma_port=cli_config.chroma_port,
         chroma_collection_name=cli_config.chroma_collection_name,
@@ -127,7 +126,6 @@ async def cli_main(cli_config: CLIConfig) -> None:
     config = train.Config(
         model_name=cli_config.model_name,
         recipe_name="recipe_search_tool",
-        renderer_name=renderer_name,
         log_path=log_path,
         dataset_builder=builder,
         learning_rate=cli_config.learning_rate,

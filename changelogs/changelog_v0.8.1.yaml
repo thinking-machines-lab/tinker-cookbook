@@ -1,0 +1,36 @@
+New:
+  - >-
+    Use `Qwen/Qwen4-35B-A3B` through
+    [`get_tokenizer()`](https://tinker-docs.thinkingmachines.ai/cookbook/api-reference/tokenizer_utils/get_tokenizer/)
+    and [`get_renderer()`](https://tinker-docs.thinkingmachines.ai/cookbook/api-reference/renderers/get_renderer/).
+    The renderers are `qwen4_high_reasoning` (the default), `qwen4_xhigh_reasoning`,
+    `qwen4_low_reasoning`, `qwen4_disable_thinking`, and `qwen4_strip_thinking_history`.
+    `get_lr()` returns a calibrated learning rate for it.
+  - >-
+    Set `harbor_server_url` on the `harbor_rl` recipe to run rollouts on a Harbor server
+    (`harbor serve`) instead of creating sandboxes from the training loop. Install the `harbor`
+    extra (Python 3.12 or later). `harbor_agent` selects the agent (default `pi`) and
+    `harbor_environment` selects the sandbox environment (default `modal`). See the
+    [`harbor_rl` recipe](https://github.com/thinking-machines-lab/tinker-cookbook/tree/main/tinker_cookbook/recipes/harbor_rl).
+  - >-
+    Pass `num_eval_tasks` to `harbor_rl.scripts.train_terminal_bench`, or `eval_tasks` to
+    `harbor_rl.train.cli_main()`, to hold out Harbor tasks and evaluate on them every `eval_every`
+    steps. `num_eval_tasks` holds out the same tasks on every run.
+Changes:
+  - >-
+    The `harbor_rl` recipe and the Harbor distillation recipe train on the tasks in a random order
+    set by `seed` (default `0`). Before, they trained in alphabetical order of task name.
+  - >-
+    The `harbor_rl` recipe evaluates only on held-out tasks. Before, it rolled out every training
+    task again every `eval_every` steps and logged the result under the `test/` metrics. Runs
+    without held-out tasks now log no `test/` metrics.
+Fixed: []
+Deprecations: []
+Breaking changes:
+  - >-
+    The deprecated checkpoint-copy script, `python -m tinker_cookbook.scripts.copy_checkpoint`, is
+    removed. Use `ServiceClient.copy_weights()` instead.
+Dependencies:
+  - >-
+    `tml-renderers` `>=0.4.2` → `>=0.5.1`.
+  - Adds the `harbor` extra with `harbor` `>=0.26.0` (Python 3.12 or later).

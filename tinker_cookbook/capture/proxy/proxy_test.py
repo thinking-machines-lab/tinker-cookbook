@@ -13,20 +13,25 @@ import json
 import time
 from collections.abc import Sequence
 from concurrent.futures import Future
-from typing import Any
+from typing import Any, cast
 
 import pytest
 import pytest_asyncio
 import tinker
 from aiohttp.test_utils import TestClient, TestServer
 from tinker.lib.public_interfaces.api_future import AwaitableConcurrentFuture
+from tml_renderers import renderers
+from tml_renderers.renderer import Renderer
 
 from tinker_cookbook.capture import instrument as instrument_mod
 from tinker_cookbook.capture.exporter import CaptureExporter, CaptureRecord
 from tinker_cookbook.capture.instrument import _make_sample_wrapper
+from tinker_cookbook.capture.proxy import app as app_mod
 from tinker_cookbook.capture.proxy.address import parse_address
 from tinker_cookbook.capture.proxy.app import ProxyDeps, make_app
-from tinker_cookbook.renderers import Message, ParseTermination
+from tinker_cookbook.messages import Message
+from tinker_cookbook.parsing import ParseTermination
+from tinker_cookbook.testing_utils import patch_fake_parsing
 
 CANNED_TOKENS = [5, 6, 7]
 
@@ -63,17 +68,15 @@ class FakeSamplingClient:
 
 
 class FakeRenderer:
-    """Renderer-protocol fake: token count derives from message text lengths."""
+    """Renderer fake: token count derives from message text lengths. It has no tool
+    declarations, like a template without them (DeepSeek-V3.1)."""
 
-    def create_conversation_prefix_with_tools(
-        self, tools: list[Any], system_prompt: str = ""
-    ) -> list[Message]:
-        raise NotImplementedError  # like the Renderer base: no tool support
-
-    def get_stop_sequences(self) -> list[str]:
+    def stop(self) -> list[str]:
         return ["<END>"]
 
     def build_generation_prompt(self, messages: list[Message]) -> tinker.ModelInput:
+        if any(m["role"] == "tool_declare" for m in messages):
+            raise ValueError("unsupported content type: ToolDeclareJson")
         tokens = [len(str(m["content"])) for m in messages]
         return tinker.ModelInput.from_ints(tokens)
 
@@ -99,6 +102,17 @@ def _wait_records(sink: ImmediateSink, n: int, timeout: float = 5.0) -> None:
     raise AssertionError(f"expected {n} records, got {len(sink.records)}")
 
 
+@pytest.fixture(autouse=True)
+def fake_parsers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Route the app's tml-renderers helpers to the fakes' methods; the fake is its own parser."""
+    monkeypatch.setattr(
+        app_mod,
+        "_render_prompt",
+        lambda renderer, messages: (renderer.build_generation_prompt(messages), renderer),
+    )
+    patch_fake_parsing(monkeypatch, app_mod)
+
+
 @pytest.fixture
 def sink() -> ImmediateSink:
     return ImmediateSink()
@@ -116,7 +130,9 @@ async def client(sink: ImmediateSink):  # type: ignore[no-untyped-def]
         FakeSamplingClient.sample
     ).__get__(sampling_client)
     deps = ProxyDeps(
-        renderer=FakeRenderer(), sampling_client=sampling_client, model_label="fake-model"
+        renderer=cast(Renderer, FakeRenderer()),
+        sampling_client=sampling_client,
+        model_label="fake-model",
     )
     test_client = TestClient(TestServer(make_app(deps)))
     await test_client.start_server()
@@ -398,14 +414,16 @@ async def test_healthz(client: TestClient) -> None:
 class TokenStopRenderer(FakeRenderer):
     """Renderer whose stop conditions are token IDs (Qwen3/Llama3 style)."""
 
-    def get_stop_sequences(self) -> list[int]:  # type: ignore[override]
+    def stop(self) -> list[int]:  # type: ignore[override]
         return [151645]
 
 
 @pytest_asyncio.fixture
 async def token_stop_client():  # type: ignore[no-untyped-def]
     deps = ProxyDeps(
-        renderer=TokenStopRenderer(), sampling_client=FakeSamplingClient(), model_label="tok-model"
+        renderer=cast(Renderer, TokenStopRenderer()),
+        sampling_client=FakeSamplingClient(),
+        model_label="tok-model",
     )
     test_client = TestClient(TestServer(make_app(deps)))
     await test_client.start_server()
@@ -490,7 +508,7 @@ class ClientStopRenderer(FakeRenderer):
 @pytest_asyncio.fixture
 async def client_stop_client():  # type: ignore[no-untyped-def]
     deps = ProxyDeps(
-        renderer=ClientStopRenderer(),
+        renderer=cast(Renderer, ClientStopRenderer()),
         sampling_client=FakeSamplingClient(),
         model_label="stop-model",
     )
@@ -678,10 +696,24 @@ def test_validate_bind() -> None:
             validate_bind(host, "")
 
 
+def test_parse_renderer_reads_the_recipe_syntax() -> None:
+    from tinker_cookbook.capture.proxy.serve import parse_renderer
+
+    assert (
+        parse_renderer(["tml_renderers.renderers:Qwen35.disable_thinking"])
+        == renderers.Qwen35.disable_thinking()
+    )
+    assert parse_renderer(["tml_renderers.renderers:Inkling2", "effort=0.5"]) == (
+        renderers.Inkling2(effort=0.5)
+    )
+
+
 @pytest_asyncio.fixture
 async def authed_client():  # type: ignore[no-untyped-def]
     deps = ProxyDeps(
-        renderer=FakeRenderer(), sampling_client=FakeSamplingClient(), model_label="auth-model"
+        renderer=cast(Renderer, FakeRenderer()),
+        sampling_client=FakeSamplingClient(),
+        model_label="auth-model",
     )
     test_client = TestClient(TestServer(make_app(deps, auth_token="s3cret")))
     await test_client.start_server()
@@ -747,7 +779,11 @@ def test_validate_bind_normalizes_empty_token() -> None:
 async def test_empty_auth_token_installs_no_auth() -> None:
     """make_app with an empty token must NOT install auth middleware that
     would 401 every request on a tokenless loopback deployment."""
-    deps = ProxyDeps(renderer=FakeRenderer(), sampling_client=FakeSamplingClient(), model_label="m")
+    deps = ProxyDeps(
+        renderer=cast(Renderer, FakeRenderer()),
+        sampling_client=FakeSamplingClient(),
+        model_label="m",
+    )
     test_client = TestClient(TestServer(make_app(deps, auth_token="")))
     await test_client.start_server()
     try:
@@ -767,10 +803,10 @@ async def test_renderer_string_stop_excluded_not_misattributed() -> None:
     is ambiguous, so the response must report end_turn, never infer a client
     stop from parse cleanliness alone."""
     deps = ProxyDeps(
-        # ClientStopRenderer inherits get_stop_sequences() == ["<END>"]
+        # ClientStopRenderer inherits stop() == ["<END>"]
         # (renderer string stops present) and parses MALFORMED with text
         # that contains none of the client stops below.
-        renderer=ClientStopRenderer(),
+        renderer=cast(Renderer, ClientStopRenderer()),
         sampling_client=FakeSamplingClient(),
         model_label="ambiguous-stop-model",
     )
@@ -797,7 +833,7 @@ async def test_renderer_string_stop_excluded_not_misattributed() -> None:
 class NoStopRenderer(ClientStopRenderer):
     """MALFORMED parse, and the renderer contributes NO stop strings."""
 
-    def get_stop_sequences(self) -> list[str]:
+    def stop(self) -> list[str]:
         return []
 
 
@@ -806,7 +842,9 @@ async def test_client_stop_attributed_when_only_client_stops_submitted() -> None
     """With no renderer stops in play, a non-clean parse on stop can only be
     a client stop: named for a single candidate, null for several."""
     deps = ProxyDeps(
-        renderer=NoStopRenderer(), sampling_client=FakeSamplingClient(), model_label="m"
+        renderer=cast(Renderer, NoStopRenderer()),
+        sampling_client=FakeSamplingClient(),
+        model_label="m",
     )
     solo_client = TestClient(TestServer(make_app(deps)))
     await solo_client.start_server()
@@ -846,19 +884,18 @@ class FakeToolRenderer(FakeRenderer):
         self.prefix_calls: list[tuple[list[Any], str]] = []
         self.last_messages: list[Message] | None = None
 
-    def create_conversation_prefix_with_tools(
-        self, tools: list[Any], system_prompt: str = ""
-    ) -> list[Message]:
-        self.prefix_calls.append((tools, system_prompt))
-        names = ",".join(t["name"] for t in tools)
-        return [Message(role="system", content=f"TOOLS:{names};SYS:{system_prompt}")]
-
     def build_generation_prompt(self, messages: list[Message]) -> tinker.ModelInput:
         self.last_messages = messages
-        return super().build_generation_prompt(messages)
+        # The proxy renders the tools prefix alone before the full conversation.
+        prefix_only = all(m["role"] in ("tool_declare", "system") for m in messages)
+        if messages and messages[0]["role"] == "tool_declare" and prefix_only:
+            tools = [t["function"] for t in json.loads(str(messages[0]["content"]))]
+            has_system = len(messages) > 1 and messages[1]["role"] == "system"
+            self.prefix_calls.append((tools, str(messages[1]["content"]) if has_system else ""))
+        return tinker.ModelInput.from_ints([len(str(m["content"])) for m in messages])
 
     def parse_response(self, response: list[int]) -> tuple[Message, ParseTermination]:
-        from tinker_cookbook.renderers import ToolCall
+        from tinker_cookbook.messages import ToolCall
 
         message = Message(role="assistant", content="let me check")
         message["tool_calls"] = [
@@ -874,7 +911,9 @@ class FakeToolRenderer(FakeRenderer):
 async def tool_client():  # type: ignore[no-untyped-def]
     renderer = FakeToolRenderer()
     deps = ProxyDeps(
-        renderer=renderer, sampling_client=FakeSamplingClient(), model_label="tool-model"
+        renderer=cast(Renderer, renderer),
+        sampling_client=FakeSamplingClient(),
+        model_label="tool-model",
     )
     test_client = TestClient(TestServer(make_app(deps)))
     await test_client.start_server()
@@ -934,7 +973,8 @@ async def test_anthropic_tool_flow_end_to_end(tool_client: TestClient) -> None:
     assert system_prompt == "be safe"
     rendered = renderer.last_messages
     assert rendered is not None
-    assert rendered[0]["content"] == "TOOLS:bash;SYS:be safe"  # tools prefix first
+    assert rendered[0]["role"] == "tool_declare"  # tools prefix first
+    assert rendered[1] == {"role": "system", "content": "be safe"}
     tool_message = next(m for m in rendered if m["role"] == "tool")
     assert tool_message["content"] == "/work"
     assert tool_message.get("tool_call_id") == "toolu_00"
@@ -1278,7 +1318,9 @@ class FailingSamplingClient:
 
 async def _failing_client(error: Exception) -> TestClient:
     deps = ProxyDeps(
-        renderer=FakeRenderer(), sampling_client=FailingSamplingClient(error), model_label="fake"
+        renderer=cast(Renderer, FakeRenderer()),
+        sampling_client=FailingSamplingClient(error),
+        model_label="fake",
     )
     test_client = TestClient(TestServer(make_app(deps)))
     await test_client.start_server()

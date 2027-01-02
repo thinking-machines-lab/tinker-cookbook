@@ -14,10 +14,13 @@ from typing import Protocol
 
 import tinker
 import torch
+from tml_renderers import renderers
+from tml_renderers.renderer import Renderer
 
 from tinker_cookbook.exceptions import ConfigurationError, DataValidationError, RendererError
-from tinker_cookbook.renderers import Message, Renderer
-from tinker_cookbook.renderers.tml_v0 import TmlV0Renderer
+from tinker_cookbook.messages import Message, TrainOnWhat
+from tinker_cookbook.model_info import get_default_renderer
+from tinker_cookbook.supervised.data import build_supervised_examples
 
 
 async def sample_decision(
@@ -30,20 +33,27 @@ async def sample_decision(
     """
     labels = rendering.labels
     # Row i of target_prompt_logprobs scores prompt position i + 1.
-    target_ids = torch.full((len(rendering.tokens) - 1, len(labels)), -1, dtype=torch.int64)
-    target_ids[rendering.choice_pos - 1] = torch.tensor(
-        [rendering.label_tokens[label] for label in labels], dtype=torch.int64
+    num_labels = len(labels)
+    row_offsets = [0] * rendering.choice_pos
+    row_offsets.extend([num_labels] * (len(rendering.tokens) - rendering.choice_pos))
+    target_ids = tinker.TensorData(
+        data=[rendering.label_tokens[label] for label in labels],
+        dtype="int64",
+        shape=[len(rendering.tokens) - 1, num_labels],
+        sparse_crow_indices=row_offsets,
+        sparse_col_indices=list(range(num_labels)),
     )
     response = await sampling_client.sample(
         prompt=tinker.ModelInput.from_ints(rendering.tokens),
         num_samples=1,
         sampling_params=tinker.SamplingParams(max_tokens=1),
-        target_prompt_logprobs=tinker.TensorData.from_torch_sparse(target_ids, pad_value=-1),
+        target_prompt_logprobs=target_ids,
     )
     if response.target_prompt_logprobs is None:
         raise RuntimeError("The sampling response did not include target_prompt_logprobs.")
-    logprobs = response.target_prompt_logprobs.to_torch()[rendering.choice_pos - 1]
-    probabilities = torch.softmax(logprobs.float(), dim=0).tolist()
+    # The response preserves the request's CSR layout, so its values are in label order.
+    logprobs = torch.tensor(response.target_prompt_logprobs.data, dtype=torch.float32)
+    probabilities = torch.softmax(logprobs, dim=0).tolist()
     return dict(zip(labels, probabilities, strict=True))
 
 
@@ -101,25 +111,29 @@ Choices (your answer must be exactly one of these):
 {choices}"""
 
 
+def decision_chat_renderer(model_name: str) -> Renderer:
+    """The default chat renderer for decisions on ``model_name``; Inkling renders at zero thinking
+    effort.
+
+    The decision model never reasons: the code writes the reply and only scores it.
+    """
+    renderer = get_default_renderer(model_name)
+    if isinstance(renderer, renderers.Inkling | renderers.Inkling2):
+        return type(renderer)(effort=0.0)
+    return renderer
+
+
 class DecisionRenderer:
     """Render a :class:`Decision` into the tokens that :func:`sample_decision` scores.
 
-    Pass the model's cookbook renderer (``model_info.get_recommended_renderer_name``) and,
-    optionally, a :class:`ChoiceRenderer` deciding how answers are written; the default writes
-    ``choice#A``, ``choice#B``, .... ``effort`` is the thinking effort for Inkling's ``tml_v0``
-    renderer only.
+    Pass the model's chat renderer (:func:`decision_chat_renderer`) and, optionally, a
+    :class:`ChoiceRenderer` deciding how answers are written; the default writes
+    ``choice#A``, ``choice#B``, ....
     """
 
-    def __init__(
-        self,
-        renderer: Renderer,
-        choice_renderer: ChoiceRenderer | None = None,
-        *,
-        effort: float = 0.0,
-    ):
+    def __init__(self, renderer: Renderer, choice_renderer: ChoiceRenderer | None = None):
         self.renderer = renderer
         self.tokenizer = renderer.tokenizer
-        self.effort = effort
         self.choice_renderer: ChoiceRenderer = (
             choice_renderer if choice_renderer is not None else PrefixedChoiceRenderer(renderer)
         )
@@ -190,13 +204,9 @@ class DecisionRenderer:
         ]
 
     def _render_conversation(self, messages: Sequence[Message]) -> list[int]:
-        conversation = list(messages)
-        if isinstance(self.renderer, TmlV0Renderer):
-            model_input, _ = self.renderer.build_supervised_example(
-                conversation, effort=self.effort
-            )
-        else:
-            model_input, _ = self.renderer.build_supervised_example(conversation)
+        [(model_input, _)] = build_supervised_examples(
+            list(messages), self.renderer, TrainOnWhat.LAST_ASSISTANT_MESSAGE
+        )
         return model_input.to_ints()
 
 
@@ -235,10 +245,8 @@ class PrefixedChoiceRenderer(ChoiceRenderer):
     def __init__(self, renderer: Renderer, prefix: str = "choice#", placeholder: str = "?"):
         self.tokenizer = renderer.tokenizer
         self.prefix = prefix
-        self.prefix_tokens: list[int] = self.tokenizer.encode(prefix, add_special_tokens=False)
-        self.answer_tokens: list[int] = self.tokenizer.encode(
-            prefix + placeholder, add_special_tokens=False
-        )
+        self.prefix_tokens: list[int] = self.tokenizer.encode_ordinary(prefix)
+        self.answer_tokens: list[int] = self.tokenizer.encode_ordinary(prefix + placeholder)
         n = len(self.prefix_tokens)
         if self.answer_tokens[:n] != self.prefix_tokens or len(self.answer_tokens) != n + 1:
             raise ConfigurationError(
@@ -256,7 +264,7 @@ class PrefixedChoiceRenderer(ChoiceRenderer):
         label_tokens: dict[str, int] = {}
         problems: list[str] = []
         for label, choice_id in zip(labels, self.IDS, strict=False):
-            tokens = self.tokenizer.encode(self.prefix + choice_id, add_special_tokens=False)
+            tokens = self.tokenizer.encode_ordinary(self.prefix + choice_id)
             if tokens[:n] == self.prefix_tokens and len(tokens) == n + 1:
                 label_tokens[label] = tokens[n]
             else:

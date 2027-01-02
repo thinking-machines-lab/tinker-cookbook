@@ -43,7 +43,6 @@ def _config(eval_every: int, tmp_path) -> train.Config:
             num_groups_to_log=0,
             max_tokens=8,
             temperature=1.0,
-            effective_termination=lambda: None,
             records_stability_info=lambda: False,
             remove_constant_reward_groups=False,
             span_chart_every=0,

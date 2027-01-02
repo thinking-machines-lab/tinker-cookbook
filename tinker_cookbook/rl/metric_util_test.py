@@ -61,7 +61,7 @@ def _make_evaluator(name: str, builders: list[EnvGroupBuilder]) -> RLTestSetEval
     """Create a minimal RLTestSetEvaluator without requiring a full dataset."""
     evaluator = object.__new__(RLTestSetEvaluator)
     evaluator.name = name
-    evaluator.env_group_builders_P = builders
+    evaluator.rollout_loops_P = builders
     evaluator.last_result = None
     return evaluator
 

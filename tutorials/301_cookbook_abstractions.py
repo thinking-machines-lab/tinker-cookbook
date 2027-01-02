@@ -35,10 +35,11 @@ def _():
     from functools import partial
 
     import tinker
+    from tml_renderers.renderer import Renderer
 
-    from tinker_cookbook import renderers
     from tinker_cookbook.completers import TinkerTokenCompleter
     from tinker_cookbook.hyperparam_utils import get_lr
+    from tinker_cookbook.model_info import get_default_renderer
     from tinker_cookbook.rl.data_processing import (
         assemble_training_data,
         compute_advantages,
@@ -53,6 +54,7 @@ def _():
         EnvGroupBuilder,
         ProblemGroupBuilder,
         RLDataset,
+        Renderer,
         Sequence,
         TinkerTokenCompleter,
         TrajectoryGroup,
@@ -60,10 +62,10 @@ def _():
         compute_advantages,
         do_group_rollout,
         get_lr,
+        get_default_renderer,
         get_tokenizer,
         partial,
         remove_constant_reward_groups,
-        renderers,
         tinker,
     )
 
@@ -120,14 +122,13 @@ def _(mo):
 
 
 @app.cell
-async def _(get_tokenizer, renderers):
+async def _(get_default_renderer, get_tokenizer):
     from tinker_cookbook.recipes.math_rl.math_env import MathEnv
 
     MODEL_NAME = "Qwen/Qwen3.5-4B"
-    RENDERER_NAME = "qwen3_5"
 
     tokenizer = get_tokenizer(MODEL_NAME)
-    renderer = renderers.get_renderer(RENDERER_NAME, tokenizer=tokenizer)
+    renderer = get_default_renderer(MODEL_NAME)
 
     # Create a single MathEnv instance
     env = MathEnv(
@@ -146,13 +147,9 @@ async def _(get_tokenizer, renderers):
 
 @app.cell
 async def _(env, tokenizer):
-    # Simulate calling step() with a correct answer (as token IDs)
-    # In real training the action is the model's sampled tokens, which end with
-    # the renderer's stop token. This hand-encoded string omits it, so the
-    # response grades as not well-formed -> format reward 0, i.e., reward 0.9
-    # (correct answer) rather than the full 1.0. A real rollout would include
-    # the stop token and score 1.0.
-    fake_response = "The answer is \\boxed{5}"
+    # Simulate calling step() with a correct answer (as token IDs). Like a sampled
+    # reply, it closes the thinking block and ends with the end token.
+    fake_response = "</think>\n\nThe answer is \\boxed{5}<|im_end|>"
     fake_action = tokenizer.encode(fake_response)
 
     step_result = await env.step(fake_action)
@@ -362,10 +359,10 @@ def _(
     MathEnv,
     ProblemGroupBuilder,
     RLDataset,
+    Renderer,
     Sequence,
     partial,
     renderer,
-    renderers,
 ):
     # Define a simple RLDataset for GSM8K problems
     # In production, use MathDataset or Gsm8kDataset from recipes/math_rl/math_env.py.
@@ -388,7 +385,7 @@ def _(
             problems: list[tuple[str, str]],
             batch_size: int,
             group_size: int,
-            renderer: renderers.Renderer,
+            renderer: Renderer,
         ):
             self.problems = problems
             self.batch_size = batch_size

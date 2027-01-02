@@ -10,10 +10,10 @@ import chz
 import datasets
 import tinker
 
-from tinker_cookbook.renderers import TrainOnWhat
+from tinker_cookbook.messages import TrainOnWhat
 from tinker_cookbook.supervised.data import (
     SupervisedDatasetFromHFDataset,
-    conversation_to_datum,
+    conversation_to_datums,
 )
 from tinker_cookbook.supervised.types import ChatDatasetBuilder, SupervisedDataset
 
@@ -32,21 +32,23 @@ class Tulu3Builder(ChatDatasetBuilder):
 
         # Use train_on_what from common_config if provided, otherwise default to LAST_ASSISTANT_MESSAGE
         train_on_what = (
-            TrainOnWhat(self.common_config.train_on_what)
+            self.common_config.train_on_what
             if self.common_config.train_on_what
             else TrainOnWhat.LAST_ASSISTANT_MESSAGE
         )
 
+        renderer = self.renderer
+
         # take the last 1000 as test, the rest as train
-        def map_fn(row: dict) -> tinker.Datum:
-            return conversation_to_datum(
-                row["messages"], self.renderer, self.common_config.max_length, train_on_what
+        def flatmap_fn(row: dict) -> list[tinker.Datum]:
+            return conversation_to_datums(
+                row["messages"], renderer, self.common_config.max_length, train_on_what
             )
 
         return SupervisedDatasetFromHFDataset(
-            train_ds, batch_size=self.common_config.batch_size, map_fn=map_fn
+            train_ds, batch_size=self.common_config.batch_size, flatmap_fn=flatmap_fn
         ), SupervisedDatasetFromHFDataset(
-            test_ds, batch_size=self.common_config.batch_size, map_fn=map_fn
+            test_ds, batch_size=self.common_config.batch_size, flatmap_fn=flatmap_fn
         )
 
 
@@ -61,18 +63,20 @@ class NoRobotsBuilder(ChatDatasetBuilder):
 
         # Use train_on_what from common_config if provided, otherwise use default
         train_on_what = (
-            TrainOnWhat(self.common_config.train_on_what)
+            self.common_config.train_on_what
             if self.common_config.train_on_what
             else TrainOnWhat.ALL_ASSISTANT_MESSAGES
         )
 
-        def map_fn(row: dict) -> tinker.Datum:
-            return conversation_to_datum(
-                row["messages"], self.renderer, self.common_config.max_length, train_on_what
+        renderer = self.renderer
+
+        def flatmap_fn(row: dict) -> list[tinker.Datum]:
+            return conversation_to_datums(
+                row["messages"], renderer, self.common_config.max_length, train_on_what
             )
 
         return SupervisedDatasetFromHFDataset(
-            train_dataset, batch_size=self.common_config.batch_size, map_fn=map_fn
+            train_dataset, batch_size=self.common_config.batch_size, flatmap_fn=flatmap_fn
         ), SupervisedDatasetFromHFDataset(
-            test_dataset, batch_size=self.common_config.batch_size, map_fn=map_fn
+            test_dataset, batch_size=self.common_config.batch_size, flatmap_fn=flatmap_fn
         )

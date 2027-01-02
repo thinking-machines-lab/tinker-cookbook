@@ -12,9 +12,9 @@ template for the corresponding flag combination:
 import pytest
 
 from tinker_cookbook.renderers import Message, ToolCall, get_renderer
+from tinker_cookbook.renderers._legacy import get_tokenizer
 from tinker_cookbook.renderers.kimi_k25_test import get_tool_spec
 from tinker_cookbook.renderers.testing_utils import extract_token_ids
-from tinker_cookbook.tokenizer_utils import get_tokenizer
 
 KIMI_K26_MODEL = "moonshotai/Kimi-K2.6"
 
@@ -316,7 +316,7 @@ def test_kimi_k26_preserve_thinking_tool_call_matches_hf(
 
 
 def test_kimi_k26_registered_in_model_info():
-    from tinker_cookbook import model_info
+    from tinker_cookbook.renderers import _legacy_model_info as model_info
 
     attrs = model_info.get_model_attributes("moonshotai/Kimi-K2.6")
     assert attrs.organization == "moonshotai"

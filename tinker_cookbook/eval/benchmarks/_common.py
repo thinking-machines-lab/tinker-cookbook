@@ -10,8 +10,10 @@ import re
 from typing import TYPE_CHECKING
 
 from datasets import Dataset
+from tml_renderers.renderer import Parser, Renderer
 
-from tinker_cookbook.renderers.base import Message
+from tinker_cookbook.messages import Message
+from tinker_cookbook.parsing import decoded_reply, finished_parts, parse_reply
 
 if TYPE_CHECKING:
     from tinker_cookbook.sandbox.sandbox_interface import SandboxInterface
@@ -35,7 +37,7 @@ def build_messages(
         system_prompt: If set, prepended as a system message.
 
     Returns:
-        List of message dicts ready for ``renderer.build_generation_prompt``.
+        List of message dicts ready for ``renderer.render_for_completion``.
     """
     messages: list[Message] = []
     if system_prompt:
@@ -49,11 +51,14 @@ def build_messages(
 # ---------------------------------------------------------------------------
 
 
-def decode_response(action, renderer) -> str:
+def decode_response(action, renderer: Renderer, parser: Parser) -> str:
     """Decode model action tokens into grading text, stripping thinking traces.
 
-    Uses ``renderer.parse_response()`` followed by ``get_text_content()`` to
-    extract only the non-thinking text. This correctly handles model-specific
+    A cut-off reply keeps its thinking text.
+
+    Uses ``parse_reply(parser, action)`` followed by ``get_text_content()`` to
+    extract only the non-thinking text, where ``parser`` is the one returned with
+    the prompt by ``renderer.render_for_completion``. This correctly handles model-specific
     thinking formats (``<think>`` for Qwen, ``<|begin_of_thought|>`` for
     DeepSeek, etc.) without benchmark-specific logic.
 
@@ -62,23 +67,18 @@ def decode_response(action, renderer) -> str:
         ``renderer.tokenizer.decode(action)`` directly instead — this
         function strips tool call content.
 
-    Args:
-        action: Raw token sequence (list of ints) from the model.
-        renderer: The :class:`~tinker_cookbook.renderers.base.Renderer` used
-            for this model. Must match the model family.
-
-    Returns:
-        The non-thinking text content of the response, suitable for
-        answer extraction and grading.
-
     Example::
 
-        response = decode_response(action, renderer)
+        spans, parser = renderer.render_for_completion(tinker_messages_to_message_list(messages))
+        response = decode_response(action, renderer, parser)
         correct = check_gsm8k(response, expected_answer)
     """
-    from tinker_cookbook.renderers import get_text_content
+    from tinker_cookbook.messages import get_text_content
 
-    message, _ = renderer.parse_response(action)
+    try:
+        message = parse_reply(parser, action)
+    except ValueError as e:
+        message = finished_parts(renderer, action, e) or decoded_reply(renderer, action)
     return get_text_content(message)
 
 

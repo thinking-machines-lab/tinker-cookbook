@@ -7,9 +7,9 @@ from pathlib import Path
 import pytest
 
 from tinker_cookbook.renderers import get_renderer
+from tinker_cookbook.renderers._legacy import get_tokenizer
 from tinker_cookbook.renderers.base import Message
 from tinker_cookbook.renderers.qwen3 import Qwen3Renderer
-from tinker_cookbook.tokenizer_utils import get_tokenizer
 
 MODEL = "Qwen/Qwen3-8B"
 

@@ -15,7 +15,7 @@ Example — merged model::
     from tinker_cookbook import weights
 
     adapter_dir = weights.download(
-        tinker_path="tinker://run-id/external_weights/final",
+        tinker_path="tinker://run-id/sampler_weights/final",
         output_dir="./adapter",
     )
     weights.build_hf_model(
@@ -28,11 +28,11 @@ Example — merged model::
 Example — PEFT adapter for serving::
 
     weights.build_lora_adapter(
-        base_model="Qwen/Qwen3-8B",
+        base_model="Qwen/Qwen3.5-9B",
         adapter_path=adapter_dir,
         output_path="./peft_adapter",
     )
-    # Then serve with: vllm serve Qwen/Qwen3-8B --lora-modules my_adapter=./peft_adapter
+    # Then serve with: vllm serve Qwen/Qwen3.5-9B --lora-modules my_adapter=./peft_adapter
 """
 
 from tinker_cookbook.weights._adapter import build_lora_adapter

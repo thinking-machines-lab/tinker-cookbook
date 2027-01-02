@@ -167,10 +167,16 @@ _LORA_PARAMS_PER_RANK_BY_COMPONENT: dict[str, dict[str, int]] = {
     "Qwen/Qwen3.6-27B": {"mlp": 4_325_376, "attn": 2_965_504, "unembed": 253_440},
     "Qwen/Qwen3.6-35B-A3B": {"mlp": 16_281_600, "attn": 1_013_760, "unembed": 250_368},
     "Qwen/Qwen3.8-27B": {"mlp": 4_325_376, "attn": 2_965_504, "unembed": 253_440},
+    "Qwen/Qwen4-35B-A3B": {"mlp": 16_281_600, "attn": 1_013_760, "unembed": 250_368},
     "deepseek-ai/DeepSeek-V3.1": {"mlp": 94_307_328, "attn": 2_440_000, "unembed": 136_448},
     "deepseek-ai/DeepSeek-V3.1-Base": {"mlp": 94_307_328, "attn": 2_440_000, "unembed": 136_448},
     "deepseek-ai/DeepSeek-V4.1-Flash": {"mlp": 107_673_600, "attn": 1_013_760, "unembed": 134_400},
     "deepseek-ai/DeepSeek-V4.1-Flash-1017": {
+        "mlp": 107_673_600,
+        "attn": 1_013_760,
+        "unembed": 134_400,
+    },
+    "deepseek-ai/DeepSeek-V4.1-Flash-1214": {
         "mlp": 107_673_600,
         "attn": 1_013_760,
         "unembed": 134_400,
@@ -216,6 +222,11 @@ _LORA_PARAMS_PER_RANK_BY_COMPONENT: dict[str, dict[str, int]] = {
     "thinkingmachines/Inkling-Small": {"mlp": 64_503_808, "attn": 1_311_744, "unembed": 205_120},
     "thinkingmachines/Inkling-2-Small": {"mlp": 128_065_536, "attn": 2_347_008, "unembed": 205_632},
     "thinkingmachines/Inkling-2-Mini": {"mlp": 10_782_720, "attn": 611_328, "unembed": 203_328},
+    "thinkingmachines/Inkling-2-Mini-Base": {
+        "mlp": 10_782_720,
+        "attn": 611_328,
+        "unembed": 203_328,
+    },
     "zai-org/GLM-5.3": {"mlp": 121_356_288, "attn": 2_920_320, "unembed": 161_024},
     "zai-org/GLM-5.3-Flash": {"mlp": 75_755_520, "attn": 2_009_088, "unembed": 158_976},
 }

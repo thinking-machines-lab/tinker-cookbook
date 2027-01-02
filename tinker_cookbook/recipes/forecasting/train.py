@@ -13,9 +13,14 @@ from datetime import datetime
 import chz
 import tinker
 from tinker.types import LossFnType
+from tml_renderers import renderers
+from tml_renderers.renderer import Renderer
 
 from tinker_cookbook import checkpoint_utils, cli_utils
 from tinker_cookbook.rl import train
+from tinker_cookbook.rl.rollout_presets import default_rollout_strategy_for_model
+from tinker_cookbook.rl.rollout_settings import with_default_rollout_settings
+from tinker_cookbook.rl.rollout_strategy import FailFast
 from tinker_cookbook.stores.storage import storage_from_uri
 from tinker_cookbook.stores.training_store import TrainingRunStore
 
@@ -33,7 +38,7 @@ from .env import ForecastEvaluator, ForecastRLDataset, ProphetArenaRLDatasetBuil
 class Config:
     # Model
     model_name: str = "Qwen/Qwen3.8-27B"
-    renderer_name: str | None = "qwen3_8_low_reasoning"
+    renderer: Renderer | None = renderers.Qwen38.low()
     load_checkpoint_path: str | None = None
     lora_rank: int = 32
 
@@ -77,6 +82,20 @@ async def _validation_dataset(builder: ProphetArenaRLDatasetBuilder) -> Forecast
     return validation_dataset
 
 
+def _forecast_evaluator(
+    validation_dataset: ForecastRLDataset, *, model_name: str, max_tokens: int
+) -> ForecastEvaluator:
+    """Validation evaluator that rolls out with the model's default strategy, as training does."""
+    strategy = default_rollout_strategy_for_model(model_name)
+    return ForecastEvaluator(
+        with_default_rollout_settings(
+            validation_dataset, strategy=None if strategy == FailFast() else strategy
+        ),
+        max_tokens=max_tokens,
+        catch_group_errors=strategy.catches_group_errors,
+    )
+
+
 async def _evaluate_final_checkpoint(
     train_config: train.Config,
     dataset_builder: ProphetArenaRLDatasetBuilder,
@@ -99,10 +118,10 @@ async def _evaluate_final_checkpoint(
         return
 
     validation_dataset = await _validation_dataset(dataset_builder)
-    evaluator = ForecastEvaluator(
+    evaluator = _forecast_evaluator(
         validation_dataset,
+        model_name=train_config.model_name,
         max_tokens=train_config.max_tokens,
-        strategy=train_config.effective_rollout_strategy(),
     )
     sampling_client = (
         tinker.ServiceClient(base_url=train_config.base_url)
@@ -123,9 +142,9 @@ async def _evaluate_final_checkpoint(
 
 
 async def cli_main(cfg: Config) -> None:
-    renderer_name = await checkpoint_utils.resolve_renderer_name_from_checkpoint_or_default_async(
+    renderer = await checkpoint_utils.resolve_renderer_async(
         model_name=cfg.model_name,
-        explicit_renderer_name=cfg.renderer_name,
+        renderer=cfg.renderer,
         load_checkpoint_path=cfg.load_checkpoint_path,
         base_url=cfg.base_url,
     )
@@ -137,8 +156,7 @@ async def cli_main(cfg: Config) -> None:
     log_path = cfg.log_path or cli_utils.runs_path("prophet_arena_qwen_rl", run_name)
 
     dataset_builder = ProphetArenaRLDatasetBuilder(
-        model_name_for_tokenizer=cfg.model_name,
-        renderer_name=renderer_name,
+        renderer=renderer,
         groups_per_batch=cfg.groups_per_batch,
         group_size=cfg.group_size,
         validation_group_size=cfg.validation_group_size,
@@ -155,7 +173,6 @@ async def cli_main(cfg: Config) -> None:
     train_config = train.Config(
         model_name=cfg.model_name,
         recipe_name="recipe_prophet_arena_qwen_rl",
-        renderer_name=renderer_name,
         dataset_builder=chz.replace(dataset_builder, include_validation=False),
         log_path=log_path,
         load_checkpoint_path=cfg.load_checkpoint_path,
@@ -174,12 +191,11 @@ async def cli_main(cfg: Config) -> None:
         kl_penalty_coef=0.0,
         compute_post_kl=False,
     )
-    strategy = train_config.effective_rollout_strategy()
     train_config = chz.replace(
         train_config,
         evaluator_builders=[
-            lambda: ForecastEvaluator(
-                validation_dataset, max_tokens=cfg.max_tokens, strategy=strategy
+            lambda: _forecast_evaluator(
+                validation_dataset, model_name=cfg.model_name, max_tokens=cfg.max_tokens
             )
         ],
     )

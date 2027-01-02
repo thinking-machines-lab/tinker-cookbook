@@ -30,14 +30,17 @@ from pathlib import Path
 import chz
 import tinker
 import torch
+from tml_renderers import renderers
+from tml_renderers.renderer import Renderer
 
-from tinker_cookbook import checkpoint_utils, cli_utils, model_info, renderers
+from tinker_cookbook import checkpoint_utils, cli_utils
 from tinker_cookbook.exceptions import ConfigurationError
 from tinker_cookbook.recipes.decisions.decision import (
     ChoiceRenderer,
     ChoiceRendering,
     Decision,
     DecisionRenderer,
+    decision_chat_renderer,
     sample_decision,
 )
 from tinker_cookbook.recipes.decisions.train import decision_dist_datums, probability_loss
@@ -53,7 +56,6 @@ from tinker_cookbook.recipes.forecasting.data import (
     parse_utc_datetime,
 )
 from tinker_cookbook.recipes.forecasting.env import brier_reward, roc_auc
-from tinker_cookbook.tokenizer_utils import get_tokenizer
 from tinker_cookbook.utils import ml_log
 from tinker_cookbook.utils.git_rev import recipe_user_metadata
 
@@ -78,17 +80,14 @@ class YesNoChoiceRenderer(ChoiceRenderer):
     position. The result is keyed by ``yes`` / ``no``.
     """
 
-    def __init__(self, renderer: renderers.Renderer):
+    def __init__(self, renderer: Renderer):
         self.tokenizer = renderer.tokenizer
 
     def render_choices(self, labels: Sequence[str]) -> ChoiceRendering:
         if set(labels) != set(REPLIES):
             raise ValueError(f"expected the labels {list(REPLIES)}, got {list(labels)}")
-        reply_tokens = {
-            label: self.tokenizer.encode(REPLIES[label], add_special_tokens=False)
-            for label in labels
-        }
-        format_tokens = self.tokenizer.encode(ANSWER_FORMAT, add_special_tokens=False)
+        reply_tokens = {label: self.tokenizer.encode_ordinary(REPLIES[label]) for label in labels}
+        format_tokens = self.tokenizer.encode_ordinary(ANSWER_FORMAT)
         last_tokens = {tokens[-1] for tokens in (*reply_tokens.values(), format_tokens)}
         if (
             any(tokens[:-1] != format_tokens[:-1] for tokens in reply_tokens.values())
@@ -164,23 +163,33 @@ async def evaluate_forecasts(
     return metrics
 
 
-def default_renderer_name(model_name: str) -> str:
-    """The recommended renderer, preferring its low-reasoning-effort variant.
+def default_decision_renderer(model_name: str) -> Renderer:
+    """The decision chat renderer, at low reasoning effort where the model has one.
 
     The decision model never reasons (the reply is written by us and only scored), so a
     renderer that tells the model to think at length asks for something it never gets to do.
-    Qwen3.8's and GLM-5.3's recommended renderers default to the highest effort; their
-    ``*_low_reasoning`` variants are picked instead, as in the forecasting recipe.
+    Qwen3.8, Qwen4, Kimi K3.1 Pro, DeepSeek V4.1 and GLM-5.3 get their low-effort presets, as
+    in the forecasting recipe.
     """
-    recommended = model_info.get_recommended_renderer_names(model_name)
-    return next((name for name in recommended if name.endswith("_low_reasoning")), recommended[0])
+    renderer = decision_chat_renderer(model_name)
+    if isinstance(renderer, renderers.Qwen38):
+        return renderers.Qwen38.low()
+    if isinstance(renderer, renderers.Qwen4):
+        return renderers.Qwen4.low()
+    if isinstance(renderer, renderers.KimiK31Pro):
+        return renderers.KimiK31Pro.low()
+    if isinstance(renderer, renderers.DeepSeekV41):
+        return renderers.DeepSeekV41(reasoning_effort="low")
+    if isinstance(renderer, renderers.Glm53 | renderers.Glm53Flash):
+        return type(renderer)(reasoning_effort="low")
+    return renderer
 
 
 @chz.chz
 class Config:
     # Model
     model_name: str = "Qwen/Qwen3.8-27B"
-    renderer_name: str | None = None  # default: default_renderer_name(model_name)
+    renderer: Renderer | None = None  # default: default_decision_renderer(model_name)
     lora_rank: int = 32
 
     # Data (same defaults and split as tinker_cookbook.recipes.forecasting)
@@ -327,9 +336,7 @@ async def main(cfg: Config) -> None:
         "train: %d markets, validation: %d markets", len(split.train), len(split.validation)
     )
 
-    renderer_name = cfg.renderer_name or default_renderer_name(cfg.model_name)
-    model_info.warn_if_renderer_not_recommended(cfg.model_name, cfg.renderer_name)
-    renderer = renderers.get_renderer(renderer_name, get_tokenizer(cfg.model_name))
+    renderer = cfg.renderer or default_decision_renderer(cfg.model_name)
     decision_renderer = DecisionRenderer(renderer, YesNoChoiceRenderer(renderer))
 
     service_client = tinker.ServiceClient(
@@ -340,11 +347,11 @@ async def main(cfg: Config) -> None:
     user_metadata: dict[str, str] = {}
     if wandb_link := ml_logger.get_logger_url():
         user_metadata["wandb_link"] = wandb_link
-    checkpoint_utils.add_renderer_name_to_user_metadata(user_metadata, renderer_name)
+    checkpoint_utils.add_renderer_to_user_metadata(user_metadata, renderer)
     if resume_info is not None:
         assert resume_info.state_path is not None
-        await checkpoint_utils.check_renderer_name_for_checkpoint_async(
-            service_client, resume_info.state_path, renderer_name
+        await checkpoint_utils.check_renderer_for_checkpoint_async(
+            service_client, resume_info.state_path, renderer
         )
         training_client = await service_client.create_training_client_from_state_with_optimizer(
             resume_info.state_path, user_metadata=user_metadata

@@ -8,9 +8,9 @@ failed_parse_reward=0 and never grades the answer.
 
 import pytest
 
+from tinker_cookbook.renderers._legacy import get_tokenizer
 from tinker_cookbook.renderers.base import ParseTermination
 from tinker_cookbook.renderers.role_colon import RoleColonRenderer
-from tinker_cookbook.tokenizer_utils import get_tokenizer
 
 # Qwen3.5 base models recommend role_colon and have a stable EOS token.
 _BASE_MODEL = "Qwen/Qwen3.5-9B-Base"

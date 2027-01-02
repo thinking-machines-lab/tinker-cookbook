@@ -17,12 +17,16 @@ except ImportError:
         "git+https://github.com/thinking-machines-lab/tinker-cookbook.git@nightly'"
     ) from None
 
+from tml_renderers import tinker as tml_tinker
+from tml_renderers.renderer import Parser, Renderer
+
 from tinker_cookbook.completers import MessageCompleter, StopCondition
+from tinker_cookbook.messages import Message, get_text_content
+from tinker_cookbook.parsing import decoded_reply, finished_parts, parse_reply, with_end_token
 from tinker_cookbook.recipes.multiplayer_rl.text_arena.tictactoe import (
     OpponentType,
     make_opponent,
 )
-from tinker_cookbook.renderers import Message, Renderer, get_renderer, get_text_content
 from tinker_cookbook.rl.types import (
     Action,
     ActionExtra,
@@ -33,7 +37,7 @@ from tinker_cookbook.rl.types import (
     RLDatasetBuilder,
     StepResult,
 )
-from tinker_cookbook.tokenizer_utils import get_tokenizer
+from tinker_cookbook.third_party.tml_renderers_compat import tinker_messages_to_message_list
 
 STOP_CONDITION = ["]\n"]
 ILLEGAL_MOVE_REWARD = -2.0
@@ -111,6 +115,7 @@ class TwoPlayerEnv(Env):
         assert self.self_play == (self.opponent_policy is None), (
             "If self_play is True, opponent_policy must be None"
         )
+        self._parser: Parser | None = None
 
     @property
     def stop_condition(self) -> StopCondition:
@@ -149,7 +154,16 @@ class TwoPlayerEnv(Env):
         assert self.coordinator.current_player_id == self.player_id, "Not the current player's turn"
 
         # make a move ...
-        action_message: Message = self.renderer.parse_response(action)[0]
+        assert self._parser is not None, "step() called before initial_observation()"
+        reply = list(action)
+        if (extra or {}).get("stop_reason", "stop") == "stop":
+            reply = with_end_token(self.renderer, reply)
+        try:
+            action_message = parse_reply(self._parser, reply)
+        except ValueError as e:
+            action_message = finished_parts(self.renderer, reply, e) or decoded_reply(
+                self.renderer, reply
+            )
         action_content = get_text_content(action_message)
         await self.coordinator.make_move(self.player_id, action_content)
 
@@ -188,7 +202,11 @@ class TwoPlayerEnv(Env):
             assert current_player_id == self.player_id, (
                 f"Observation should be for the current player, obs: {observation_str}, current_player_id: {current_player_id}, player_id: {self.player_id}"
             )
-        return self.renderer.build_generation_prompt([{"role": "user", "content": observation_str}])
+        spans, self._parser = self.renderer.render_for_completion(
+            tinker_messages_to_message_list([{"role": "user", "content": observation_str}])
+        )
+        model_input = tml_tinker.token_spans_to_tinker_model_input(spans)
+        return model_input
 
 
 @dataclass
@@ -266,7 +284,7 @@ class TwoPlayerTextArenaDatasetBuilder(RLDatasetBuilder):
     base_url: str | None = None
     model_name: str
     game_name: str
-    renderer_name: str
+    renderer: Renderer
     test_opponent: OpponentType = "base_model"
 
     def _construct_opponent_policy(self, renderer: Renderer) -> MessageCompleter:
@@ -274,14 +292,15 @@ class TwoPlayerTextArenaDatasetBuilder(RLDatasetBuilder):
             self.test_opponent, self.model_name, renderer, self.base_url, STOP_CONDITION
         )
 
+    def get_renderer(self) -> Renderer | None:
+        return self.renderer
+
     async def __call__(self) -> tuple[TwoPlayerTextArenaDataset, TwoPlayerTextArenaDataset]:
         """Build the dataset for training and testing."""
-        renderer = get_renderer(self.renderer_name, get_tokenizer(self.model_name))
-
         # The training dataset performs self-play
         train_builder = TwoPlayerEnvGroupBuilder(
             game_name=self.game_name,
-            renderer=renderer,
+            renderer=self.renderer,
             num_envs=2,
             self_play=True,
         )
@@ -294,10 +313,10 @@ class TwoPlayerTextArenaDatasetBuilder(RLDatasetBuilder):
         # The testing dataset plays against a fixed policy
         test_builder = TwoPlayerEnvGroupBuilder(
             game_name=self.game_name,
-            renderer=renderer,
+            renderer=self.renderer,
             num_envs=2,
             self_play=False,
-            opponent_policy=self._construct_opponent_policy(renderer),
+            opponent_policy=self._construct_opponent_policy(self.renderer),
         )
         test_dataset = TwoPlayerTextArenaDataset(
             batch_size=self.num_test_datapoints,

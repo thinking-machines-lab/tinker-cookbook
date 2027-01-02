@@ -5,8 +5,7 @@ from typing import Any
 
 from PIL import Image
 
-from tinker_cookbook.renderers.base import (
-    PARSE_FAILURE_DETAIL_MAX_CHARS,
+from tinker_cookbook.messages import (
     ImagePart,
     Message,
     TextPart,
@@ -15,7 +14,7 @@ from tinker_cookbook.renderers.base import (
     UnparsedToolCall,
 )
 from tinker_cookbook.rl import types
-from tinker_cookbook.rl.rollout_limits import ParseErrorPolicy
+from tinker_cookbook.rl.rollout_limits import PARSE_FAILURE_DETAIL_MAX_CHARS, ParseErrorPolicy
 from tinker_cookbook.tool_use.agent_tool_message_env import AgentToolMessageEnv
 from tinker_cookbook.tool_use.tools import simple_tool_result
 from tinker_cookbook.tool_use.types import ToolInput, ToolResult

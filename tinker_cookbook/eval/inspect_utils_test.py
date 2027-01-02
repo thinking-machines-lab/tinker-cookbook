@@ -1,8 +1,13 @@
 """Tests for inspect_utils conversion functions."""
 
+import asyncio
+import json
+from types import SimpleNamespace
 from typing import cast
+from unittest.mock import AsyncMock
 
 import pytest
+import tinker
 
 pytest.importorskip("inspect_ai")
 
@@ -12,12 +17,13 @@ from inspect_ai.model import ChatMessageTool as InspectAIChatMessageTool
 from inspect_ai.model import ChatMessageUser as InspectAIChatMessageUser
 from inspect_ai.model import ContentReasoning as InspectAIContentReasoning
 from inspect_ai.model import ContentText as InspectAIContentText
+from inspect_ai.model import GenerateConfig
 from inspect_ai.tool import ToolCall as InspectAIToolCall
 from inspect_ai.tool import ToolFunction as InspectAIToolFunction
 from inspect_ai.tool import ToolInfo as InspectAIToolInfo
 
-from tinker_cookbook import renderers
 from tinker_cookbook.eval.inspect_utils import (
+    InspectAPIFromTinkerSampling,
     _conversation_with_tool_declarations,
     _message_to_inspect_content,
     _message_to_inspect_tool_calls,
@@ -25,34 +31,24 @@ from tinker_cookbook.eval.inspect_utils import (
     convert_inspect_messages,
 )
 from tinker_cookbook.exceptions import ConfigurationError
-from tinker_cookbook.renderers.base import UnparsedToolCall
+from tinker_cookbook.messages import Message, TextPart, ThinkingPart, ToolCall, UnparsedToolCall
+from tinker_cookbook.model_info import get_default_renderer
 
 
-class FakeToolRenderer:
-    def __init__(self):
-        self.received_tools: list[renderers.ToolSpec] | None = None
-        self.received_system_prompt: str | None = None
-
-    def create_conversation_prefix_with_tools(
-        self, tools: list[renderers.ToolSpec], system_prompt: str = ""
-    ) -> list[renderers.Message]:
-        self.received_tools = tools
-        self.received_system_prompt = system_prompt
-        return [
-            renderers.Message(role="tool_declare", content="tool specs"),
-            renderers.Message(role="system", content=system_prompt or "default system"),
-        ]
+def _declared_tools(messages: list[Message]) -> list[dict]:
+    assert messages[0]["role"] == "tool_declare"
+    return [tool["function"] for tool in json.loads(str(messages[0]["content"]))]
 
 
 # --- Output: _message_to_inspect_content ---
 
 
 def test_message_to_inspect_content_with_thinking():
-    message = renderers.Message(
+    message = Message(
         role="assistant",
         content=[
-            renderers.ThinkingPart(type="thinking", thinking="let me think"),
-            renderers.TextPart(type="text", text="the answer"),
+            ThinkingPart(type="thinking", thinking="let me think"),
+            TextPart(type="text", text="the answer"),
         ],
     )
     result = _message_to_inspect_content(message)
@@ -64,7 +60,7 @@ def test_message_to_inspect_content_with_thinking():
 
 
 def test_message_to_inspect_content_string_content():
-    message = renderers.Message(role="assistant", content="plain answer")
+    message = Message(role="assistant", content="plain answer")
     result = _message_to_inspect_content(message)
     assert len(result) == 1
     assert isinstance(result[0], InspectAIContentText)
@@ -72,9 +68,9 @@ def test_message_to_inspect_content_string_content():
 
 
 def test_message_to_inspect_content_text_only_parts():
-    message = renderers.Message(
+    message = Message(
         role="assistant",
-        content=[renderers.TextPart(type="text", text="just text")],
+        content=[TextPart(type="text", text="just text")],
     )
     result = _message_to_inspect_content(message)
     assert len(result) == 1
@@ -83,11 +79,11 @@ def test_message_to_inspect_content_text_only_parts():
 
 
 def test_message_to_inspect_content_empty_thinking():
-    message = renderers.Message(
+    message = Message(
         role="assistant",
         content=[
-            renderers.ThinkingPart(type="thinking", thinking=""),
-            renderers.TextPart(type="text", text="answer"),
+            ThinkingPart(type="thinking", thinking=""),
+            TextPart(type="text", text="answer"),
         ],
     )
     result = _message_to_inspect_content(message)
@@ -97,15 +93,13 @@ def test_message_to_inspect_content_empty_thinking():
 
 
 def test_message_to_inspect_tool_calls():
-    message = renderers.Message(
+    message = Message(
         role="assistant",
         content="",
         tool_calls=[
-            renderers.ToolCall(
+            ToolCall(
                 id="call_123",
-                function=renderers.ToolCall.FunctionBody(
-                    name="lookup", arguments='{"query":"GDP"}'
-                ),
+                function=ToolCall.FunctionBody(name="lookup", arguments='{"query":"GDP"}'),
             )
         ],
     )
@@ -120,7 +114,7 @@ def test_message_to_inspect_tool_calls():
 
 
 def test_message_to_inspect_tool_calls_preserves_unparsed_tool_calls():
-    message = renderers.Message(
+    message = Message(
         role="assistant",
         content="",
         unparsed_tool_calls=[
@@ -226,10 +220,9 @@ def test_convert_inspect_messages_preserves_tool_calls_and_tool_results():
 
 
 def test_conversation_with_tool_declarations_passes_tools_and_system_prompt():
-    fake_renderer = FakeToolRenderer()
     convo = [
-        renderers.Message(role="system", content="custom system"),
-        renderers.Message(role="user", content="use a tool"),
+        Message(role="system", content="custom system"),
+        Message(role="user", content="use a tool"),
     ]
     tools = [
         InspectAIToolInfo(
@@ -238,11 +231,9 @@ def test_conversation_with_tool_declarations_passes_tools_and_system_prompt():
         )
     ]
 
-    result = _conversation_with_tool_declarations(
-        cast(renderers.Renderer, fake_renderer), convo, tools, "auto"
-    )
+    result = _conversation_with_tool_declarations(convo, tools, "auto")
 
-    assert fake_renderer.received_tools == [
+    assert _declared_tools(result) == [
         {
             "name": "lookup",
             "description": "Look up a value",
@@ -254,78 +245,58 @@ def test_conversation_with_tool_declarations_passes_tools_and_system_prompt():
             },
         }
     ]
-    assert fake_renderer.received_system_prompt == "custom system"
     assert [message["role"] for message in result] == ["tool_declare", "system", "user"]
+    assert result[1]["content"] == "custom system"
 
 
 def test_conversation_with_tool_declarations_respects_tool_choice_none():
-    fake_renderer = FakeToolRenderer()
-    convo = [renderers.Message(role="user", content="do not use tools")]
+    convo = [Message(role="user", content="do not use tools")]
     tools = [InspectAIToolInfo(name="lookup", description="Look up a value")]
 
-    result = _conversation_with_tool_declarations(
-        cast(renderers.Renderer, fake_renderer), convo, tools, "none"
-    )
+    result = _conversation_with_tool_declarations(convo, tools, "none")
 
     assert result == convo
-    assert fake_renderer.received_tools is None
 
 
 def test_conversation_with_tool_declarations_rejects_any_without_tools():
-    fake_renderer = FakeToolRenderer()
-    convo = [renderers.Message(role="user", content="must use a tool")]
+    convo = [Message(role="user", content="must use a tool")]
 
     with pytest.raises(ConfigurationError, match="requires at least one tool"):
-        _conversation_with_tool_declarations(
-            cast(renderers.Renderer, fake_renderer), convo, [], "any"
-        )
+        _conversation_with_tool_declarations(convo, [], "any")
 
 
 def test_conversation_with_tool_declarations_filters_specific_tool_choice():
-    fake_renderer = FakeToolRenderer()
-    convo = [renderers.Message(role="user", content="use the calculator")]
+    convo = [Message(role="user", content="use the calculator")]
     tools = [
         InspectAIToolInfo(name="lookup", description="Look up a value"),
         InspectAIToolInfo(name="calculate", description="Calculate a value"),
     ]
 
-    _conversation_with_tool_declarations(
-        cast(renderers.Renderer, fake_renderer),
-        convo,
-        tools,
-        InspectAIToolFunction(name="calculate"),
+    result = _conversation_with_tool_declarations(
+        convo, tools, InspectAIToolFunction(name="calculate")
     )
 
-    assert fake_renderer.received_tools is not None
-    assert [tool["name"] for tool in fake_renderer.received_tools] == ["calculate"]
+    assert [tool["name"] for tool in _declared_tools(result)] == ["calculate"]
 
 
 def test_conversation_with_tool_declarations_rejects_unknown_specific_tool_choice():
-    fake_renderer = FakeToolRenderer()
-    convo = [renderers.Message(role="user", content="use the calculator")]
+    convo = [Message(role="user", content="use the calculator")]
     tools = [InspectAIToolInfo(name="lookup", description="Look up a value")]
 
     with pytest.raises(ConfigurationError, match="unknown tool_choice function"):
-        _conversation_with_tool_declarations(
-            cast(renderers.Renderer, fake_renderer),
-            convo,
-            tools,
-            InspectAIToolFunction(name="calculate"),
-        )
+        _conversation_with_tool_declarations(convo, tools, InspectAIToolFunction(name="calculate"))
 
 
 def test_validate_required_tool_choice_accepts_any_with_tool_call():
     _validate_required_tool_choice(
         [
-            renderers.Message(
+            Message(
                 role="assistant",
                 content="",
                 tool_calls=[
-                    renderers.ToolCall(
+                    ToolCall(
                         id="call_123",
-                        function=renderers.ToolCall.FunctionBody(
-                            name="lookup", arguments='{"query":"GDP"}'
-                        ),
+                        function=ToolCall.FunctionBody(name="lookup", arguments='{"query":"GDP"}'),
                     )
                 ],
             )
@@ -337,7 +308,7 @@ def test_validate_required_tool_choice_accepts_any_with_tool_call():
 def test_validate_required_tool_choice_rejects_any_without_tool_call():
     with pytest.raises(ConfigurationError, match="requires a tool call"):
         _validate_required_tool_choice(
-            [renderers.Message(role="assistant", content="direct answer")],
+            [Message(role="assistant", content="direct answer")],
             "any",
         )
 
@@ -345,7 +316,7 @@ def test_validate_required_tool_choice_rejects_any_without_tool_call():
 def test_validate_required_tool_choice_accepts_any_with_unparsed_tool_call():
     _validate_required_tool_choice(
         [
-            renderers.Message(
+            Message(
                 role="assistant",
                 content="",
                 unparsed_tool_calls=[
@@ -363,7 +334,7 @@ def test_validate_required_tool_choice_accepts_any_with_unparsed_tool_call():
 def test_validate_required_tool_choice_accepts_specific_with_unparsed_tool_call():
     _validate_required_tool_choice(
         [
-            renderers.Message(
+            Message(
                 role="assistant",
                 content="",
                 unparsed_tool_calls=[
@@ -382,13 +353,13 @@ def test_validate_required_tool_choice_rejects_wrong_specific_tool():
     with pytest.raises(ConfigurationError, match="requested function"):
         _validate_required_tool_choice(
             [
-                renderers.Message(
+                Message(
                     role="assistant",
                     content="",
                     tool_calls=[
-                        renderers.ToolCall(
+                        ToolCall(
                             id="call_123",
-                            function=renderers.ToolCall.FunctionBody(
+                            function=ToolCall.FunctionBody(
                                 name="lookup", arguments='{"query":"GDP"}'
                             ),
                         )
@@ -397,3 +368,32 @@ def test_validate_required_tool_choice_rejects_wrong_specific_tool():
             ],
             InspectAIToolFunction(name="calculate"),
         )
+
+
+def test_cut_off_reply_answers_with_its_text():
+    renderer = get_default_renderer("Qwen/Qwen3.5-9B")
+    # No end token: the reply hit max_tokens.
+    tokens = renderer.tokenizer.encode_ordinary("The capital is Paris, a city")
+    sampling_client = SimpleNamespace(
+        sample=AsyncMock(
+            return_value=SimpleNamespace(
+                sequences=[SimpleNamespace(tokens=tokens, logprobs=None, stop_reason="length")]
+            )
+        )
+    )
+    api = InspectAPIFromTinkerSampling(
+        renderer=renderer,
+        model_name="test",
+        sampling_client=cast(tinker.SamplingClient, sampling_client),
+    )
+
+    output = asyncio.run(
+        api.generate(
+            [InspectAIChatMessageUser(content="What is the capital of France?")],
+            tools=[],
+            tool_choice="auto",
+            config=GenerateConfig(),
+        )
+    )
+
+    assert output.choices[0].message.text == "The capital is Paris, a city"

@@ -8,28 +8,30 @@ with each recipe (e.g. ``emotion/env.py``).
 
 from __future__ import annotations
 
-import logging
 import re
 
-from tinker_cookbook import renderers
+from tml_renderers.renderer import Parser, Renderer
 
-logger = logging.getLogger(__name__)
+from tinker_cookbook.messages import get_text_content
+from tinker_cookbook.parsing import ParseTermination, decoded_reply, finished_parts, parse_reply
 
 _SPECIAL_TOKEN_TEXT = re.compile(r"<\|[^|]+\|>")
 
 
 def parse_response_text(
-    renderer: renderers.Renderer, action: list[int]
-) -> tuple[str, renderers.ParseTermination]:
-    """Decode one sampled response to plain text, grading parser rejections
-    (e.g. a rollout truncated mid-UTF-8 sequence at temperature 1) as
-    malformed-and-empty instead of crashing the rollout or eval."""
+    renderer: Renderer, parser: Parser, action: list[int]
+) -> tuple[str, ParseTermination]:
+    """Decode one sampled response to plain text. A reply that ``finished_parts`` cannot
+    read grades as MALFORMED, with its decoded tokens as the text."""
     try:
-        message, termination = renderer.parse_response(action)
+        message, termination = parse_reply(parser, action), ParseTermination.STOP_SEQUENCE
     except ValueError as e:
-        logger.warning(f"Renderer rejected a sampled response; grading as malformed: {e}")
-        return "", renderers.ParseTermination.MALFORMED
-    text = _SPECIAL_TOKEN_TEXT.sub(" ", renderers.get_text_content(message)).strip()
+        partial = finished_parts(renderer, action, e)
+        if partial is not None:
+            message, termination = partial, ParseTermination.STOP_SEQUENCE
+        else:
+            message, termination = decoded_reply(renderer, action), ParseTermination.MALFORMED
+    text = _SPECIAL_TOKEN_TEXT.sub(" ", get_text_content(message)).strip()
     return text, termination
 
 

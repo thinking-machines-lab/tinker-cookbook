@@ -25,14 +25,14 @@ import datasets
 import pytest
 import tinker
 import torch
+from tml_renderers import renderers
+from tml_renderers.renderer import Renderer
 
 from tests.weights.conftest import load_merged_tensors
-from tinker_cookbook import renderers
 from tinker_cookbook.supervised.data import (
     SupervisedDatasetFromHFDataset,
-    conversation_to_datum,
+    conversation_to_datums,
 )
-from tinker_cookbook.tokenizer_utils import get_tokenizer
 from tinker_cookbook.weights import build_hf_model, build_lora_adapter, download
 
 BATCH_SIZE = 4
@@ -45,27 +45,24 @@ LORA_RANK = 8
 # ---------------------------------------------------------------------------
 
 
-def _make_sft_dataset(model_name: str, renderer_name: str) -> SupervisedDatasetFromHFDataset:
-    tokenizer = get_tokenizer(model_name)
-    renderer = renderers.get_renderer(renderer_name, tokenizer)
-
+def _make_sft_dataset(renderer: Renderer) -> SupervisedDatasetFromHFDataset:
     ds = datasets.load_dataset("allenai/tulu-3-sft-mixture")
     ds = cast(datasets.DatasetDict, ds)
     train_ds = ds["train"].take(BATCH_SIZE)
 
-    def map_fn(row: dict) -> tinker.Datum:
-        return conversation_to_datum(row["messages"], renderer, MAX_LENGTH)
+    def flatmap_fn(row: dict) -> list[tinker.Datum]:
+        return conversation_to_datums(row["messages"], renderer, MAX_LENGTH)
 
-    return SupervisedDatasetFromHFDataset(train_ds, batch_size=BATCH_SIZE, map_fn=map_fn)
+    return SupervisedDatasetFromHFDataset(train_ds, batch_size=BATCH_SIZE, flatmap_fn=flatmap_fn)
 
 
 def _train_one_step(
     model_name: str,
-    renderer_name: str,
+    renderer: Renderer,
     checkpoint_name: str,
 ) -> str:
     """Train for 1 step and return tinker:// path."""
-    sft_dataset = _make_sft_dataset(model_name, renderer_name)
+    sft_dataset = _make_sft_dataset(renderer)
 
     async def _run() -> str:
         sc = tinker.ServiceClient()
@@ -148,7 +145,7 @@ class TestDenseQwen3:
     """Train → download → merge / adapter export for dense Qwen3."""
 
     MODEL = "Qwen/Qwen3-8B"
-    RENDERER = "qwen3"
+    RENDERER = renderers.Qwen3()
 
     @pytest.fixture(scope="class")
     def adapter_dir(self, tmp_path_factory):
@@ -198,7 +195,7 @@ class TestMoEQwen36:
     """Train → download → merge / adapter export for MoE Qwen3.6."""
 
     MODEL = "Qwen/Qwen3.6-35B-A3B"
-    RENDERER = "qwen3_5"
+    RENDERER = renderers.Qwen36()
 
     @pytest.fixture(scope="class")
     def adapter_dir(self, tmp_path_factory):
@@ -261,7 +258,7 @@ class TestDeepSeekFP8:
     """
 
     MODEL = "deepseek-ai/DeepSeek-V3.1"
-    RENDERER = "deepseekv3"
+    RENDERER = renderers.DeepSeekV31()
 
     @pytest.fixture(scope="class")
     def adapter_dir(self, tmp_path_factory):

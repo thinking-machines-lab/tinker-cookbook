@@ -31,15 +31,18 @@ import chz
 import datasets
 import numpy as np
 import tinker
+from tml_renderers import renderers
+from tml_renderers.renderer import Parser, Renderer
 
 from tinker_cookbook.eval.evaluators import SamplingClientEvaluator
+from tinker_cookbook.parsing import ParseTermination
 from tinker_cookbook.recipes.audio.data import (
     AudioASRDataset,
     Clip,
-    audio_renderer,
     cache_wav,
     clip_datum,
     prompt_messages,
+    render_audio_prompt,
 )
 from tinker_cookbook.recipes.audio.grading import (
     clip_wer,
@@ -47,7 +50,6 @@ from tinker_cookbook.recipes.audio.grading import (
     normalize_text,
     parse_response_text,
 )
-from tinker_cookbook.renderers import ParseTermination
 from tinker_cookbook.supervised.types import SupervisedDataset, SupervisedDatasetBuilder
 
 logger = logging.getLogger(__name__)
@@ -139,20 +141,22 @@ def load_ekacare_split(
 
 @chz.chz
 class EkacareASRDatasetBuilder(SupervisedDatasetBuilder):
-    model_name: str
+    renderer: renderers.Inkling
     batch_size: int
     max_length: int
     seed: int
     audio_cache_dir: str
 
+    def get_renderer(self) -> Renderer | None:
+        return self.renderer
+
     def __call__(self) -> tuple[SupervisedDataset, SupervisedDataset | None]:
-        renderer = audio_renderer(self.model_name)
         train_clips, eval_clips = load_ekacare_split(self.audio_cache_dir, self.seed)
         train_ds = AudioASRDataset(
-            [clip_datum(renderer, c, self.max_length) for c in train_clips], self.batch_size
+            [clip_datum(self.renderer, c, self.max_length) for c in train_clips], self.batch_size
         )
         eval_ds = AudioASRDataset(
-            [clip_datum(renderer, c, self.max_length) for c in eval_clips], self.batch_size
+            [clip_datum(self.renderer, c, self.max_length) for c in eval_clips], self.batch_size
         )
         return train_ds, eval_ds
 
@@ -247,12 +251,12 @@ class EkacareWEREvaluator(SamplingClientEvaluator):
 
     def __init__(self, config: EkacareWEREvaluatorBuilder):
         self.config = config
-        self.renderer = audio_renderer(config.model_name)
+        self.renderer = config.renderer
         _train, eval_clips = load_ekacare_split(config.audio_cache_dir, config.seed)
         self.eval_clips: list[MedClip] = list(eval_clips)
         # Pre-render eval prompts once; DMel encoding is CPU work.
         self.eval_prompts = [
-            self.renderer.build_generation_prompt(prompt_messages(c)) for c in self.eval_clips
+            render_audio_prompt(self.renderer, prompt_messages(c)) for c in self.eval_clips
         ]
         self._n_calls = 0
 
@@ -260,20 +264,20 @@ class EkacareWEREvaluator(SamplingClientEvaluator):
         params = tinker.SamplingParams(
             max_tokens=self.config.max_tokens,
             temperature=self.config.temperature,
-            stop=self.renderer.get_stop_sequences(),
+            stop=self.renderer.stop(),
         )
         semaphore = asyncio.Semaphore(self.config.max_parallel_tasks)
 
-        async def transcribe(prompt: tinker.ModelInput) -> tuple[str, ParseTermination]:
+        async def transcribe(
+            prompt: tinker.ModelInput, parser: Parser
+        ) -> tuple[str, ParseTermination]:
             async with semaphore:
                 resp = await sampling_client.sample(
                     prompt=prompt, num_samples=1, sampling_params=params
                 )
-            # A garbled sample (e.g. truncated mid-multibyte-character) parses as
-            # MALFORMED with whatever text decodes; see grading.py.
-            return parse_response_text(self.renderer, list(resp.sequences[0].tokens))
+            return parse_response_text(self.renderer, parser, list(resp.sequences[0].tokens))
 
-        outs = await asyncio.gather(*[transcribe(p) for p in self.eval_prompts])
+        outs = await asyncio.gather(*[transcribe(p, parser) for p, parser in self.eval_prompts])
         refs = [c["text"] for c in self.eval_clips]
         hyps = [o[0] for o in outs]
 
@@ -318,7 +322,7 @@ class EkacareWEREvaluator(SamplingClientEvaluator):
 
 @chz.chz
 class EkacareWEREvaluatorBuilder:
-    model_name: str
+    renderer: renderers.Inkling
     log_path: str
     seed: int
     audio_cache_dir: str

@@ -3,12 +3,13 @@ Basic interfaces and types for supervised training.
 """
 
 import logging
+from abc import ABC, abstractmethod
 
 import chz
 import tinker
+from tml_renderers.renderer import Renderer
 
-from tinker_cookbook import renderers
-from tinker_cookbook.tokenizer_utils import Tokenizer, get_tokenizer
+from tinker_cookbook.messages import TrainOnWhat
 
 logger = logging.getLogger(__name__)
 
@@ -52,11 +53,11 @@ class SupervisedDataset:
 
 
 @chz.chz
-class SupervisedDatasetBuilder:
+class SupervisedDatasetBuilder(ABC):
     """A ``chz`` config class that knows how to construct a supervised dataset.
 
     The dataset is usually a chat dataset but does not need to be; it could
-    be raw tokens.  Subclasses must implement ``__call__``.
+    be raw tokens.  Subclasses must implement ``__call__`` and ``get_renderer``.
     """
 
     def __call__(self) -> tuple[SupervisedDataset, SupervisedDataset | None]:
@@ -68,6 +69,10 @@ class SupervisedDatasetBuilder:
         """
         raise NotImplementedError
 
+    @abstractmethod
+    def get_renderer(self) -> Renderer | None:
+        """The renderer that the trainer records with checkpoints, or ``None``."""
+
 
 @chz.chz
 class ChatDatasetBuilderCommonConfig:
@@ -76,24 +81,20 @@ class ChatDatasetBuilderCommonConfig:
     Specific dataset builders may add extra options on top of these.
 
     Attributes:
-        model_name_for_tokenizer (str): HuggingFace model identifier used to
-            load the tokenizer.
-        renderer_name (str): Name of the renderer that converts chat messages
-            to token sequences (e.g. ``"qwen3"``, ``"llama3"``).
+        renderer (Renderer): Converts chat messages to token sequences, for example
+            ``renderers.Qwen35()`` or ``get_default_renderer(model_name)``.
         max_length (int | None): Maximum sequence length after tokenisation.
             ``None`` means no truncation.
         batch_size (int): Number of examples per training batch.
-        train_on_what (renderers.TrainOnWhat | None): Which tokens receive
+        train_on_what (TrainOnWhat | None): Which tokens receive
             non-zero loss weight.  ``None`` falls back to the default
             (``ALL_ASSISTANT_MESSAGES``).
     """
 
-    model_name_for_tokenizer: str
-
-    renderer_name: str
+    renderer: Renderer
     max_length: int | None
     batch_size: int
-    train_on_what: renderers.TrainOnWhat | None = None
+    train_on_what: TrainOnWhat | None = None
 
 
 @chz.chz
@@ -104,7 +105,7 @@ class ChatDatasetBuilder(SupervisedDatasetBuilder):
 
     Attributes:
         common_config (ChatDatasetBuilderCommonConfig): Shared configuration
-            (tokenizer, renderer, batch size, etc.).
+            (renderer, batch size, etc.).
     """
 
     common_config: ChatDatasetBuilderCommonConfig
@@ -119,14 +120,8 @@ class ChatDatasetBuilder(SupervisedDatasetBuilder):
         raise NotImplementedError
 
     @property
-    def tokenizer(self) -> Tokenizer:
-        """Get the tokenizer for this dataset's model."""
-        return get_tokenizer(self.common_config.model_name_for_tokenizer)
+    def renderer(self) -> Renderer:
+        return self.common_config.renderer
 
-    @property
-    def renderer(self) -> renderers.Renderer:
-        """Get the renderer for this dataset's model."""
-        return renderers.get_renderer(
-            self.common_config.renderer_name,
-            self.tokenizer,
-        )
+    def get_renderer(self) -> Renderer | None:
+        return self.common_config.renderer
