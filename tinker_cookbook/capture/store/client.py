@@ -51,6 +51,19 @@ _SCOPE_COLUMNS = (
     "traj_idx",
     "purpose",
 )
+_SCOPE_COLUMN_SET = frozenset(_SCOPE_COLUMNS)
+_WIRE_METADATA_EXCLUDED = frozenset(
+    (
+        "kind",
+        "scope",
+        "samples",
+        "sampling_session_id",
+        "seq_id",
+        "created_at",
+        "prompt_tokens",
+    )
+)
+_COMPACT_JSON_ENCODE = json.JSONEncoder(separators=(",", ":"), default=str).encode
 
 
 # Ingest payloads and daemon responses are free-form JSON (shapes vary by
@@ -58,15 +71,22 @@ _SCOPE_COLUMNS = (
 JsonDict = dict[str, Any]
 
 
-def _post_json(url: str, payload: JsonDict, timeout: float) -> JsonDict:
+def _post_raw_json(url: str, data: bytes, timeout: float) -> JsonDict:
     request = urllib.request.Request(
         url,
-        data=json.dumps(payload, default=str).encode("utf-8"),
+        data=data,
         headers={"Content-Type": "application/json"},
         method="POST",
     )
     with urllib.request.urlopen(request, timeout=timeout) as response:
         return json.loads(response.read())
+
+
+def _post_json(url: str, payload: JsonDict, timeout: float) -> JsonDict:
+    return _post_raw_json(url, json.dumps(payload, default=str).encode("utf-8"), timeout)
+
+
+_DEFAULT_POST_JSON = _post_json
 
 
 def _get_json(url: str, timeout: float) -> JsonDict:
@@ -82,25 +102,12 @@ def wire_rows_from_sample_record(record: CaptureRecord) -> list[JsonDict]:
     # dedicated column but MUST persist (the capture README promises unknown
     # keys are preserved). They ride the metadata JSON under a dedicated
     # "scope" key so they can never clobber request-metadata keys.
-    extra_scope = {key: value for key, value in scope.items() if key not in _SCOPE_COLUMNS}
+    extra_scope = {key: value for key, value in scope.items() if key not in _SCOPE_COLUMN_SET}
     base["sampling_session_id"] = record.get("sampling_session_id")
     base["seq_id"] = record.get("seq_id")
     base["policy_version"] = record.get("model_path") or record.get("policy_version")
     base["created_at"] = record.get("created_at")
-    metadata = {
-        key: value
-        for key, value in record.items()
-        if key
-        not in (
-            "kind",
-            "scope",
-            "samples",
-            "sampling_session_id",
-            "seq_id",
-            "created_at",
-            "prompt_tokens",
-        )
-    }
+    metadata = {key: value for key, value in record.items() if key not in _WIRE_METADATA_EXCLUDED}
     if extra_scope:
         metadata["scope"] = extra_scope
     samples: list[JsonDict] = record.get("samples") or []
@@ -140,6 +147,37 @@ class StoreSink:
         for endpoint, payload in _ordered_ingest_batches(records):
             self._post_within_deadline(endpoint, payload, deadline)
 
+    def _post_encoded_within_deadline(
+        self, url: str, items_key: str, items: list[JsonDict], deadline: float
+    ) -> None:
+        """Encode once and POST, splitting oversized or 413 chunks in half.
+
+        Encodes ``{items_key: items}`` to UTF-8 JSON bytes a single time and
+        transmits those exact bytes when ``len(data) <= _MAX_POST_BYTES``,
+        eliminating the double-serialization of a separate size probe followed
+        by ``json.dumps`` in ``_post_json``. Frees oversized bytes before
+        splitting so peak memory stays bounded to one serialized batch.
+        """
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"capture store batch deadline exhausted before {url}")
+        data = _COMPACT_JSON_ENCODE({items_key: items}).encode("utf-8")
+        if len(items) > 1 and len(data) > _MAX_POST_BYTES:
+            del data
+            mid = len(items) // 2
+            self._post_encoded_within_deadline(url, items_key, items[:mid], deadline)
+            self._post_encoded_within_deadline(url, items_key, items[mid:], deadline)
+            return
+        try:
+            _post_raw_json(url, data, remaining)
+        except urllib.error.HTTPError as e:
+            if e.code != 413 or len(items) <= 1:
+                raise
+            del data
+            mid = len(items) // 2
+            self._post_encoded_within_deadline(url, items_key, items[:mid], deadline)
+            self._post_encoded_within_deadline(url, items_key, items[mid:], deadline)
+
     def _post_within_deadline(self, endpoint: str, payload: JsonDict, deadline: float) -> None:
         """POST one ingest payload, splitting oversized bodies before sending.
 
@@ -149,10 +187,15 @@ class StoreSink:
         from the daemon (e.g. one running a smaller cap) still triggers the
         same split reactively.
         """
+        (items_key,) = payload.keys()
+        if _post_json is _DEFAULT_POST_JSON:
+            self._post_encoded_within_deadline(
+                f"{self._base_url}{endpoint}", items_key, payload[items_key], deadline
+            )
+            return
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError(f"capture store batch deadline exhausted before {endpoint}")
-        (items_key,) = payload.keys()
         items = payload[items_key]
         if len(items) > 1 and _encoded_size(payload) > _MAX_POST_BYTES:
             mid = len(items) // 2
@@ -190,31 +233,45 @@ def _annotation_from_record(record: CaptureRecord) -> JsonDict:
     }
 
 
-def _ordered_ingest_batches(
+def _iter_contiguous_ingest_runs(
     records: Sequence[CaptureRecord],
-) -> list[tuple[str, JsonDict]]:
-    """Split a mixed batch into contiguous same-kind ingest calls, in order."""
-    batches: list[tuple[str, JsonDict]] = []
+) -> Iterator[tuple[str, list[JsonDict]]]:
+    """Yield contiguous same-kind ``(endpoint, items)`` runs in arrival order."""
+    current_endpoint: str | None = None
+    current_items: list[JsonDict] = []
     for record in records:
         rows: list[JsonDict] = []
         if record.get("kind") == "sample":
             rows = wire_rows_from_sample_record(record)
         if rows:
-            if batches and batches[-1][0] == "/ingest/wire":
-                batches[-1][1]["rows"].extend(rows)
-            else:
-                batches.append(("/ingest/wire", {"rows": rows}))
+            endpoint = "/ingest/wire"
+            batch_items = rows
         else:
             # Non-sample records, and sample records with no sampled
             # sequences (errors, cancellations, empty responses), become
             # annotations; fabricating a sample_idx=0 wire row would make
             # /runs and /stream report a sequence that never existed.
-            ann = _annotation_from_record(record)
-            if batches and batches[-1][0] == "/ingest/annotations":
-                batches[-1][1]["annotations"].append(ann)
-            else:
-                batches.append(("/ingest/annotations", {"annotations": [ann]}))
-    return batches
+            endpoint = "/ingest/annotations"
+            batch_items = [_annotation_from_record(record)]
+        if endpoint == current_endpoint:
+            current_items.extend(batch_items)
+        else:
+            if current_endpoint is not None:
+                yield current_endpoint, current_items
+            current_endpoint = endpoint
+            current_items = batch_items
+    if current_endpoint is not None:
+        yield current_endpoint, current_items
+
+
+def _ordered_ingest_batches(
+    records: Sequence[CaptureRecord],
+) -> list[tuple[str, JsonDict]]:
+    """Split a mixed batch into contiguous same-kind ingest calls, in order."""
+    return [
+        (endpoint, {"rows": items} if endpoint == "/ingest/wire" else {"annotations": items})
+        for endpoint, items in _iter_contiguous_ingest_runs(records)
+    ]
 
 
 def _healthy_base_url(data_dir: Path, timeout: float = 1.0) -> str | None:
