@@ -14,7 +14,6 @@ import shutil
 import tempfile
 import urllib.parse
 import urllib.request
-from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -27,6 +26,18 @@ DEFAULT_CACHE_DIR = "~/.cache/tinker-cookbook/prophet-arena"
 DEFAULT_SPLIT_DATE = "2025-10-20"
 DEFAULT_MAX_TRAIN_QUESTIONS = 1024
 DEFAULT_MAX_VALIDATION_QUESTIONS = 256
+
+_REQUIRED_COLUMNS = (
+    "submission_id",
+    "event_ticker",
+    "title",
+    "snapshot_time",
+    "close_time",
+    "market_outcome",
+    "category",
+    "markets",
+    "sources",
+)
 
 logger = logging.getLogger(__name__)
 
@@ -124,21 +135,30 @@ def parse_utc_datetime(value: str, context: str = "datetime") -> datetime:
     Values without an explicit timezone are interpreted as UTC. Values with
     an offset are converted to UTC without changing the instant they represent.
     """
+    normalized = value.replace("Z", "+00:00") if "Z" in value else value
     try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(normalized)
     except ValueError as exc:
         raise ValueError(f"invalid ISO datetime for {context}: {value!r}") from exc
     if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=UTC)
-    return parsed.astimezone(UTC)
+        return parsed.replace(tzinfo=UTC)
+    return parsed if parsed.tzinfo is UTC else parsed.astimezone(UTC)
 
 
 def _parse_structured(value: str, context: str) -> object:
+    stripped = value.lstrip()
+    # Single-quoted values are Python literals (never valid JSON), so skip the
+    # guaranteed json.JSONDecodeError exception on Python-repr CSV cells.
+    if stripped.startswith("'"):
+        try:
+            return ast.literal_eval(stripped)
+        except (SyntaxError, ValueError) as exc:
+            raise ValueError(f"invalid structured value for {context}") from exc
     try:
-        return json.loads(value)
+        return json.loads(stripped)
     except json.JSONDecodeError:
         try:
-            return ast.literal_eval(value)
+            return ast.literal_eval(stripped)
         except (SyntaxError, ValueError) as exc:
             raise ValueError(f"invalid structured value for {context}") from exc
 
@@ -169,13 +189,125 @@ def _format_sources(raw_sources: Sequence[object], context: str) -> str:
             raise ValueError(f"expected source title and summary strings in {context}")
         if isinstance(ranking, bool) or not isinstance(ranking, int):
             ranking = index + 1
-        if title.strip() or summary.strip():
-            sources.append((ranking, title.strip(), summary.strip()))
+        stripped_title = title.strip()
+        stripped_summary = summary.strip()
+        if stripped_title or stripped_summary:
+            sources.append((ranking, stripped_title, stripped_summary))
     sources.sort(key=lambda item: (item[0], item[1]))
     return "\n\n".join(
         f"{position}. {title}\n{summary}"
         for position, (_, title, summary) in enumerate(sources, start=1)
     )
+
+
+def _cell(row: Sequence[str], index: int) -> str:
+    return row[index] if index < len(row) else ""
+
+
+def _parse_csv_row(
+    row: Sequence[str],
+    row_number: int,
+    col_indices: tuple[int, int, int, int, int, int, int, int, int],
+) -> list[ForecastExample]:
+    (
+        idx_submission_id,
+        idx_event_ticker,
+        idx_title,
+        idx_snapshot_time,
+        idx_close_time,
+        idx_market_outcome,
+        idx_category,
+        idx_markets,
+        idx_sources,
+    ) = col_indices
+    row_len = len(row)
+    max_idx = max(col_indices)
+    if row_len <= max_idx:
+        padded = list(row) + [""] * (max_idx + 1 - row_len)
+        return _row_to_examples(
+            {
+                "submission_id": padded[idx_submission_id],
+                "event_ticker": padded[idx_event_ticker],
+                "title": padded[idx_title],
+                "snapshot_time": padded[idx_snapshot_time],
+                "close_time": padded[idx_close_time],
+                "market_outcome": padded[idx_market_outcome],
+                "category": padded[idx_category],
+                "markets": padded[idx_markets],
+                "sources": padded[idx_sources],
+            },
+            row_number,
+        )
+
+    context = f"row {row_number}"
+    submission_id = _cell(row, idx_submission_id).strip()
+    if not submission_id:
+        raise ValueError(f"expected non-empty 'submission_id' in {context}")
+    event_ticker = _cell(row, idx_event_ticker).strip()
+    if not event_ticker:
+        raise ValueError(f"expected non-empty 'event_ticker' in {context}")
+    category = _cell(row, idx_category).strip()
+    if not category:
+        raise ValueError(f"expected non-empty 'category' in {context}")
+    markets = _parse_json_list(
+        _cell(row, idx_markets).strip() or _raise_empty("markets", context), f"{context}.markets"
+    )
+    outcomes = _parse_json_object(
+        _cell(row, idx_market_outcome).strip() or _raise_empty("market_outcome", context),
+        f"{context}.market_outcome",
+    )
+    if not markets or not all(isinstance(market, str) and market.strip() for market in markets):
+        raise ValueError(f"expected non-empty string markets in {context}")
+    if set(markets) != set(outcomes):
+        raise ValueError(f"markets and market_outcome disagree in {context}")
+
+    title = _cell(row, idx_title).strip()
+    if not title:
+        raise ValueError(f"expected non-empty 'title' in {context}")
+    raw_sources = _parse_json_list(
+        _cell(row, idx_sources).strip() or _raise_empty("sources", context), f"{context}.sources"
+    )
+    reference_material = _format_sources(raw_sources, context)
+    if not reference_material:
+        raise ValueError(f"expected at least one source in {context}")
+    snapshot_raw = _cell(row, idx_snapshot_time).strip()
+    if not snapshot_raw:
+        raise ValueError(f"expected non-empty 'snapshot_time' in {context}")
+    snapshot_time = parse_utc_datetime(snapshot_raw, f"{context}.snapshot_time")
+    close_raw = _cell(row, idx_close_time).strip()
+    if not close_raw:
+        raise ValueError(f"expected non-empty 'close_time' in {context}")
+    close_time = parse_utc_datetime(close_raw, f"{context}.close_time")
+    if snapshot_time >= close_time:
+        raise ValueError(f"snapshot_time must precede close_time in {context}")
+
+    examples: list[ForecastExample] = []
+    for market in markets:
+        assert isinstance(market, str)
+        raw_outcome = outcomes[market]
+        if isinstance(raw_outcome, bool) or raw_outcome not in (0, 1):
+            raise ValueError(f"expected a binary outcome for {market!r} in {context}")
+        examples.append(
+            ForecastExample(
+                submission_id=submission_id,
+                event_ticker=event_ticker,
+                event_title=title,
+                market=market,
+                reference_material=reference_material,
+                resolution_criteria=(
+                    f"The market resolves YES if this condition occurs: {market}."
+                ),
+                snapshot_time=snapshot_time,
+                close_time=close_time,
+                category=category,
+                outcome=int(raw_outcome),
+            )
+        )
+    return examples
+
+
+def _raise_empty(key: str, context: str) -> str:
+    raise ValueError(f"expected non-empty {key!r} in {context}")
 
 
 def _row_to_examples(row: Mapping[str, str], row_number: int) -> list[ForecastExample]:
@@ -189,8 +321,7 @@ def _row_to_examples(row: Mapping[str, str], row_number: int) -> list[ForecastEx
     )
     if not markets or not all(isinstance(market, str) and market.strip() for market in markets):
         raise ValueError(f"expected non-empty string markets in {context}")
-    market_names = [market for market in markets if isinstance(market, str)]
-    if set(market_names) != set(outcomes):
+    if set(markets) != set(outcomes):
         raise ValueError(f"markets and market_outcome disagree in {context}")
 
     title = _required_text(row, "title", context)
@@ -208,7 +339,8 @@ def _row_to_examples(row: Mapping[str, str], row_number: int) -> list[ForecastEx
         raise ValueError(f"snapshot_time must precede close_time in {context}")
 
     examples: list[ForecastExample] = []
-    for market in market_names:
+    for market in markets:
+        assert isinstance(market, str)
         raw_outcome = outcomes[market]
         if isinstance(raw_outcome, bool) or raw_outcome not in (0, 1):
             raise ValueError(f"expected a binary outcome for {market!r} in {context}")
@@ -234,46 +366,63 @@ def _row_to_examples(row: Mapping[str, str], row_number: int) -> list[ForecastEx
 def load_prophet_arena_examples(csv_path: str | Path) -> list[ForecastExample]:
     """Load the earliest snapshot of each binary market."""
     path = Path(csv_path).expanduser()
-    by_market: dict[tuple[str, str], list[ForecastExample]] = defaultdict(list)
+    # Stream CSV rows via csv.reader with precomputed column indices and track
+    # only the earliest snapshot + stable-field signature per unique market,
+    # keeping memory O(unique_markets) instead of O(total_snapshots).
+    by_market: dict[
+        tuple[str, str], tuple[tuple[str, str, str, datetime, str, int], ForecastExample]
+    ] = {}
     with path.open(newline="", encoding="utf-8") as source:
-        reader = csv.DictReader(source)
-        required_columns = {
-            "submission_id",
-            "event_ticker",
-            "title",
-            "snapshot_time",
-            "close_time",
-            "market_outcome",
-            "category",
-            "markets",
-            "sources",
-        }
-        if reader.fieldnames is None or not required_columns.issubset(reader.fieldnames):
-            missing = sorted(required_columns.difference(reader.fieldnames or ()))
+        reader = csv.reader(source)
+        header = next(reader, None)
+        if header is None:
+            missing = sorted(_REQUIRED_COLUMNS)
             raise ValueError(f"Prophet Arena CSV is missing columns: {missing}")
+        header_to_idx = {name: idx for idx, name in enumerate(header)}
+        missing = [col for col in _REQUIRED_COLUMNS if col not in header_to_idx]
+        if missing:
+            raise ValueError(f"Prophet Arena CSV is missing columns: {sorted(missing)}")
+        col_indices = (
+            header_to_idx["submission_id"],
+            header_to_idx["event_ticker"],
+            header_to_idx["title"],
+            header_to_idx["snapshot_time"],
+            header_to_idx["close_time"],
+            header_to_idx["market_outcome"],
+            header_to_idx["category"],
+            header_to_idx["markets"],
+            header_to_idx["sources"],
+        )
         for row_number, row in enumerate(reader, start=2):
-            for example in _row_to_examples(row, row_number):
-                by_market[(example.event_ticker, example.market)].append(example)
+            for example in _parse_csv_row(row, row_number, col_indices):
+                key = (example.event_ticker, example.market)
+                stable_fields = (
+                    example.event_title,
+                    example.market,
+                    example.resolution_criteria,
+                    example.close_time,
+                    example.category,
+                    example.outcome,
+                )
+                existing = by_market.get(key)
+                if existing is None:
+                    by_market[key] = (stable_fields, example)
+                else:
+                    existing_stable, existing_best = existing
+                    if stable_fields != existing_stable:
+                        raise ValueError(
+                            f"market {example.event_ticker}:{example.market} changes across snapshots"
+                        )
+                    if (example.snapshot_time, example.submission_id) < (
+                        existing_best.snapshot_time,
+                        existing_best.submission_id,
+                    ):
+                        by_market[key] = (stable_fields, example)
 
     if not by_market:
         raise ValueError(f"no Prophet Arena examples found in {path}")
 
-    examples: list[ForecastExample] = []
-    for (event_ticker, market), snapshots in by_market.items():
-        stable_fields = {
-            (
-                example.event_title,
-                example.market,
-                example.resolution_criteria,
-                example.close_time,
-                example.category,
-                example.outcome,
-            )
-            for example in snapshots
-        }
-        if len(stable_fields) != 1:
-            raise ValueError(f"market {event_ticker}:{market} changes across snapshots")
-        examples.append(min(snapshots, key=lambda item: (item.snapshot_time, item.submission_id)))
+    examples = [entry[1] for entry in by_market.values()]
     examples.sort(key=lambda item: (item.snapshot_time, item.event_ticker, item.market))
     return examples
 
