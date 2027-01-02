@@ -41,12 +41,15 @@ loss functions used, see the `Tinker loss docs <https://tinker-docs.thinkingmach
 """
 
 import asyncio
+import itertools
 import logging
+import operator
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Protocol, cast, runtime_checkable
 
 import chz
+import numpy as np
 import tinker
 import torch
 from tinker.types import LossFnType
@@ -140,20 +143,18 @@ def _extract_completion_tokens(
     Returns (completion_tokens, teacher_prompt_len, completion_start_in_student, was_truncated).
     completion_tokens may be empty if there are no completion tokens or context overflows.
     """
-    mask = datum.loss_fn_inputs["mask"].to_torch()
-    completion_mask_indices = torch.where(mask > 0)[0]
+    mask_np = datum.loss_fn_inputs["mask"].to_numpy()
+    nonzero_indices = np.flatnonzero(mask_np > 0)
     teacher_prompt_len = teacher_prompt.length
 
-    if len(completion_mask_indices) == 0:
+    if nonzero_indices.size == 0:
         return [], teacher_prompt_len, 0, False
 
     # Reconstruct full student sequence (model_input is left-shifted, missing last target)
-    student_full = datum.model_input.append_int(
-        cast(int, datum.loss_fn_inputs["target_tokens"].data[-1])
-    )
-    student_full_tokens = student_full.to_ints()
+    student_full_tokens = datum.model_input.to_ints()
+    student_full_tokens.append(cast(int, datum.loss_fn_inputs["target_tokens"].data[-1]))
     # Completion starts at first mask position + 1 (target is left-shifted)
-    completion_start = int(completion_mask_indices[0].item()) + 1
+    completion_start = int(nonzero_indices[0]) + 1
     completion_tokens = student_full_tokens[completion_start:]
 
     available = max_context_length - teacher_prompt_len
@@ -172,21 +173,224 @@ def _build_teacher_forced_sequence(
     completion_tokens: list[int],
 ) -> tinker.ModelInput:
     """Append completion tokens to teacher prompt to form the teacher-forced sequence."""
-    teacher_forced = teacher_prompt
-    for token in completion_tokens:
-        teacher_forced = teacher_forced.append_int(token)
-    return teacher_forced
+    if not completion_tokens:
+        return teacher_prompt
+    return tinker.ModelInput(
+        chunks=[*teacher_prompt.chunks, tinker.EncodedTextChunk(tokens=list(completion_tokens))]
+    )
 
 
 def _completion_positions(mask: torch.Tensor, completion_len: int) -> list[tuple[int, int]]:
     """Return student loss indices and their offsets in the retained teacher suffix."""
-    indices: list[int] = torch.where(mask > 0)[0].tolist()
-    if not indices:
+    indices = np.flatnonzero(np.asarray(mask) > 0)
+    if indices.size == 0:
         return []
-    first_index = indices[0]
-    return [
-        (index, index - first_index) for index in indices if index - first_index < completion_len
-    ]
+    first_index = int(indices[0])
+    limit = first_index + completion_len
+    retained = indices[indices < limit]
+    offsets = retained - first_index
+    return list(zip(retained.tolist(), offsets.tolist(), strict=True))
+
+
+def _retained_position_arrays(
+    mask_np: np.ndarray, completion_len: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return ``(student_positions, teacher_offsets)`` arrays for retained completion positions."""
+    indices = np.flatnonzero(mask_np > 0)
+    if indices.size == 0 or completion_len <= 0:
+        empty = np.empty(0, dtype=np.intp)
+        return empty, empty
+    first_index = int(indices[0])
+    retained = indices[indices < first_index + completion_len]
+    return retained, retained - first_index
+
+
+_ITEMGETTER_0 = operator.itemgetter(0)
+_ITEMGETTER_1 = operator.itemgetter(1)
+_TOPK_BATCH_CHUNK = 4
+
+
+def _renormalize_topk_datum(
+    datum: tinker.Datum,
+    mask_np: np.ndarray,
+    completion_len: int,
+    teacher_prompt_len: int,
+    topk_all: Sequence[Sequence[tuple[int, float]] | None] | None,
+    topk: int,
+    vocab_size: int | None,
+    skip_first_n_tokens: int,
+) -> tuple[np.ndarray, np.ndarray, int, int, float]:
+    """Build ``(target_tokens_NK, weights_NK, total_unskipped, active_count, entropy)`` for one datum.
+
+    Uses a vectorized batched path across all active completion positions of the
+    datum instead of per-token PyTorch tensor creation.
+    """
+    N = datum.model_input.length
+    target_tokens_NK = np.zeros((N, topk), dtype=np.int64)
+    weights_NK = np.zeros((N, topk), dtype=np.float32)
+    if topk <= 0:
+        return target_tokens_NK, weights_NK, 0, 0, 0.0
+
+    student_pos_arr, teacher_offset_arr = _retained_position_arrays(mask_np, completion_len)
+    total_unskipped = int(student_pos_arr.size)
+    if total_unskipped == 0 or topk_all is None or skip_first_n_tokens >= total_unskipped:
+        return target_tokens_NK, weights_NK, total_unskipped, 0, 0.0
+
+    cand_student = student_pos_arr[skip_first_n_tokens:]
+    cand_teacher_offset = teacher_offset_arr[skip_first_n_tokens:]
+    available_teacher_rows = len(topk_all) - teacher_prompt_len
+    if available_teacher_rows <= 0:
+        return target_tokens_NK, weights_NK, total_unskipped, 0, 0.0
+
+    valid_count = int(np.searchsorted(cand_teacher_offset, available_teacher_rows, side="left"))
+    if valid_count == 0:
+        return target_tokens_NK, weights_NK, total_unskipped, 0, 0.0
+
+    cand_student_list = cand_student[:valid_count].tolist()
+    cand_teacher_list = (teacher_prompt_len + cand_teacher_offset[:valid_count]).tolist()
+    max_valid_rows = valid_count
+
+    # Fast path: all candidate rows have full top-K entries and no vocab filtering needed.
+    rows_list: list[list[tuple[int, float]]] = []
+    valid_student_pos: list[int] = []
+    uniform_full = True
+    for s_pos, t_pos in zip(cand_student_list, cand_teacher_list, strict=True):
+        entries = topk_all[t_pos]
+        if entries is None:
+            uniform_full = False
+            break
+        n_entries = len(entries)
+        if n_entries != topk:
+            if n_entries < topk:
+                uniform_full = False
+                break
+            entries = entries[:topk]
+        rows_list.append(entries)
+        valid_student_pos.append(s_pos)
+
+    if uniform_full and rows_list:
+        n_rows = len(rows_list)
+        tok_MK = np.fromiter(
+            map(_ITEMGETTER_0, itertools.chain.from_iterable(rows_list)),
+            dtype=np.int64,
+            count=n_rows * topk,
+        ).reshape(n_rows, topk)
+        if vocab_size is None or int(tok_MK.max()) < vocab_size:
+            lp_MK = torch.from_numpy(
+                np.fromiter(
+                    map(_ITEMGETTER_1, itertools.chain.from_iterable(rows_list)),
+                    dtype=np.float32,
+                    count=n_rows * topk,
+                ).reshape(n_rows, topk)
+            )
+            log_renorm_MK = torch.log_softmax(lp_MK, dim=1)
+            probs_MK = log_renorm_MK.exp()
+            entropy = -(probs_MK * log_renorm_MK).sum().item()
+            v_arr = np.asarray(valid_student_pos, dtype=np.intp)
+            target_tokens_NK[v_arr] = tok_MK
+            weights_NK[v_arr] = probs_MK.numpy()
+            return target_tokens_NK, weights_NK, total_unskipped, n_rows, entropy
+
+    # General vectorized path (handles None rows, short rows, and vocab_size filtering).
+    tok_buf = np.zeros((max_valid_rows, topk), dtype=np.int64)
+    lp_buf = np.full((max_valid_rows, topk), -np.inf, dtype=np.float32)
+    fallback_pos: list[int] = []
+    row_count = 0
+    for s_pos, t_pos in zip(cand_student_list, cand_teacher_list, strict=True):
+        entries = topk_all[t_pos]
+        if entries is None:
+            continue
+        sub = entries[:topk]
+        if vocab_size is None:
+            k_actual = len(sub)
+            if k_actual == 0:
+                continue
+            for j, (tok_id, lp) in enumerate(sub):
+                tok_buf[row_count, j] = tok_id
+                lp_buf[row_count, j] = lp
+        else:
+            k_actual = 0
+            for tok_id, lp in sub:
+                if tok_id < vocab_size:
+                    tok_buf[row_count, k_actual] = tok_id
+                    lp_buf[row_count, k_actual] = lp
+                    k_actual += 1
+            if k_actual == 0:
+                continue
+        fallback_pos.append(s_pos)
+        row_count += 1
+
+    if row_count == 0:
+        return target_tokens_NK, weights_NK, total_unskipped, 0, 0.0
+
+    lp_t = torch.from_numpy(lp_buf[:row_count])
+    log_renorm = torch.log_softmax(lp_t, dim=-1)
+    probs = log_renorm.exp()
+    safe_log_renorm = torch.where(probs > 0, log_renorm, 0.0)
+    entropy = -(probs * safe_log_renorm).sum().item()
+
+    v_arr = np.asarray(fallback_pos, dtype=np.intp)
+    target_tokens_NK[v_arr] = tok_buf[:row_count]
+    weights_NK[v_arr] = probs.numpy()
+    return target_tokens_NK, weights_NK, total_unskipped, row_count, entropy
+
+
+async def _fetch_teacher_topk_responses(
+    data_D: list[tinker.Datum],
+    metadata_D: list[dict[str, int]],
+    teacher_client: tinker.SamplingClient,
+    teacher_prompts_P: list[tinker.ModelInput],
+    topk: int,
+    max_context_length: int,
+) -> tuple[list[Any], list[int], list[int], list[np.ndarray], int]:
+    """Build teacher-forced sequences and fetch top-K prompt logprobs in parallel."""
+    teacher_forced_sequences_D: list[tinker.ModelInput] = []
+    teacher_prompt_lengths_D: list[int] = []
+    completion_lengths_D: list[int] = []
+    masks_D: list[np.ndarray] = []
+    truncated_count = 0
+
+    for i, datum in enumerate(data_D):
+        group_idx = metadata_D[i]["group_idx"]
+        teacher_prompt = teacher_prompts_P[group_idx]
+        mask_np = datum.loss_fn_inputs["mask"].to_numpy()
+
+        completion_tokens, teacher_prompt_len, _, was_truncated = _extract_completion_tokens(
+            datum, teacher_prompt, max_context_length
+        )
+        if was_truncated:
+            truncated_count += 1
+
+        masks_D.append(mask_np)
+        teacher_prompt_lengths_D.append(teacher_prompt_len)
+        if not completion_tokens:
+            teacher_forced_sequences_D.append(teacher_prompt)
+            completion_lengths_D.append(0)
+            continue
+
+        teacher_forced = _build_teacher_forced_sequence(teacher_prompt, completion_tokens)
+        teacher_forced_sequences_D.append(teacher_forced)
+        completion_lengths_D.append(len(completion_tokens))
+
+    topk_responses_D = await asyncio.gather(
+        *[
+            teacher_client.sample(
+                prompt=teacher_forced,
+                num_samples=1,
+                sampling_params=tinker.SamplingParams(max_tokens=1),
+                include_prompt_logprobs=True,
+                topk_prompt_logprobs=topk,
+            ).coroutine()
+            for teacher_forced in teacher_forced_sequences_D
+        ]
+    )
+    return (
+        topk_responses_D,
+        teacher_prompt_lengths_D,
+        completion_lengths_D,
+        masks_D,
+        truncated_count,
+    )
 
 
 @trace.scope
@@ -217,11 +421,15 @@ async def compute_sdft_advantages(
     teacher_full_sequences_D: list[tinker.ModelInput] = []
     teacher_prompt_lengths_D: list[int] = []
     completion_lengths_D: list[int] = []
+    masks_D: list[np.ndarray] = []
+    retained_positions_D: list[tuple[np.ndarray, np.ndarray]] = []
     truncated_count = 0
 
     for i, datum in enumerate(data_D):
         group_idx = metadata_D[i]["group_idx"]
         teacher_prompt = teacher_prompts_P[group_idx]
+        mask_np = datum.loss_fn_inputs["mask"].to_numpy()
+        masks_D.append(mask_np)
 
         completion_tokens, teacher_prompt_len, _, was_truncated = _extract_completion_tokens(
             datum, teacher_prompt, max_context_length
@@ -229,16 +437,17 @@ async def compute_sdft_advantages(
         if was_truncated:
             truncated_count += 1
 
+        completion_len = len(completion_tokens)
+        teacher_prompt_lengths_D.append(teacher_prompt_len)
+        completion_lengths_D.append(completion_len)
+        retained_positions_D.append(_retained_position_arrays(mask_np, completion_len))
+
         if not completion_tokens:
             teacher_full_sequences_D.append(teacher_prompt)
-            teacher_prompt_lengths_D.append(teacher_prompt_len)
-            completion_lengths_D.append(0)
             continue
 
         teacher_full = _build_teacher_forced_sequence(teacher_prompt, completion_tokens)
         teacher_full_sequences_D.append(teacher_full)
-        teacher_prompt_lengths_D.append(teacher_prompt_len)
-        completion_lengths_D.append(len(completion_tokens))
 
     # Compute teacher logprobs in parallel
     teacher_logprobs_D = await asyncio.gather(
@@ -248,51 +457,47 @@ async def compute_sdft_advantages(
         ]
     )
 
-    # Replace advantages with teacher_lp - student_lp
-    sampled_logprobs_D = [datum.loss_fn_inputs["logprobs"].to_torch() for datum in data_D]
-    float_masks_D = [datum.loss_fn_inputs["mask"].to_torch().float() for datum in data_D]
-
+    # Replace advantages with teacher_lp - student_lp (vectorized per datum)
     total_advantage_sum = 0.0
     total_mask_sum = 0.0
     total_teacher_lp_sum = 0.0
     total_student_lp_sum = 0.0
 
     for i, datum in enumerate(data_D):
-        mask = float_masks_D[i]
-        student_lp = sampled_logprobs_D[i]
-        teacher_prompt_len = teacher_prompt_lengths_D[i]
         completion_len = completion_lengths_D[i]
-
         if completion_len == 0:
             continue
 
-        raw_teacher_lps = teacher_logprobs_D[i]
-        teacher_completion_lps = [
-            lp if lp is not None else 0.0
-            for lp in raw_teacher_lps[teacher_prompt_len : teacher_prompt_len + completion_len]
-        ]
-        teacher_lp_tensor = torch.tensor(teacher_completion_lps, dtype=torch.float32)
+        mask_np = masks_D[i]
+        student_lp_np = datum.loss_fn_inputs["logprobs"].to_numpy()
+        teacher_prompt_len = teacher_prompt_lengths_D[i]
 
-        new_advantages = torch.zeros_like(mask)
-        positions = [
-            (student_pos, teacher_offset)
-            for student_pos, teacher_offset in _completion_positions(mask, completion_len)
-            if teacher_offset < len(teacher_lp_tensor)
-        ]
-        for student_pos, teacher_offset in positions:
-            new_advantages[student_pos] = (
-                teacher_lp_tensor[teacher_offset] - student_lp[student_pos]
+        raw_slice = teacher_logprobs_D[i][teacher_prompt_len : teacher_prompt_len + completion_len]
+        if None not in raw_slice:
+            teacher_lp_arr = np.asarray(raw_slice, dtype=np.float32)
+        else:
+            teacher_lp_arr = np.fromiter(
+                (0.0 if lp is None else lp for lp in raw_slice),
+                dtype=np.float32,
+                count=len(raw_slice),
             )
 
-        datum.loss_fn_inputs["advantages"] = tinker.TensorData.from_torch(new_advantages)
+        new_advantages = np.zeros(mask_np.shape[0], dtype=np.float32)
+        student_pos_arr, teacher_offset_arr = retained_positions_D[i]
+        valid_len = int(np.searchsorted(teacher_offset_arr, teacher_lp_arr.size, side="left"))
 
-        masked_advantages = new_advantages * mask
-        total_advantage_sum += masked_advantages.sum().item()
-        total_mask_sum += mask.sum().item()
-        total_teacher_lp_sum += (
-            teacher_lp_tensor[[teacher_offset for _, teacher_offset in positions]].sum().item()
-        )
-        total_student_lp_sum += sum(student_lp[student_pos].item() for student_pos, _ in positions)
+        if valid_len > 0:
+            s_pos = student_pos_arr[:valid_len]
+            t_off = teacher_offset_arr[:valid_len]
+            t_vals = teacher_lp_arr[t_off]
+            adv_vals = t_vals - student_lp_np[s_pos]
+            new_advantages[s_pos] = adv_vals
+            total_advantage_sum += float(np.dot(adv_vals, mask_np[s_pos]))
+            total_teacher_lp_sum += float(t_vals.sum(dtype=np.float64))
+            total_student_lp_sum += float(student_lp_np[s_pos].sum(dtype=np.float64))
+
+        total_mask_sum += float(mask_np.sum(dtype=np.float64))
+        datum.loss_fn_inputs["advantages"] = tinker.TensorData.from_numpy(new_advantages)
 
     metrics: dict[str, float] = {}
     if total_mask_sum > 0:
@@ -303,6 +508,146 @@ async def compute_sdft_advantages(
     metrics["sdft/num_datums"] = float(len(data_D))
 
     return metrics
+
+
+def _build_topk_datums_from_responses(
+    data_D: list[tinker.Datum],
+    topk_responses_D: Sequence[Any],
+    teacher_prompt_lengths_D: list[int],
+    completion_lengths_D: list[int],
+    masks_D: list[np.ndarray],
+    truncated_count: int,
+    topk: int,
+    vocab_size: int | None,
+    skip_first_n_tokens: int,
+    metric_count_key: str,
+    count_unskipped: bool,
+) -> tuple[list[tinker.Datum], dict[str, float]]:
+    """Renormalize teacher top-K responses across the batch and assemble datums.
+
+    Uses a batched pure-NumPy fast path when all active candidate rows for a
+    datum have full top-K entries (avoiding per-token PyTorch tensor allocations
+    and CPU OpenMP thread-pool contention), falling back per datum to
+    :func:`_renormalize_topk_datum` for ``None``/short rows or vocab filtering.
+    """
+    n_datums = len(data_D)
+    targets_list: list[np.ndarray | None] = [None] * n_datums
+    weights_list: list[np.ndarray | None] = [None] * n_datums
+    total_unskipped = 0.0
+    total_active = 0.0
+    total_teacher_entropy = 0.0
+
+    fast_items: list[tuple[int, np.ndarray, np.ndarray, np.ndarray]] = []
+    for i, datum in enumerate(data_D):
+        completion_len = completion_lengths_D[i]
+        topk_all = topk_responses_D[i].topk_prompt_logprobs
+        if topk > 0 and completion_len > 0 and topk_all is not None:
+            student_pos_arr, teacher_offset_arr = _retained_position_arrays(
+                masks_D[i], completion_len
+            )
+            n_retained = int(student_pos_arr.size)
+            if n_retained > 0 and skip_first_n_tokens < n_retained:
+                cand_student = student_pos_arr[skip_first_n_tokens:]
+                cand_teacher_offset = teacher_offset_arr[skip_first_n_tokens:]
+                available_teacher_rows = len(topk_all) - teacher_prompt_lengths_D[i]
+                if available_teacher_rows > 0:
+                    valid_count = int(
+                        np.searchsorted(cand_teacher_offset, available_teacher_rows, side="left")
+                    )
+                    if valid_count > 0:
+                        cand_student = cand_student[:valid_count]
+                        cand_teacher = (
+                            teacher_prompt_lengths_D[i] + cand_teacher_offset[:valid_count]
+                        )
+                        rows_list = [topk_all[t_pos] for t_pos in cand_teacher.tolist()]
+                        if all(r is not None and len(r) == topk for r in rows_list):
+                            tok_MK = np.fromiter(
+                                map(_ITEMGETTER_0, itertools.chain.from_iterable(rows_list)),
+                                dtype=np.int64,
+                                count=valid_count * topk,
+                            ).reshape(valid_count, topk)
+                            if vocab_size is None or int(tok_MK.max()) < vocab_size:
+                                lp_MK = np.fromiter(
+                                    map(_ITEMGETTER_1, itertools.chain.from_iterable(rows_list)),
+                                    dtype=np.float32,
+                                    count=valid_count * topk,
+                                ).reshape(valid_count, topk)
+                                total_unskipped += n_retained
+                                total_active += valid_count
+                                fast_items.append((i, cand_student, tok_MK, lp_MK))
+                                continue
+
+        target_tokens_NK, weights_NK, unskipped, active_count, entropy = _renormalize_topk_datum(
+            datum=datum,
+            mask_np=masks_D[i],
+            completion_len=completion_len,
+            teacher_prompt_len=teacher_prompt_lengths_D[i],
+            topk_all=topk_all,
+            topk=topk,
+            vocab_size=vocab_size,
+            skip_first_n_tokens=skip_first_n_tokens,
+        )
+        total_unskipped += unskipped
+        total_active += active_count
+        total_teacher_entropy += entropy
+        targets_list[i] = target_tokens_NK
+        weights_list[i] = weights_NK
+
+    if fast_items:
+        for chunk_start in range(0, len(fast_items), _TOPK_BATCH_CHUNK):
+            chunk = fast_items[chunk_start : chunk_start + _TOPK_BATCH_CHUNK]
+            if len(chunk) == 1:
+                lp_buf = chunk[0][3]
+            else:
+                lp_buf = np.concatenate([item[3] for item in chunk], axis=0)
+            probs_buf = np.empty_like(lp_buf)
+
+            # In-place log-softmax + probabilities to bound peak scratch memory.
+            row_max = lp_buf.max(axis=1, keepdims=True)
+            lp_buf -= row_max
+            np.exp(lp_buf, out=probs_buf)
+            sum_exp = probs_buf.sum(axis=1, keepdims=True)
+            probs_buf /= sum_exp
+            np.log(sum_exp, out=sum_exp)
+            lp_buf -= sum_exp
+            total_teacher_entropy += float(-(probs_buf * lp_buf).sum(dtype=np.float64))
+            del lp_buf
+
+            offset = 0
+            for i, v_arr, tok_MK, _ in chunk:
+                n_rows = v_arr.size
+                N = data_D[i].model_input.length
+                target_tokens_NK = np.zeros((N, topk), dtype=np.int64)
+                weights_NK = np.zeros((N, topk), dtype=np.float32)
+                target_tokens_NK[v_arr] = tok_MK
+                weights_NK[v_arr] = probs_buf[offset : offset + n_rows]
+                targets_list[i] = target_tokens_NK
+                weights_list[i] = weights_NK
+                offset += n_rows
+            del probs_buf
+
+    new_datums = [
+        tinker.Datum(
+            model_input=datum.model_input,
+            loss_fn_inputs={
+                "target_tokens": tinker.TensorData.from_numpy(targets_list[i]),  # type: ignore[arg-type]
+                "weights": tinker.TensorData.from_numpy(weights_list[i]),  # type: ignore[arg-type]
+            },
+        )
+        for i, datum in enumerate(data_D)
+    ]
+
+    metric_count = total_unskipped if count_unskipped else total_active
+    metrics: dict[str, float] = {
+        "sdft/teacher_truncated_count": float(truncated_count),
+        "sdft/num_datums": float(n_datums),
+        "sdft/topk": float(topk),
+    }
+    if metric_count > 0:
+        metrics[metric_count_key] = metric_count
+        metrics["sdft/mean_teacher_entropy"] = total_teacher_entropy / metric_count
+
+    return new_datums, metrics
 
 
 @trace.scope
@@ -354,136 +699,29 @@ async def build_topk_distillation_datums(
         loss_fn_inputs with ``target_tokens`` shape ``(N, K)`` and
         ``weights`` shape ``(N, K)``.
     """
-    # Step 1: Build teacher-forced sequences
-    teacher_forced_sequences_D: list[tinker.ModelInput] = []
-    teacher_prompt_lengths_D: list[int] = []
-    completion_lengths_D: list[int] = []
-    truncated_count = 0
-
-    for i, datum in enumerate(data_D):
-        group_idx = metadata_D[i]["group_idx"]
-        teacher_prompt = teacher_prompts_P[group_idx]
-
-        completion_tokens, teacher_prompt_len, _, was_truncated = _extract_completion_tokens(
-            datum, teacher_prompt, max_context_length
-        )
-        if was_truncated:
-            truncated_count += 1
-
-        if not completion_tokens:
-            teacher_forced_sequences_D.append(teacher_prompt)
-            teacher_prompt_lengths_D.append(teacher_prompt_len)
-            completion_lengths_D.append(0)
-            continue
-
-        teacher_forced = _build_teacher_forced_sequence(teacher_prompt, completion_tokens)
-        teacher_forced_sequences_D.append(teacher_forced)
-        teacher_prompt_lengths_D.append(teacher_prompt_len)
-        completion_lengths_D.append(len(completion_tokens))
-
-    # Step 2: Get top-K logprobs from teacher in parallel
-    topk_responses_D = await asyncio.gather(
-        *[
-            teacher_client.sample(
-                prompt=teacher_forced,
-                num_samples=1,
-                sampling_params=tinker.SamplingParams(max_tokens=1),
-                include_prompt_logprobs=True,
-                topk_prompt_logprobs=topk,
-            ).coroutine()
-            for teacher_forced in teacher_forced_sequences_D
-        ]
+    (
+        topk_responses_D,
+        teacher_prompt_lengths_D,
+        completion_lengths_D,
+        masks_D,
+        truncated_count,
+    ) = await _fetch_teacher_topk_responses(
+        data_D, metadata_D, teacher_client, teacher_prompts_P, topk, max_context_length
     )
 
-    # Step 3: Build new datums with (N, K) shaped target_tokens and weights.
-    # First pass: collect raw weights and count completion tokens per datum.
-    raw_datums: list[tuple[torch.Tensor, torch.Tensor, int]] = []  # (targets, weights, n_comp)
-    total_completion_tokens = 0.0
-    total_teacher_entropy = 0.0
-
-    for i, datum in enumerate(data_D):
-        mask = datum.loss_fn_inputs["mask"].to_torch()
-        N = datum.model_input.length
-        completion_len = completion_lengths_D[i]
-        teacher_prompt_len = teacher_prompt_lengths_D[i]
-        positions = _completion_positions(mask, completion_len)
-
-        target_tokens_NK = torch.zeros(N, topk, dtype=torch.long)
-        weights_NK = torch.zeros(N, topk, dtype=torch.float32)
-        n_completion_positions = 0
-
-        if positions:
-            topk_all = topk_responses_D[i].topk_prompt_logprobs
-
-            for t, (student_pos, teacher_offset) in enumerate(positions):
-                # Skip first N completion tokens (reference skips 3)
-                if t < skip_first_n_tokens:
-                    continue
-
-                teacher_pos = teacher_prompt_len + teacher_offset
-
-                if topk_all is None or teacher_pos >= len(topk_all):
-                    continue
-                topk_entries = topk_all[teacher_pos]
-                if topk_entries is None:
-                    continue
-
-                # Filter out token IDs that exceed the student's vocab size
-                # (teacher sampling may return IDs for special/added tokens)
-                filtered = [
-                    (tok_id, lp)
-                    for tok_id, lp in topk_entries[:topk]
-                    if vocab_size is None or tok_id < vocab_size
-                ]
-                if not filtered:
-                    continue
-
-                k_actual = len(filtered)
-                token_ids = torch.tensor([tok_id for tok_id, _ in filtered], dtype=torch.long)
-                logprobs = torch.tensor([lp for _, lp in filtered], dtype=torch.float32)
-
-                # Renormalize over top-K via logsumexp
-                logprobs -= torch.logsumexp(logprobs, dim=0)
-                probs = logprobs.exp()
-
-                target_tokens_NK[student_pos, :k_actual] = token_ids
-                weights_NK[student_pos, :k_actual] = probs
-                n_completion_positions += 1
-
-                # Teacher entropy for monitoring (H = -sum p log p)
-                total_teacher_entropy += -(probs * logprobs).sum().item()
-
-            total_completion_tokens += len(positions)
-
-        raw_datums.append((target_tokens_NK, weights_NK, n_completion_positions))
-
-    # No weight normalization — Tinker's CE loss uses raw sum, same convention
-    # as the SFT loss. Both produce gradients proportional to num_tokens * lr.
-    # Use the same LR range for both.
-    new_datums: list[tinker.Datum] = []
-
-    for i, datum in enumerate(data_D):
-        target_tokens_NK, weights_NK, n_comp = raw_datums[i]
-
-        new_datum = tinker.Datum(
-            model_input=datum.model_input,
-            loss_fn_inputs={
-                "target_tokens": tinker.TensorData.from_torch(target_tokens_NK),
-                "weights": tinker.TensorData.from_torch(weights_NK),
-            },
-        )
-        new_datums.append(new_datum)
-
-    metrics: dict[str, float] = {
-        "sdft/teacher_truncated_count": float(truncated_count),
-        "sdft/num_datums": float(len(data_D)),
-        "sdft/topk": float(topk),
-    }
-    if total_completion_tokens > 0:
-        metrics["sdft/total_completion_tokens"] = total_completion_tokens
-        metrics["sdft/mean_teacher_entropy"] = total_teacher_entropy / total_completion_tokens
-
-    return new_datums, metrics
+    return _build_topk_datums_from_responses(
+        data_D=data_D,
+        topk_responses_D=topk_responses_D,
+        teacher_prompt_lengths_D=teacher_prompt_lengths_D,
+        completion_lengths_D=completion_lengths_D,
+        masks_D=masks_D,
+        truncated_count=truncated_count,
+        topk=topk,
+        vocab_size=vocab_size,
+        skip_first_n_tokens=skip_first_n_tokens,
+        metric_count_key="sdft/total_completion_tokens",
+        count_unskipped=True,
+    )
 
 
 @trace.scope
@@ -515,117 +753,29 @@ async def build_reverse_kl_datums(
 
         L = sum_t sum_{k in S_t} p_renorm(x_k|t) * sg[log p_renorm - log q_renorm]
     """
-    teacher_forced_sequences_D: list[tinker.ModelInput] = []
-    teacher_prompt_lengths_D: list[int] = []
-    completion_lengths_D: list[int] = []
-    truncated_count = 0
-
-    for i, datum in enumerate(data_D):
-        group_idx = metadata_D[i]["group_idx"]
-        teacher_prompt = teacher_prompts_P[group_idx]
-
-        completion_tokens, teacher_prompt_len, _, was_truncated = _extract_completion_tokens(
-            datum, teacher_prompt, max_context_length
-        )
-        if was_truncated:
-            truncated_count += 1
-
-        if not completion_tokens:
-            teacher_forced_sequences_D.append(teacher_prompt)
-            teacher_prompt_lengths_D.append(teacher_prompt_len)
-            completion_lengths_D.append(0)
-            continue
-
-        teacher_forced = _build_teacher_forced_sequence(teacher_prompt, completion_tokens)
-        teacher_forced_sequences_D.append(teacher_forced)
-        teacher_prompt_lengths_D.append(teacher_prompt_len)
-        completion_lengths_D.append(len(completion_tokens))
-
-    topk_responses_D = await asyncio.gather(
-        *[
-            teacher_client.sample(
-                prompt=teacher_forced,
-                num_samples=1,
-                sampling_params=tinker.SamplingParams(max_tokens=1),
-                include_prompt_logprobs=True,
-                topk_prompt_logprobs=topk,
-            ).coroutine()
-            for teacher_forced in teacher_forced_sequences_D
-        ]
+    (
+        topk_responses_D,
+        teacher_prompt_lengths_D,
+        completion_lengths_D,
+        masks_D,
+        truncated_count,
+    ) = await _fetch_teacher_topk_responses(
+        data_D, metadata_D, teacher_client, teacher_prompts_P, topk, max_context_length
     )
 
-    new_datums: list[tinker.Datum] = []
-    total_positions = 0.0
-    total_teacher_entropy = 0.0
-
-    for i, datum in enumerate(data_D):
-        mask = datum.loss_fn_inputs["mask"].to_torch()
-        N = datum.model_input.length
-        completion_len = completion_lengths_D[i]
-        teacher_prompt_len = teacher_prompt_lengths_D[i]
-        positions = _completion_positions(mask, completion_len)
-
-        target_tokens_NK = torch.zeros(N, topk, dtype=torch.long)
-        # All slots start at 0 (masked). Valid slots get the renormalized
-        # teacher probability; masked positions and unused slots keep 0.
-        weights_NK = torch.zeros(N, topk, dtype=torch.float32)
-
-        if positions:
-            topk_all = topk_responses_D[i].topk_prompt_logprobs
-
-            for t, (student_pos, teacher_offset) in enumerate(positions):
-                if t < skip_first_n_tokens:
-                    continue
-
-                teacher_pos = teacher_prompt_len + teacher_offset
-
-                if topk_all is None or teacher_pos >= len(topk_all):
-                    continue
-                topk_entries = topk_all[teacher_pos]
-                if topk_entries is None:
-                    continue
-
-                filtered = [
-                    (tok_id, lp)
-                    for tok_id, lp in topk_entries[:topk]
-                    if vocab_size is None or tok_id < vocab_size
-                ]
-                if not filtered:
-                    continue
-
-                k_actual = len(filtered)
-                token_ids = torch.tensor([tok_id for tok_id, _ in filtered], dtype=torch.long)
-                raw_lps = torch.tensor([lp for _, lp in filtered], dtype=torch.float32)
-
-                teacher_log_renorm = raw_lps - torch.logsumexp(raw_lps, dim=0)
-                teacher_probs = teacher_log_renorm.exp()
-
-                target_tokens_NK[student_pos, :k_actual] = token_ids
-                weights_NK[student_pos, :k_actual] = teacher_probs
-
-                total_teacher_entropy += -(teacher_probs * teacher_log_renorm).sum().item()
-                total_positions += 1
-
-        new_datums.append(
-            tinker.Datum(
-                model_input=datum.model_input,
-                loss_fn_inputs={
-                    "target_tokens": tinker.TensorData.from_torch(target_tokens_NK),
-                    "weights": tinker.TensorData.from_torch(weights_NK),
-                },
-            )
-        )
-
-    metrics: dict[str, float] = {
-        "sdft/teacher_truncated_count": float(truncated_count),
-        "sdft/num_datums": float(len(data_D)),
-        "sdft/topk": float(topk),
-    }
-    if total_positions > 0:
-        metrics["sdft/total_completion_positions"] = total_positions
-        metrics["sdft/mean_teacher_entropy"] = total_teacher_entropy / total_positions
-
-    return new_datums, metrics
+    return _build_topk_datums_from_responses(
+        data_D=data_D,
+        topk_responses_D=topk_responses_D,
+        teacher_prompt_lengths_D=teacher_prompt_lengths_D,
+        completion_lengths_D=completion_lengths_D,
+        masks_D=masks_D,
+        truncated_count=truncated_count,
+        topk=topk,
+        vocab_size=vocab_size,
+        skip_first_n_tokens=skip_first_n_tokens,
+        metric_count_key="sdft/total_completion_positions",
+        count_unskipped=False,
+    )
 
 
 def reverse_kl_custom_loss(
@@ -657,35 +807,29 @@ def reverse_kl_custom_loss(
         weights_NK = datum.loss_fn_inputs["weights"].to_torch()  # q_renorm or 0
 
         slot_mask_NK = weights_NK > 0  # (N, K)
-        position_mask_N = slot_mask_NK.any(dim=-1).float()  # (N,)
+        pos_count = float(slot_mask_NK.any(dim=-1).sum().item())
+        if pos_count == 0.0:
+            if student_logp_NK.requires_grad:
+                total_loss = total_loss + student_logp_NK.sum() * 0.0
+            continue
 
-        # Reconstruct log q_renorm safely; clamp away from 0 for the log op.
-        safe_weights = weights_NK.clamp(min=1e-30)
-        teacher_log_renorm_NK = torch.where(
-            slot_mask_NK, torch.log(safe_weights), torch.zeros_like(weights_NK)
-        )
-
-        neg_inf = torch.full_like(student_logp_NK, float("-inf"))
-        masked_logp = torch.where(slot_mask_NK, student_logp_NK, neg_inf)
+        slot_mask_f = slot_mask_NK.to(dtype=student_logp_NK.dtype)
+        masked_logp = student_logp_NK.masked_fill(~slot_mask_NK, float("-inf"))
         log_p_renorm = torch.log_softmax(masked_logp, dim=-1)
-        # Invalid slots land at 0 here (→ p_renorm=1), but are zeroed below via slot_mask_NK.
         log_p_renorm = torch.nan_to_num(log_p_renorm, nan=0.0, neginf=0.0)
-        p_renorm = log_p_renorm.exp()
+        p_renorm = log_p_renorm.exp() * slot_mask_f
 
-        adv_NK = (log_p_renorm - teacher_log_renorm_NK).detach()
-        per_pos_NK = p_renorm * adv_NK * slot_mask_NK.float()
-        per_pos_N = per_pos_NK.sum(dim=-1)
-        loss_d = (per_pos_N * position_mask_N).sum()
+        with torch.no_grad():
+            teacher_log_renorm_NK = weights_NK.clamp(min=1e-30).log_().mul_(slot_mask_f)
+
+        diff_NK = log_p_renorm - teacher_log_renorm_NK
+        loss_d = (p_renorm * diff_NK.detach()).sum()
         total_loss = total_loss + loss_d
 
         with torch.no_grad():
-            kl_NK = p_renorm * (log_p_renorm - teacher_log_renorm_NK) * slot_mask_NK.float()
-            per_pos_kl = kl_NK.sum(dim=-1)
-            sum_kl += (per_pos_kl * position_mask_N).sum().item()
-            ent_NK = -(p_renorm * log_p_renorm * slot_mask_NK.float())
-            per_pos_ent = ent_NK.sum(dim=-1)
-            sum_student_entropy += (per_pos_ent * position_mask_N).sum().item()
-            sum_positions += position_mask_N.sum().item()
+            sum_kl += (p_renorm * diff_NK).sum().item()
+            sum_student_entropy += -(p_renorm * log_p_renorm).sum().item()
+            sum_positions += pos_count
 
     metrics: dict[str, float] = {"sdft/reverse_kl_loss": total_loss.item()}
     if sum_positions > 0:
