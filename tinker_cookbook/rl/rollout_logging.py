@@ -7,11 +7,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import tinker
+
 from tinker_cookbook.rl.types import TrajectoryGroup
 from tinker_cookbook.utils.deprecation import deprecated
 from tinker_cookbook.utils.misc_utils import safezip
 
 logger = logging.getLogger(__name__)
+
+_JSON_PRIMITIVE_TYPES = frozenset((float, int, str, bool, type(None)))
+_JSON_SEQUENCE_TYPES = frozenset((list, tuple))
+_ModelInput = tinker.ModelInput
+_EncodedTextChunk = tinker.EncodedTextChunk
 
 
 @dataclass(frozen=True)
@@ -53,20 +60,80 @@ class RolloutSummaryGroup:
     sampling_client_step: int | None = None
 
 
-def _json_safe(value: Any) -> Any:
-    """Convert values to JSON-serializable form."""
-    if value is None or isinstance(value, (str, bool, int, float)):
-        return value
-    if isinstance(value, dict):
-        return {str(k): _json_safe(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_json_safe(v) for v in value]
+def _json_safe_fallback(value: Any) -> Any:
     if hasattr(value, "item"):
         try:
             return value.item()
         except Exception:
             logger.debug("Failed to convert %r via .item(), falling back to str()", type(value))
     return str(value)
+
+
+def _json_safe_dict(value: dict[Any, Any]) -> dict[str, Any]:
+    if type(value) is dict:
+        if not value:
+            return {}
+        out = value.copy()
+        has_non_str_key = False
+        for k, v in value.items():
+            if type(k) is str:
+                if type(v) not in _JSON_PRIMITIVE_TYPES:
+                    out[k] = _json_safe(v)
+            else:
+                has_non_str_key = True
+                del out[k]
+                out[str(k)] = v if type(v) in _JSON_PRIMITIVE_TYPES else _json_safe(v)
+        if has_non_str_key:
+            return {str(k): _json_safe(v) for k, v in value.items()}
+        return out
+    return {str(k): _json_safe(v) for k, v in value.items()}
+
+
+def _json_safe(value: Any) -> Any:
+    """Convert values to JSON-serializable form."""
+    t = type(value)
+    if t in _JSON_PRIMITIVE_TYPES:
+        return value
+    if t is dict:
+        if not value:
+            return {}
+        out = value.copy()
+        has_non_str_key = False
+        for k, v in value.items():
+            if type(k) is str:
+                if type(v) not in _JSON_PRIMITIVE_TYPES:
+                    out[k] = _json_safe(v)
+            else:
+                has_non_str_key = True
+                del out[k]
+                out[str(k)] = v if type(v) in _JSON_PRIMITIVE_TYPES else _json_safe(v)
+        if has_non_str_key:
+            return {str(k): _json_safe(v) for k, v in value.items()}
+        return out
+    if t in _JSON_SEQUENCE_TYPES:
+        if not value:
+            return []
+        return [v if type(v) in _JSON_PRIMITIVE_TYPES else _json_safe(v) for v in value]
+    if isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    return _json_safe_fallback(value)
+
+
+def _model_input_length(ob: Any) -> int:
+    if type(ob) is _ModelInput:
+        chunks = ob.chunks
+        n_chunks = len(chunks)
+        if n_chunks == 1:
+            c0 = chunks[0]
+            if type(c0) is _EncodedTextChunk:
+                return len(c0.tokens)
+        elif n_chunks == 0:
+            return 0
+    return int(ob.length)
 
 
 def serialize_rollout_summaries(
@@ -104,44 +171,58 @@ def serialize_rollout_summaries(
         List of JSON-serializable rollout summary records, one per trajectory.
     """
     records: list[dict[str, Any]] = []
+    prims = _JSON_PRIMITIVE_TYPES
+    safe = _json_safe
+    safe_dict = _json_safe_dict
+    ob_len = _model_input_length
+
     for group_idx, (trajectory_group, tags) in enumerate(safezip(trajectory_groups_P, taglist_P)):
         total_rewards_G = trajectory_group.get_total_rewards()
+        final_rewards_G = trajectory_group.final_rewards_G
+        metrics_G = trajectory_group.metrics_G
         sampling_step = (
             sampling_client_steps_P[group_idx] if sampling_client_steps_P is not None else None
         )
+        if sampling_step is not None and type(sampling_step) not in prims:
+            sampling_step = safe(sampling_step)
+        group_tags = [t if type(t) is str else safe(t) for t in tags]
 
         for traj_idx, trajectory in enumerate(trajectory_group.trajectories_G):
-            steps = []
-            for step_idx, transition in enumerate(trajectory.transitions):
-                steps.append(
-                    {
-                        "step_idx": step_idx,
-                        "ob_len": transition.ob.length,
-                        "ac_len": len(transition.ac.tokens),
-                        "reward": transition.reward,
-                        "episode_done": transition.episode_done,
-                        "metrics": transition.metrics,
-                        "logs": transition.logs,
-                    }
-                )
-
+            steps = [
+                {
+                    "step_idx": step_idx,
+                    "ob_len": ob_len(transition.ob),
+                    "ac_len": len(transition.ac.tokens),
+                    "reward": transition.reward
+                    if type(transition.reward) in prims
+                    else safe(transition.reward),
+                    "episode_done": transition.episode_done,
+                    "metrics": safe_dict(transition.metrics),
+                    "logs": safe_dict(transition.logs),
+                }
+                for step_idx, transition in enumerate(trajectory.transitions)
+            ]
+            total_reward = total_rewards_G[traj_idx]
+            final_reward = final_rewards_G[traj_idx]
             records.append(
-                _json_safe(
-                    {
-                        "schema_version": 1,
-                        "split": split,
-                        "iteration": iteration,
-                        "group_idx": group_idx,
-                        "traj_idx": traj_idx,
-                        "tags": list(tags),
-                        "sampling_client_step": sampling_step,
-                        "total_reward": total_rewards_G[traj_idx],
-                        "final_reward": trajectory_group.final_rewards_G[traj_idx],
-                        "trajectory_metrics": trajectory_group.metrics_G[traj_idx],
-                        "steps": steps,
-                        "final_ob_len": trajectory.final_ob.length,
-                    }
-                )
+                {
+                    "schema_version": 1,
+                    "split": split,
+                    "iteration": iteration,
+                    "group_idx": group_idx,
+                    "traj_idx": traj_idx,
+                    "tags": group_tags.copy(),
+                    "sampling_client_step": sampling_step,
+                    "total_reward": total_reward
+                    if type(total_reward) in prims
+                    else safe(total_reward),
+                    "final_reward": final_reward
+                    if type(final_reward) in prims
+                    else safe(final_reward),
+                    "trajectory_metrics": safe_dict(metrics_G[traj_idx]),
+                    "steps": steps,
+                    "final_ob_len": ob_len(trajectory.final_ob),
+                }
             )
     return records
 
