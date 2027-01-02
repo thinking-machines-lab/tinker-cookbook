@@ -6,8 +6,10 @@ and computing training metrics.
 """
 
 import asyncio
+import math
 from typing import Any, cast
 
+import numpy as np
 import tinker
 import torch
 
@@ -88,34 +90,64 @@ def compute_kl_sample_train(
             - ``optim/sample_train_max_abs_diff``: Largest absolute logprob difference.
             - ``optim/entropy``: Estimated entropy of the sampling distribution.
     """
-    all_diffs: list[torch.Tensor] = []
-    all_sampling_logprobs: list[torch.Tensor] = []
+    total_diff = 0.0
+    total_sq_diff = 0.0
+    total_sampling_lp = 0.0
+    mismatch_count = 0
+    max_abs_diff = 0.0
+    total_tokens = 0
 
     for datum, training_logprobs in safezip(data_D, training_logprobs_D):
         # Get logprobs from sampling
         sampling_logprobs = datum.loss_fn_inputs["logprobs"].to_torch()
         action_mask = datum.loss_fn_inputs["mask"].to_torch() > 0
-        # Extract only action token logprobs
-        sampling_logprobs_actions = sampling_logprobs[action_mask]
-        training_logprobs_actions = training_logprobs[action_mask]
 
-        if len(sampling_logprobs_actions) > 0:
-            logprob_diff = sampling_logprobs_actions - training_logprobs_actions
-            all_diffs.append(logprob_diff)
-            all_sampling_logprobs.append(sampling_logprobs_actions)
+        if (
+            sampling_logprobs.device.type == "cpu"
+            and training_logprobs.device.type == "cpu"
+            and sampling_logprobs.dtype in (torch.float32, torch.float64)
+            and training_logprobs.dtype in (torch.float32, torch.float64)
+        ):
+            s_np = sampling_logprobs.detach().numpy()
+            t_np = training_logprobs.detach().numpy()
+            m_np = action_mask.detach().numpy()
+            n_actions = int(np.count_nonzero(m_np))
+            if n_actions > 0:
+                total_sampling_lp += float(np.sum(s_np, where=m_np, dtype=np.float64))
+                diff = np.subtract(s_np, t_np)
+                np.logical_not(m_np, out=m_np)
+                diff[m_np] = 0.0
+                total_diff += float(diff.sum(dtype=np.float64))
+                total_sq_diff += float(np.dot(diff, diff))
+                mismatch_count += int(np.count_nonzero(diff))
+                np.abs(diff, out=diff)
+                datum_max = float(diff.max())
+                if math.isnan(datum_max) or datum_max > max_abs_diff:
+                    max_abs_diff = datum_max
+                total_tokens += n_actions
+        else:
+            n_actions = int(torch.count_nonzero(action_mask).item())
+            if n_actions > 0:
+                diff_t = sampling_logprobs - training_logprobs
+                masked_diff = diff_t.masked_fill(~action_mask, 0.0)
+                total_diff += masked_diff.sum().item()
+                total_sq_diff += masked_diff.dot(masked_diff).item()
+                mismatch_count += int(torch.count_nonzero(masked_diff).item())
+                datum_max = masked_diff.abs().max().item()
+                if math.isnan(datum_max) or datum_max > max_abs_diff:
+                    max_abs_diff = datum_max
+                total_sampling_lp += sampling_logprobs.masked_fill(~action_mask, 0.0).sum().item()
+                total_tokens += n_actions
 
-    assert all_diffs
-    flat_diffs = torch.cat(all_diffs)
-    kl_sample_train_v1 = flat_diffs.mean().item()
-    kl_sample_train_v2 = 0.5 * (flat_diffs**2).mean().item()
-
-    flat_sampling_logprobs = torch.cat(all_sampling_logprobs)
-    entropy_sample = -flat_sampling_logprobs.mean().item()
+    assert total_tokens > 0
+    kl_sample_train_v1 = total_diff / total_tokens
+    kl_sample_train_v2 = 0.5 * total_sq_diff / total_tokens
+    entropy_sample = -total_sampling_lp / total_tokens
     return {
         "optim/kl_sample_train_v1": kl_sample_train_v1,
         "optim/kl_sample_train_v2": kl_sample_train_v2,
-        "optim/sample_train_mismatch_frac": (flat_diffs != 0).float().mean().item(),
-        "optim/sample_train_max_abs_diff": flat_diffs.abs().max().item(),
+        "optim/sample_train_mismatch_frac": mismatch_count / total_tokens,
+        "optim/sample_train_max_abs_diff": max_abs_diff,
         "optim/entropy": entropy_sample,
     }
 
@@ -235,7 +267,9 @@ def discounted_future_sum_vectorized(x: torch.Tensor, gamma: float) -> torch.Ten
     """Compute discounted sum of future values for each position.
 
     For position i, computes: ``sum_{k=0}^{T-1-i} gamma^k * x[i+k]``.
-    Uses a single backward pass for O(T) computation.
+    Uses ``flip -> cumsum -> flip`` for ``gamma == 1.0`` and an exact
+    ``O(T log T)`` Hillis-Steele doubling scan for ``0 < gamma < 1``, avoiding
+    per-token Python kernel launches and avoiding any division by ``gamma^k``.
 
     Args:
         x (torch.Tensor): 1D tensor of values.
@@ -245,12 +279,42 @@ def discounted_future_sum_vectorized(x: torch.Tensor, gamma: float) -> torch.Ten
         torch.Tensor: 1D tensor of the same shape as ``x``, where each element
             is the discounted sum of current and future values.
     """
-    result = torch.empty_like(x)
-    running = torch.zeros(1, dtype=x.dtype, device=x.device)
-    for t in range(len(x) - 1, -1, -1):
-        running = x[t] + gamma * running
-        result[t] = running
-    return result
+    n = x.numel()
+    if n <= 1 or gamma == 0.0:
+        return x.clone()
+    if gamma == 1.0:
+        if x.device.type == "cpu" and x.dtype in (torch.float32, torch.float64):
+            arr = x.detach().numpy()
+            return torch.from_numpy(np.cumsum(arr[::-1])[::-1].copy())
+        return x.flip(0).cumsum(0).flip(0)
+
+    if x.device.type == "cpu" and x.dtype in (torch.float32, torch.float64):
+        arr = x.detach().numpy().copy()
+        tmp = np.empty_like(arr)
+        dt = arr.dtype.type
+        g = gamma
+        step = 1
+        while step < n:
+            out_len = n - step
+            t_view = tmp[:out_len]
+            np.multiply(arr[step:], dt(g), out=t_view)
+            arr[:out_len] += t_view
+            g *= g
+            step <<= 1
+        return torch.from_numpy(arr)
+
+    y = x.clone()
+    tmp = torch.empty_like(x)
+    g = gamma
+    step = 1
+    while step < n:
+        out_len = n - step
+        t_view = tmp[:out_len]
+        torch.mul(y[step:], g, out=t_view)
+        y[:out_len].add_(t_view)
+        g *= g
+        step <<= 1
+    return y
 
 
 def compute_sampling_client_metrics(
