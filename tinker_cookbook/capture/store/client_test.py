@@ -606,3 +606,87 @@ def test_capture_to_store_thread_instrumentation_nesting(
     finally:
         propagate.uninstrument_threads()
     assert threading.Thread.start is original_start
+
+
+def test_store_sink_single_pass_avoids_double_encoding_on_post(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Single-pass encode-and-POST serializes each leaf chunk once (not twice),
+    respects _MAX_POST_BYTES, and preserves exact item order."""
+    from tinker_cookbook.capture.store import client as client_mod
+
+    posted: list[tuple[str, bytes]] = []
+    encode_calls = 0
+    real_encode = client_mod._COMPACT_JSON_ENCODE
+
+    def counting_encode(obj: Any) -> str:
+        nonlocal encode_calls
+        encode_calls += 1
+        return real_encode(obj)
+
+    def fake_raw_post(url: str, data: bytes, timeout: float) -> dict[str, Any]:
+        posted.append((url, data))
+        return {"inserted": 0, "deduped": 0}
+
+    monkeypatch.setattr(client_mod, "_COMPACT_JSON_ENCODE", counting_encode)
+    monkeypatch.setattr(client_mod, "_post_raw_json", fake_raw_post)
+    monkeypatch.setattr(client_mod, "_MAX_POST_BYTES", 45_000)
+
+    big_tokens = list(range(3_000))
+    records = [
+        _sample_record(seq_id=i, samples=[{"tokens": big_tokens, "logprobs": None}])
+        for i in range(4)
+    ]
+    StoreSink("http://127.0.0.1:1").export(records)
+
+    # Each leaf chunk is encoded once for both sizing and POSTing (zero double-encode
+    # at leaves: 1 split + 2 leaves = 3 encodes vs 4+ with separate size probes).
+    assert len(posted) == 2
+    assert encode_calls == 3
+    recovered_ids: list[int] = []
+    for url, body in posted:
+        assert url == "http://127.0.0.1:1/ingest/wire"
+        assert len(body) <= 45_000
+        parsed = json.loads(body)
+        for row in parsed["rows"]:
+            recovered_ids.append(row["seq_id"])
+    assert recovered_ids == [0, 1, 2, 3]
+
+
+def test_store_sink_single_pass_handles_413_and_single_oversized_item(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reactive HTTP 413 splits the already-chunked batch in half, and a single
+    item larger than _MAX_POST_BYTES is still delivered without infinite recursion."""
+    import urllib.error
+
+    from tinker_cookbook.capture.store import client as client_mod
+
+    delivered_counts: list[int] = []
+
+    def fake_raw_post(url: str, data: bytes, timeout: float) -> dict[str, Any]:
+        n = len(json.loads(data)["rows"])
+        if n > 2:
+            raise urllib.error.HTTPError(url, 413, "Payload Too Large", None, None)  # type: ignore[arg-type]
+        delivered_counts.append(n)
+        return {"inserted": n, "deduped": 0}
+
+    monkeypatch.setattr(client_mod, "_post_raw_json", fake_raw_post)
+    monkeypatch.setattr(client_mod, "_MAX_POST_BYTES", 8 * 1024 * 1024)
+    StoreSink("http://127.0.0.1:1").export([_sample_record(seq_id=i) for i in range(3)])
+    assert sum(delivered_counts) == 6
+    assert all(n <= 2 for n in delivered_counts)
+
+    # Single item exceeding _MAX_POST_BYTES still posts once cleanly.
+    single_posted: list[int] = []
+    monkeypatch.setattr(client_mod, "_MAX_POST_BYTES", 100)
+    monkeypatch.setattr(
+        client_mod,
+        "_post_raw_json",
+        lambda url, data, timeout: (single_posted.append(len(data)), {"inserted": 1})[1],
+    )
+    StoreSink("http://127.0.0.1:1").export(
+        [_sample_record(seq_id=99, samples=[{"tokens": list(range(500)), "logprobs": None}])]
+    )
+    assert len(single_posted) == 1
+    assert single_posted[0] > 100
