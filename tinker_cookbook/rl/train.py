@@ -66,6 +66,12 @@ from tinker_cookbook.rl.rollouts import (
     do_group_rollout_and_filter_constant_reward,
     set_rollout_executor,
 )
+from tinker_cookbook.rl.triage import (
+    TriageConfig,
+    aggregate_triage_metrics,
+    make_triage_loss_fn,
+    validate_triage_loss_config,
+)
 from tinker_cookbook.rl.types import (
     RLDataset,
     RLDatasetBuilder,
@@ -314,6 +320,7 @@ async def train_step(
     loss_fn: LossFnType,
     loss_fn_config: dict[str, Any] | None = None,
     metrics: dict[str, Any] | None = None,
+    triage: TriageConfig | None = None,
 ) -> list[torch.Tensor]:
     """Train the model on collected trajectories.
 
@@ -335,7 +342,8 @@ async def train_step(
         loss_fn_config (dict[str, Any] | None): Extra configuration passed
             to the loss function. Defaults to None.
         metrics (dict[str, Any] | None): If provided, optimizer metrics from
-            the final optim_step are merged into this dict in-place.
+            the final optim_step and any pooled TRIAGE diagnostics are merged in-place.
+        triage: Optional Gate and Repair settings for PPO or importance sampling.
 
     Returns:
         list[torch.Tensor]: Per-datum training log-probabilities returned by
@@ -359,6 +367,7 @@ async def train_step(
         loss_fn,
         loss_fn_config=loss_fn_config,
         metrics=metrics,
+        triage=triage,
     )
     return training_logprobs_D
 
@@ -373,6 +382,7 @@ async def _train_step_and_publish(
     metrics: dict[str, Any] | None = None,
     publish_kind: SamplingClientKind | None = None,
     record_stability_info: bool = False,
+    triage: TriageConfig | None = None,
 ) -> tuple[list[torch.Tensor], Awaitable[tinker.SamplingClient] | None]:
     """:func:`train_step`, optionally publishing the updated weights.
 
@@ -381,30 +391,37 @@ async def _train_step_and_publish(
     the save lands on the same clock cycle. The returned future must be
     awaited by the caller. With no data, nothing is trained or published.
     """
+    custom_loss_fn = None
+    triage_metrics: list[dict[str, float]] | None = None
+    if triage is not None:
+        custom_loss_fn = make_triage_loss_fn(triage, loss_fn=loss_fn, loss_fn_config=loss_fn_config)
+        if metrics is not None:
+            triage_metrics = []
     _check_provenance(data_D, loss_fn)
-    batches = split_list(data_D, min(num_substeps, len(data_D)))
-    if not batches:
+    if not data_D:
         return [], None
+    batches = split_list(data_D, min(num_substeps, len(data_D)))
 
     adam_params = tinker.AdamParams(learning_rate=learning_rate, beta1=0.9, beta2=0.95, eps=1e-8)
     training_logprobs_D: list[torch.Tensor] = []
     optim_result: tinker.OptimStepResponse | None = None
     publish_future: Awaitable[tinker.SamplingClient] | None = None
 
+    def submit(batch: list[tinker.Datum]) -> tinker.APIFuture[tinker.ForwardBackwardOutput]:
+        if custom_loss_fn is not None:
+            return training_client.forward_backward_custom(batch, custom_loss_fn)
+        return training_client.forward_backward(
+            [_remove_mask(d) for d in batch], loss_fn=loss_fn, loss_fn_config=loss_fn_config
+        )
+
     # Enqueue first batch
-    fwd_bwd_future = training_client.forward_backward(
-        [_remove_mask(d) for d in batches[0]], loss_fn=loss_fn, loss_fn_config=loss_fn_config
-    )
+    fwd_bwd_future = submit(batches[0])
     optim_future = training_client.optim_step(adam_params)
 
     for i in range(len(batches)):
         # Enqueue next batch before consuming current results (to stay on same clock cycle)
         if i + 1 < len(batches):
-            next_fwd_bwd_future = training_client.forward_backward(
-                [_remove_mask(d) for d in batches[i + 1]],
-                loss_fn=loss_fn,
-                loss_fn_config=loss_fn_config,
-            )
+            next_fwd_bwd_future = submit(batches[i + 1])
             next_optim_future = training_client.optim_step(adam_params)
         else:
             next_fwd_bwd_future = None
@@ -417,6 +434,8 @@ async def _train_step_and_publish(
             )
         # Consume current results
         fwd_bwd_result = await fwd_bwd_future
+        if triage_metrics is not None and fwd_bwd_result.metrics:
+            triage_metrics.append(fwd_bwd_result.metrics)
         training_logprobs_D.extend(_training_logprobs_from_fwd_bwd(fwd_bwd_result))
         optim_result = await optim_future
         # Move to next iteration
@@ -426,6 +445,8 @@ async def _train_step_and_publish(
 
     if metrics is not None and optim_result is not None and optim_result.metrics:
         metrics.update(optim_result.metrics)
+    if metrics is not None and triage_metrics:
+        metrics.update(aggregate_triage_metrics(triage_metrics))
 
     return training_logprobs_D, publish_future
 
@@ -442,16 +463,15 @@ class StreamMinibatchConfig:
         groups_per_batch (int): Total number of trajectory groups across all
             minibatches and substeps in one training iteration.
         num_minibatches (int): Number of minibatches per optimizer substep.
-            Each minibatch triggers one ``forward_backward()`` call, and one
-            ``optim_step()`` is issued per substep.
+            Each minibatch triggers one ``forward_backward()`` call, except
+            TRIAGE combines the minibatches for one custom loss per optimizer
+            substep so it can normalize over the entire update.
     """
 
     # Total number of trajectory groups across all minibatches and substeps
     groups_per_batch: int
     # For each substep, we will divide up the number of trajectory groups
     # into this many minibatches.
-    # We will do num_minibatches forward_backward() passes and one optim_step()
-    # per substep.
     num_minibatches: int
 
 
@@ -645,6 +665,8 @@ class Config:
     # Used by both sync and async runs.
     loss_fn: LossFnType = "stable_reinforce"
     loss_fn_config: dict[str, Any] | None = None
+    # Opt into local TRIAGE Gate and Repair with PPO (recommended) or importance sampling.
+    triage: TriageConfig | None = None
 
     # Number of optimizer steps per training iteration.
     # Useful for very large batch sizes.
@@ -2314,6 +2336,16 @@ async def do_train_step_streaming_and_get_sampling_client(
     # Number of groups per minibatch in each optimizer substep
     groups_per_minibatch = groups_per_substep // config.stream_minibatch_config.num_minibatches
 
+    triage_loss_fn = None
+    triage_metrics: list[dict[str, float]] | None = None
+    if config.triage is not None:
+        triage_loss_fn = make_triage_loss_fn(
+            config.triage,
+            loss_fn=config.training_loss_fn(),
+            loss_fn_config=config.loss_fn_config,
+        )
+        triage_metrics = []
+
     trace.update_scope_context({"step": i_batch})
 
     metrics = {}
@@ -2325,6 +2357,7 @@ async def do_train_step_streaming_and_get_sampling_client(
     all_wrapped_trajectory_groups = []
     shutting_down = False
     for i_substep in range(config.num_substeps):
+        substep_start = len(all_data_D)
         # Run multiple minibatches per substep
         # Once we have enough trajectories for a minibatch, train on them
         wrapped_trajectory_groups = []
@@ -2370,22 +2403,32 @@ async def do_train_step_streaming_and_get_sampling_client(
             metrics.update(prepare_minibatch_metrics)
             usage += minibatch_usage
 
-            # Enqueue forward-backward (we'll await results after all minibatches are enqueued)
-            async with trace.scope_span(
-                f"train/fwd_bwd_substep_{i_substep}_mb_{i_minibatch}_enqueue"
-            ):
-                _check_provenance(data_D, config.training_loss_fn())
-                forward_backward_futures.append(
-                    training_client.forward_backward(
-                        [_remove_mask(d) for d in data_D],
-                        loss_fn=config.training_loss_fn(),
-                        loss_fn_config=config.loss_fn_config,
+            if triage_loss_fn is None:
+                async with trace.scope_span(
+                    f"train/fwd_bwd_substep_{i_substep}_mb_{i_minibatch}_enqueue"
+                ):
+                    _check_provenance(data_D, config.training_loss_fn())
+                    forward_backward_futures.append(
+                        training_client.forward_backward(
+                            [_remove_mask(d) for d in data_D],
+                            loss_fn=config.training_loss_fn(),
+                            loss_fn_config=config.loss_fn_config,
+                        )
                     )
-                )
             all_data_D.extend(data_D)
             all_wrapped_trajectory_groups.extend(wrapped_trajectory_groups)
             i_minibatch += 1
             wrapped_trajectory_groups = []
+
+        # Token and Repair segment counts can differ across minibatches, and filtering
+        # or shutdown can shorten a substep. Only now are both denominators known.
+        if triage_loss_fn is not None and len(all_data_D) > substep_start:
+            async with trace.scope_span(f"train/fwd_bwd_substep_{i_substep}_enqueue"):
+                forward_backward_futures.append(
+                    training_client.forward_backward_custom(
+                        all_data_D[substep_start:], triage_loss_fn
+                    )
+                )
 
         if not forward_backward_futures:
             # Nothing to apply: every group of this substep was filtered out.
@@ -2404,6 +2447,8 @@ async def do_train_step_streaming_and_get_sampling_client(
         for i_mb, fwd_bwd_future in enumerate(forward_backward_futures):
             async with trace.scope_span(f"train/fwd_bwd_substep_{i_substep}_mb_{i_mb}_consume"):
                 fwd_bwd_result = await fwd_bwd_future
+                if triage_metrics is not None and fwd_bwd_result.metrics:
+                    triage_metrics.append(fwd_bwd_result.metrics)
                 all_training_logprobs_D.extend(_training_logprobs_from_fwd_bwd(fwd_bwd_result))
 
         async with trace.scope_span(f"train/optim_substep_{i_substep}_consume"):
@@ -2427,6 +2472,8 @@ async def do_train_step_streaming_and_get_sampling_client(
         return None, metrics, []
 
     # Aggregate metrics across the entire batch
+    if triage_metrics:
+        metrics.update(aggregate_triage_metrics(triage_metrics))
     metrics.update(compute_sampling_client_metrics(all_wrapped_trajectory_groups))
     metrics.update(
         compute_trajectory_metrics(
@@ -2528,6 +2575,7 @@ async def do_train_step_and_get_sampling_client(
             config.training_loss_fn(),
             loss_fn_config=config.loss_fn_config,
             metrics=metrics,
+            triage=config.triage,
             publish_kind=None if reuse or snapshot_checkpoint else kind,
             record_stability_info=config.records_stability_info(),
         )
@@ -2798,6 +2846,8 @@ async def main(
         asyncio.run(main(config=config))
     """
 
+    if config.triage is not None:
+        validate_triage_loss_config(config.training_loss_fn(), config.loss_fn_config)
     if (
         config.training_loss_fn() == "stable_reinforce"
         and config.kl_penalty_coef > 0

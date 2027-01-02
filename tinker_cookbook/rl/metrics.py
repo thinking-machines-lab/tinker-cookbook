@@ -8,12 +8,27 @@ and computing training metrics.
 import asyncio
 from typing import Any, cast
 
+import numpy as np
 import tinker
 import torch
 
 from tinker_cookbook.utils import trace
 from tinker_cookbook.utils.cost_estimation import TokenUsage
 from tinker_cookbook.utils.misc_utils import safezip
+
+
+def _with_action_tokens(data_D: list[tinker.Datum]) -> list[tinker.Datum]:
+    """Skip empty and fully masked datums before scoring or normalizing KL."""
+    return [d for d in data_D if (d.loss_fn_inputs["mask"].to_torch() > 0).any()]
+
+
+def _target_logprobs(prompt_logprobs: list[float | None], mask: torch.Tensor) -> torch.Tensor:
+    # The SDK represents unscored positions as None. Preserve their positions
+    # as NaNs until the action mask excludes them.
+    scores = torch.from_numpy(np.asarray(prompt_logprobs[1:], dtype=np.float32))
+    if not torch.isfinite(scores[mask > 0]).all():
+        raise ValueError("KL scoring requires a finite logprob for each active token.")
+    return scores
 
 
 def _full_sequence_inputs(data_D: list[tinker.Datum]) -> list[tinker.ModelInput]:
@@ -104,7 +119,9 @@ def compute_kl_sample_train(
             all_diffs.append(logprob_diff)
             all_sampling_logprobs.append(sampling_logprobs_actions)
 
-    assert all_diffs
+    if not all_diffs:
+        # A batch of masked parse errors has no action-token distribution to report.
+        return {}
     flat_diffs = torch.cat(all_diffs)
     kl_sample_train_v1 = flat_diffs.mean().item()
     kl_sample_train_v2 = 0.5 * (flat_diffs**2).mean().item()
@@ -146,9 +163,9 @@ async def compute_post_kl(
 
             and the usage of the scoring calls, from :func:`score_sequences`.
     """
-    # Compute logprobs at all data items
-    # This is a bit ugly, but we first reconstruct the original sequence from before we did the
-    # shifting to get the inputs and targets.
+    data_D = _with_action_tokens(data_D)
+    if not data_D:
+        return {}, TokenUsage()
     new_logprobs_D, usage = await score_sequences(
         post_sampling_client, _full_sequence_inputs(data_D)
     )
@@ -156,7 +173,7 @@ async def compute_post_kl(
     prev_logprobs_D = [datum.loss_fn_inputs["logprobs"].to_torch() for datum in data_D]
     action_masks = [datum.loss_fn_inputs["mask"].to_torch() > 0 for datum in data_D]
     flat_diffs = [
-        (prev_logprobs - torch.tensor(new_logprobs[1:]))[action_mask]
+        (prev_logprobs - _target_logprobs(new_logprobs, action_mask))[action_mask]
         for new_logprobs, prev_logprobs, action_mask in safezip(
             new_logprobs_D, prev_logprobs_D, action_masks
         )
@@ -204,7 +221,9 @@ async def incorporate_kl_penalty(
             the sampling policy and base model (averaged over action tokens),
             and the usage of the scoring calls, from :func:`score_sequences`.
     """
-    # Compute logprobs at all data items
+    data_D = _with_action_tokens(data_D)
+    if not data_D:
+        return {}, TokenUsage()
     base_logprobs_D, usage = await score_sequences(
         base_sampling_client, _full_sequence_inputs(data_D)
     )
@@ -212,7 +231,9 @@ async def incorporate_kl_penalty(
     sampled_logprobs_D = [datum.loss_fn_inputs["logprobs"].to_torch() for datum in data_D]
     float_masks = [datum.loss_fn_inputs["mask"].to_torch().float() for datum in data_D]
     logprob_diffs = [
-        (sampled_logprobs - torch.tensor(base_logprobs[1:])) * mask
+        torch.where(
+            mask > 0, (sampled_logprobs - _target_logprobs(base_logprobs, mask)) * mask, 0.0
+        )
         for base_logprobs, sampled_logprobs, mask in safezip(
             base_logprobs_D, sampled_logprobs_D, float_masks
         )
