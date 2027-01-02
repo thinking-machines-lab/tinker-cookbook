@@ -206,6 +206,43 @@ class TestTrainingRunStore:
         assert store.read_config() is None
         assert store.read_metrics() == []
 
+    def test_corrupt_non_dict_and_invalid_utf8_json_and_jsonl(self, tmp_path: Path) -> None:
+        storage = LocalStorage(tmp_path)
+        store = TrainingRunStore(storage)
+
+        # Non-object JSON and invalid UTF-8 bytes in config.json / logtree.json return None
+        storage.write("config.json", b'["not", "a", "dict"]')
+        assert store.read_config() is None
+
+        storage.write("iteration_000000/train_logtree.json", b"\xff\xfe{}")
+        assert store.read_logtree(0) is None
+
+        # Non-object JSONL lines in rollouts/checkpoints are skipped so lookups don't crash
+        rollout_lines = [
+            "123",
+            "null",
+            '["array"]',
+            "{bad json",
+            json.dumps({"group_idx": 1, "traj_idx": 2, "total_reward": 1.0}),
+            "true",
+        ]
+        storage.write(
+            "iteration_000000/train_rollout_summaries.jsonl",
+            ("\n".join(rollout_lines) + "\n").encode(),
+        )
+        rollouts = store.read_rollouts(0)
+        assert rollouts == [{"group_idx": 1, "traj_idx": 2, "total_reward": 1.0}]
+        single = store.read_single_rollout(0, 1, 2)
+        assert single is not None and single["total_reward"] == 1.0
+
+        # Invalid UTF-8 byte inside a valid JSON string still decodes with replacement
+        storage.write(
+            "checkpoints.jsonl",
+            b'{"name": "ckpt_0", "note": "a\xffb"}\n42\n',
+        )
+        ckpts = store.read_checkpoints()
+        assert ckpts == [{"name": "ckpt_0", "note": "a\ufffdb"}]
+
 
 class TestTrainingRunStoreWrites:
     """Tests for TrainingRunStore write methods."""
@@ -331,6 +368,16 @@ class TestTrainingRunStoreWrites:
         logtree = store.read_logtree(0)
         assert logtree is not None
         assert logtree["title"] == "iter0"
+
+    def test_truncate_metrics_preserves_boolean_step(self, tmp_path: Path) -> None:
+        store = TrainingRunStore(LocalStorage(tmp_path))
+        store.write_metrics({"loss": 1.0}, step=0)
+        store.storage.append("metrics.jsonl", b'{"step": true, "loss": 2.0}\n')
+        store.write_metrics({"loss": 3.0}, step=1)
+
+        assert store.truncate_metrics(1) == 1
+        kept = store.read_metrics()
+        assert kept == [{"step": 0, "loss": 1.0}, {"step": True, "loss": 2.0}]
 
 
 class TestRunRegistry:

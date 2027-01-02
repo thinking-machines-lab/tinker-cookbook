@@ -18,9 +18,12 @@ Storage layout::
 from __future__ import annotations
 
 import asyncio
+import dataclasses
+import io
 import json
 import logging
 import uuid
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -40,6 +43,30 @@ def _get_eval_types() -> tuple[type, type]:
 
 
 logger = logging.getLogger(__name__)
+
+
+def _iter_jsonl_bytes(data: bytes, path: str) -> Iterator[dict[str, Any]]:
+    """Stream parsed JSON object records line-by-line without decoding the full buffer upfront."""
+    loads = json.loads
+    for raw_line in io.BytesIO(data):
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            parsed = loads(line)
+        except UnicodeDecodeError:
+            try:
+                parsed = loads(line.decode("utf-8", errors="replace"))
+            except json.JSONDecodeError:
+                logger.warning("Skipping malformed JSONL line in %s", path)
+                continue
+        except json.JSONDecodeError:
+            logger.warning("Skipping malformed JSONL line in %s", path)
+            continue
+        if not isinstance(parsed, dict):
+            logger.warning("Skipping non-object JSONL line (%s) in %s", type(parsed).__name__, path)
+            continue
+        yield parsed
 
 
 @dataclass
@@ -62,10 +89,10 @@ class RunMetadata:
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> RunMetadata:
         """Deserialize from a dict, ignoring unknown fields for forward compatibility."""
-        import dataclasses
+        return cls(**{k: v for k, v in d.items() if k in _RUN_METADATA_FIELDS})
 
-        valid_fields = {f.name for f in dataclasses.fields(cls)}
-        return cls(**{k: v for k, v in d.items() if k in valid_fields})
+
+_RUN_METADATA_FIELDS: frozenset[str] = frozenset(f.name for f in dataclasses.fields(RunMetadata))
 
 
 class EvalStore:
@@ -98,12 +125,18 @@ class EvalStore:
     def _read_json(self, *parts: str) -> dict[str, Any] | None:
         try:
             data = self.storage.read(self._path(*parts))
-            return json.loads(data)
+            parsed = json.loads(data)
         except FileNotFoundError:
             return None
-        except (json.JSONDecodeError, OSError) as e:
+        except (json.JSONDecodeError, UnicodeDecodeError, OSError) as e:
             logger.warning("Failed to read %s: %s", self._path(*parts), e)
             return None
+        if not isinstance(parsed, dict):
+            logger.warning(
+                "Expected JSON object in %s, got %s", self._path(*parts), type(parsed).__name__
+            )
+            return None
+        return parsed
 
     def _write_json(self, data: dict[str, Any], *parts: str) -> None:
         self.storage.write(self._path(*parts), json.dumps(data, indent=2).encode("utf-8"))
@@ -111,23 +144,20 @@ class EvalStore:
     def _append_jsonl(self, record: dict[str, Any], *parts: str) -> None:
         self.storage.append(self._path(*parts), (json.dumps(record) + "\n").encode("utf-8"))
 
-    def _read_jsonl(self, *parts: str) -> list[dict[str, Any]]:
+    def _read_jsonl_bytes(self, *parts: str) -> bytes | None:
         try:
-            data = self.storage.read(self._path(*parts))
+            return self.storage.read(self._path(*parts))
         except FileNotFoundError:
-            return []
+            return None
         except OSError as e:
             logger.warning("Failed to read %s: %s", self._path(*parts), e)
+            return None
+
+    def _read_jsonl(self, *parts: str) -> list[dict[str, Any]]:
+        data = self._read_jsonl_bytes(*parts)
+        if data is None:
             return []
-        records = []
-        for line in data.decode("utf-8", errors="replace").splitlines():
-            line = line.strip()
-            if line:
-                try:
-                    records.append(json.loads(line))
-                except json.JSONDecodeError:
-                    logger.warning("Skipping malformed JSONL line in %s", self._path(*parts))
-        return records
+        return list(_iter_jsonl_bytes(data, self._path(*parts)))
 
     # ── Run management ────────────────────────────────────────────────
 
@@ -239,7 +269,15 @@ class EvalStore:
             return None
         try:
             if "pass_at_k" in d:
-                d["pass_at_k"] = {int(k): v for k, v in d["pass_at_k"].items()}
+                raw_pass_at_k = d["pass_at_k"]
+                if raw_pass_at_k is None:
+                    d["pass_at_k"] = {}
+                elif isinstance(raw_pass_at_k, dict):
+                    d["pass_at_k"] = {int(k): v for k, v in raw_pass_at_k.items()}
+                else:
+                    raise TypeError(
+                        f"Expected dict or None for pass_at_k, got {type(raw_pass_at_k).__name__}"
+                    )
             return BenchmarkResult(**d)
         except (KeyError, TypeError, ValueError) as e:
             logger.warning("Failed to parse result %s/%s: %s", run_id, benchmark, e)
@@ -256,11 +294,16 @@ class EvalStore:
     ) -> list[StoredTrajectory]:
         """Get trajectories with optional filtering."""
         _, StoredTrajectory = _get_eval_types()
-        raw = self._read_jsonl("runs", run_id, benchmark, "trajectories.jsonl")
-        trajectories = []
-        for d in raw:
+        from_dict = StoredTrajectory.from_dict
+        data = self._read_jsonl_bytes("runs", run_id, benchmark, "trajectories.jsonl")
+        if data is None:
+            return []
+        trajectories: list[StoredTrajectory] = []
+        for d in _iter_jsonl_bytes(
+            data, self._path("runs", run_id, benchmark, "trajectories.jsonl")
+        ):
             try:
-                t = StoredTrajectory.from_dict(d)
+                t = from_dict(d)
             except (KeyError, TypeError, ValueError) as e:
                 logger.warning("Skipping corrupted trajectory in %s/%s: %s", run_id, benchmark, e)
                 continue
@@ -276,10 +319,20 @@ class EvalStore:
     def read_single_trajectory(
         self, run_id: str, benchmark: str, idx: int
     ) -> StoredTrajectory | None:
-        """Get a single trajectory by index (O(n) scan — loads all trajectories)."""
-        for t in self.read_trajectories(run_id, benchmark):
-            if t.idx == idx:
-                return t
+        """Get a single trajectory by index, streaming lines and stopping at the first match."""
+        _, StoredTrajectory = _get_eval_types()
+        from_dict = StoredTrajectory.from_dict
+        path = self._path("runs", run_id, benchmark, "trajectories.jsonl")
+        data = self._read_jsonl_bytes("runs", run_id, benchmark, "trajectories.jsonl")
+        if data is None:
+            return None
+        for d in _iter_jsonl_bytes(data, path):
+            if d.get("idx") != idx:
+                continue
+            try:
+                return from_dict(d)
+            except (KeyError, TypeError, ValueError) as e:
+                logger.warning("Skipping corrupted trajectory in %s/%s: %s", run_id, benchmark, e)
         return None
 
     def read_summary(self, run_id: str) -> dict[str, Any] | None:
