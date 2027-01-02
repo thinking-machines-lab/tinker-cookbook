@@ -8,6 +8,7 @@ All I/O goes through the ``Storage`` protocol.
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import logging
 import re
@@ -85,30 +86,50 @@ class TrainingRunStore:
     def _read_json(self, *parts: str) -> dict[str, Any] | None:
         try:
             data = self.storage.read(self._path(*parts))
-            return json.loads(data)
+            parsed = json.loads(data)
         except FileNotFoundError:
             return None
-        except (json.JSONDecodeError, OSError) as e:
+        except (json.JSONDecodeError, UnicodeDecodeError, OSError) as e:
             logger.warning("Failed to read JSON %s: %s", self._path(*parts), e)
             return None
+        if not isinstance(parsed, dict):
+            logger.warning(
+                "Expected JSON object in %s, got %s", self._path(*parts), type(parsed).__name__
+            )
+            return None
+        return parsed
 
     def _read_jsonl(self, *parts: str) -> list[dict[str, Any]]:
+        path = self._path(*parts)
         try:
-            data = self.storage.read(self._path(*parts))
+            data = self.storage.read(path)
         except FileNotFoundError:
             return []
         except OSError as e:
-            logger.warning("Failed to read JSONL %s: %s", self._path(*parts), e)
+            logger.warning("Failed to read JSONL %s: %s", path, e)
             return []
 
         records: list[dict[str, Any]] = []
-        for line in data.decode("utf-8", errors="replace").splitlines():
-            line = line.strip()
-            if line:
+        loads = json.loads
+        for raw_line in io.BytesIO(data):
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                parsed = loads(line)
+            except UnicodeDecodeError:
                 try:
-                    records.append(json.loads(line))
+                    parsed = loads(line.decode("utf-8", errors="replace"))
                 except json.JSONDecodeError:
-                    logger.warning("Skipping malformed line in %s", self._path(*parts))
+                    logger.warning("Skipping malformed line in %s", path)
+                    continue
+            except json.JSONDecodeError:
+                logger.warning("Skipping malformed line in %s", path)
+                continue
+            if not isinstance(parsed, dict):
+                logger.warning("Skipping non-object line (%s) in %s", type(parsed).__name__, path)
+                continue
+            records.append(parsed)
         return records
 
     def _read_jsonl_typed(
@@ -294,7 +315,7 @@ class TrainingRunStore:
                 step = json.loads(line).get("step")
             except (ValueError, AttributeError):
                 step = None
-            if isinstance(step, int) and step >= from_step:
+            if isinstance(step, int) and not isinstance(step, bool) and step >= from_step:
                 dropped += 1
             else:
                 kept.append(line if line.endswith(b"\n") else line + b"\n")

@@ -181,3 +181,149 @@ class TestRunMetadata:
         }
         meta = RunMetadata.from_dict(d)
         assert meta.run_id == "r1"
+
+
+class TestEvalStoreValidationAndStreaming:
+    def test_non_object_json_and_invalid_utf8_handled_safely(self, tmp_path: Path) -> None:
+        storage = LocalStorage(tmp_path)
+        store = EvalStore(storage, "eval")
+
+        # Non-object JSON files (array, null, primitive) must return None, not crash callers.
+        storage.write("eval/runs/run_list/metadata.json", b"[1, 2, 3]")
+        storage.write("eval/runs/run_null/metadata.json", b"null")
+        storage.write("eval/runs/run_utf8/metadata.json", b"\xff\xfe{}")
+        run_id = store.create_run("model-a", ["bench1"])
+
+        runs = store.list_runs()
+        assert [r.run_id for r in runs] == [run_id]
+        with pytest.raises(FileNotFoundError):
+            store.read_run("run_list")
+        with pytest.raises(FileNotFoundError):
+            store.read_run("run_null")
+        with pytest.raises(FileNotFoundError):
+            store.read_run("run_utf8")
+        assert store.read_summary(run_id) is None
+
+        storage.write("eval/summary_arr.json", b"[1, 2]")
+        assert store._read_json("summary_arr.json") is None
+        storage.write("eval/summary_badutf8.json", b"\x80\x81")
+        assert store._read_json("summary_badutf8.json") is None
+
+    def test_read_result_handles_null_and_non_dict_pass_at_k(self, tmp_path: Path) -> None:
+        storage = LocalStorage(tmp_path)
+        store = EvalStore(storage, "eval")
+        run_id = store.create_run("m", ["b1", "b2", "b3"])
+
+        storage.write(
+            f"eval/runs/{run_id}/b1/result.json",
+            json.dumps(
+                {
+                    "name": "b1",
+                    "score": 0.5,
+                    "num_examples": 10,
+                    "num_correct": 5,
+                    "pass_at_k": None,
+                }
+            ).encode(),
+        )
+        storage.write(
+            f"eval/runs/{run_id}/b2/result.json",
+            json.dumps(
+                {
+                    "name": "b2",
+                    "score": 0.5,
+                    "num_examples": 10,
+                    "num_correct": 5,
+                    "pass_at_k": [1, 2],
+                }
+            ).encode(),
+        )
+        storage.write(
+            f"eval/runs/{run_id}/b3/result.json",
+            json.dumps(
+                {
+                    "name": "b3",
+                    "score": 0.75,
+                    "num_examples": 8,
+                    "num_correct": 6,
+                    "pass_at_k": {"1": 0.5, "4": 0.875},
+                }
+            ).encode(),
+        )
+
+        r1 = store.read_result(run_id, "b1")
+        assert r1 is not None
+        assert r1.pass_at_k == {}
+
+        assert store.read_result(run_id, "b2") is None
+
+        r3 = store.read_result(run_id, "b3")
+        assert r3 is not None
+        assert r3.pass_at_k == {1: 0.5, 4: 0.875}
+
+    def test_read_jsonl_and_trajectories_skip_non_dict_and_preserve_replacement(
+        self, tmp_path: Path
+    ) -> None:
+        storage = LocalStorage(tmp_path)
+        store = EvalStore(storage, "eval")
+        run_id = store.create_run("m", ["bench"])
+
+        valid_line = json.dumps(
+            {
+                "idx": 1,
+                "benchmark": "bench",
+                "turns": [{"role": "assistant", "content": "ok", "token_count": 1}],
+                "reward": 1.0,
+            }
+        ).encode("utf-8")
+        # Valid JSON object containing an invalid UTF-8 byte inside a string literal
+        raw_bad_utf8_in_str = b'{"idx": 2, "benchmark": "bench", "turns": [], "reward": 0.0, "logs": {"raw": "a\xffb"}}'
+        payload = (
+            b"\n".join(
+                [
+                    b"123",
+                    b'["not", "a", "dict"]',
+                    b"null",
+                    b"{broken json",
+                    valid_line,
+                    b'{"idx": 3, "benchmark": "bench", "turns": [{"bad": 1}]}',  # corrupted turn schema
+                    b'{"idx": 3, "benchmark": "bench", "turns": [], "reward": 0.5}',  # valid replacement for idx 3
+                    raw_bad_utf8_in_str,
+                ]
+            )
+            + b"\n"
+        )
+        storage.write(f"eval/runs/{run_id}/bench/trajectories.jsonl", payload)
+
+        raw_records = store._read_jsonl("runs", run_id, "bench", "trajectories.jsonl")
+        assert len(raw_records) == 4
+        assert all(isinstance(r, dict) for r in raw_records)
+
+        trajs = store.read_trajectories(run_id, "bench")
+        assert [t.idx for t in trajs] == [1, 3, 2]
+        assert trajs[2].logs["raw"] == "a\ufffdb"
+
+    def test_read_single_trajectory_streams_and_stops_early(self, tmp_path: Path) -> None:
+        storage = LocalStorage(tmp_path)
+        store = EvalStore(storage, "eval")
+        run_id = store.create_run("m", ["bench"])
+
+        lines = [
+            json.dumps({"idx": i, "benchmark": "bench", "turns": [], "reward": float(i)})
+            for i in range(10)
+        ]
+        # Insert a corrupted line with idx=5 before the valid idx=5 to confirm fallback continuation
+        lines[5:5] = [
+            "not-json",
+            "42",
+            json.dumps({"idx": 5, "benchmark": "bench", "turns": ["bad_turn"]}),
+        ]
+        storage.write(
+            f"eval/runs/{run_id}/bench/trajectories.jsonl", ("\n".join(lines) + "\n").encode()
+        )
+
+        t5 = store.read_single_trajectory(run_id, "bench", 5)
+        assert t5 is not None
+        assert t5.idx == 5
+        assert t5.reward == 5.0
+        assert store.read_single_trajectory(run_id, "bench", 999) is None
