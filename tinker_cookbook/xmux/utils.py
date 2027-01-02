@@ -13,21 +13,21 @@ def find_common_prefix(strings: list[str]) -> str:
         return ""
 
     # Sort to compare only first and last
-    sorted_strings = sorted(strings)
-    first, last = sorted_strings[0], sorted_strings[-1]
+    first = min(strings)
+    last = max(strings)
 
-    common: list[str] = []
-    for i, char in enumerate(first):
-        if i < len(last) and char == last[i]:
-            common.append(char)
-        else:
+    limit = min(len(first), len(last))
+    mismatch = limit
+    for i in range(limit):
+        if first[i] != last[i]:
+            mismatch = i
             break
 
-    prefix = "".join(common)
+    prefix = first[:mismatch]
     # Only use prefix if it ends at a natural boundary
     if prefix and not prefix.endswith(("/", "_", "-")):
         # Find last boundary
-        for sep in ["/", "_", "-"]:
+        for sep in ("/", "_", "-"):
             if sep in prefix:
                 prefix = prefix[: prefix.rfind(sep) + 1]
                 break
@@ -40,6 +40,9 @@ def find_common_prefix(strings: list[str]) -> str:
 
 def abbreviate_path(path: str, max_length: int = 20) -> str:
     """Abbreviate a path to fit within max_length"""
+    if max_length <= 0:
+        return ""
+
     # Common abbreviations
     replacements = {
         "learning_rate": "lr",
@@ -81,7 +84,10 @@ def abbreviate_path(path: str, max_length: int = 20) -> str:
 
     # Final truncation if needed
     if len(result) > max_length:
-        result = "..." + result[-(max_length - 3) :]
+        if max_length <= 3:
+            result = result[-max_length:]
+        else:
+            result = "..." + result[-(max_length - 3) :]
 
     return result
 
@@ -90,28 +96,32 @@ def generate_unique_names(paths: list[str], max_length: int = 20) -> list[str]:
     """Generate unique abbreviated names for a list of paths"""
     # Find common prefix to remove
     common_prefix = find_common_prefix(paths)
+    prefix_len = len(common_prefix)
 
     # Remove prefix and abbreviate
     names: list[str] = []
     seen_names: set[str] = set()
+    next_suffix: dict[str, int] = {}
 
     for path in paths:
         # Remove common prefix
-        if common_prefix and path.startswith(common_prefix):
-            shortened = path[len(common_prefix) :]
+        if prefix_len and path.startswith(common_prefix):
+            shortened = path[prefix_len:]
         else:
             shortened = path
 
         # Abbreviate
         name = abbreviate_path(shortened, max_length)
 
-        # Ensure uniqueness
+        # Ensure uniqueness in O(1) amortized time per duplicate base name
         if name in seen_names:
-            # Add a counter
-            counter = 2
-            while f"{name}-{counter}" in seen_names:
+            counter = next_suffix.get(name, 2)
+            candidate = f"{name}-{counter}"
+            while candidate in seen_names:
                 counter += 1
-            name = f"{name}-{counter}"
+                candidate = f"{name}-{counter}"
+            next_suffix[name] = counter + 1
+            name = candidate
 
         seen_names.add(name)
         names.append(name)
@@ -178,7 +188,7 @@ class SymbolPath(str):
 
     @classmethod
     def from_string(cls, value: str):
-        module, name = value.split(":")
+        module, name = value.rsplit(":", 1)
         return cls(module, name)
 
     def __reduce__(self):
@@ -225,8 +235,13 @@ def get_symbol_path(cls_or_fn: Any) -> SymbolPath:
         # Convert empty string to current directory
         actual_path = os.path.abspath(path_entry) if path_entry else os.getcwd()
 
-        # Check if file is within this path
-        if file_path.startswith(actual_path):
+        # Check if file is strictly within this path (avoid sibling-prefix matches
+        # such as /tmp/exp2/mod.py matching /tmp/exp).
+        try:
+            is_within = os.path.commonpath([actual_path, file_path]) == actual_path
+        except ValueError:
+            is_within = False
+        if is_within:
             # Get relative path from this entry
             rel_path = os.path.relpath(file_path, actual_path)
             # Convert to module path

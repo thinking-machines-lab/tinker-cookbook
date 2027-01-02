@@ -90,8 +90,9 @@ class ControlWindow:
         self.start_time: datetime = datetime.now()
 
         metadata = load_existing_metadata(self.session_name)
-        assert metadata is not None
-        self.metadata: SessionMetadata = metadata
+        self.metadata: SessionMetadata = (
+            metadata if metadata is not None else SessionMetadata(session_name=self.session_name)
+        )
 
         # Set up debug log file
         self.debug_log: str = os.path.expanduser(
@@ -106,10 +107,9 @@ class ControlWindow:
 
     def _load_metadata(self) -> SessionMetadata:
         """Load session metadata"""
-        metadata_path = os.path.expanduser(f"~/experiments/.xmux/{self.session_name}.json")
-        if os.path.exists(metadata_path):
-            with open(metadata_path) as f:
-                return SessionMetadata.model_validate_json(f.read())
+        metadata = load_existing_metadata(self.session_name)
+        if metadata is not None:
+            return metadata
         return SessionMetadata(session_name=self.session_name)
 
     def _get_window_list(self) -> list[tuple[int, str]]:
@@ -135,6 +135,45 @@ class ControlWindow:
                     if name != "control":  # Skip control window
                         windows.append((int(idx), name))
             return windows
+        except subprocess.CalledProcessError:
+            return []
+
+    def _get_session_panes(self) -> list[tuple[int, str, PaneInfo]]:
+        """Fetch all windows and panes in the session in a single tmux call."""
+        try:
+            result = subprocess.run(
+                [
+                    "tmux",
+                    "list-panes",
+                    "-s",
+                    "-t",
+                    self.session_name,
+                    "-F",
+                    "#{window_index}\t#{window_name}\t#{pane_index}\t#{pane_pid}\t#{pane_dead}",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            entries: list[tuple[int, str, PaneInfo]] = []
+            for line in result.stdout.splitlines():
+                if not line:
+                    continue
+                parts = line.split("\t")
+                if len(parts) < 5 or parts[1] == "control":
+                    continue
+                entries.append(
+                    (
+                        int(parts[0]),
+                        parts[1],
+                        PaneInfo(
+                            index=int(parts[2]),
+                            pid=int(parts[3]) if parts[3] else None,
+                            dead=parts[4] == "1",
+                        ),
+                    )
+                )
+            return entries
         except subprocess.CalledProcessError:
             return []
 
@@ -170,14 +209,22 @@ class ControlWindow:
         except subprocess.CalledProcessError:
             return []
 
-    def _check_job_status(self, job: JobInfo) -> JobStatus:
+    def _check_job_status(
+        self,
+        job: JobInfo,
+        panes_by_window: dict[int, list[PaneInfo]] | None = None,
+    ) -> JobStatus:
         """Check the status of a job by looking at its log files"""
         log_dir = os.path.expanduser(f"~/experiments/{job.log_relpath}")
 
         # First check if process is still running
         is_dead = False
-        if job.window_index:
-            panes = self._get_pane_info(job.window_index)
+        if job.window_index is not None:
+            panes = (
+                panes_by_window.get(job.window_index, [])
+                if panes_by_window is not None
+                else self._get_pane_info(job.window_index)
+            )
             if job.pane_index is not None:
                 # Specific pane
                 for pane in panes:
@@ -206,28 +253,38 @@ class ControlWindow:
             return JobStatus.FAILED
         else:
             # No markers found - this means the marker creation failed
-            # or we're checking too soon. Treat as failed.
-            self.debug_print(
-                f"No markers found in {log_dir}. Files: {os.listdir(log_dir) if os.path.exists(log_dir) else 'DIR NOT FOUND'}"
-            )
+            # or we're checking too soon.
+            try:
+                files: object = os.listdir(log_dir) if os.path.exists(log_dir) else "DIR NOT FOUND"
+            except OSError:
+                files = "DIR NOT FOUND"
+            self.debug_print(f"No markers found in {log_dir}. Files: {files}")
             return JobStatus.UNKNOWN
 
     def refresh_jobs(self) -> None:
         """Refresh the list of jobs and their statuses"""
         self.jobs = []
-        windows = self._get_window_list()
+
+        # Fetch all windows and panes in a single tmux subprocess call.
+        windows_panes: dict[int, tuple[str, list[PaneInfo]]] = {}
+        for window_index, window_name, pane in self._get_session_panes():
+            entry = windows_panes.get(window_index)
+            if entry is None:
+                windows_panes[window_index] = (window_name, [pane])
+            else:
+                entry[1].append(pane)
 
         # Get job mapping from metadata
         self.metadata = self._load_metadata()
         job_mapping = self.metadata.job_mapping or {}
+        panes_by_window: dict[int, list[PaneInfo]] = {}
 
-        for window_index, window_name in windows:
-            panes = self._get_pane_info(window_index)
-
+        for window_index, (window_name, panes) in windows_panes.items():
             # Get job info for this window from metadata
             window_job_info = job_mapping.get(str(window_index))
             if not window_job_info:
                 continue
+            panes_by_window[window_index] = panes
             pane_info = window_job_info.panes
 
             if len(panes) <= 1:
@@ -254,25 +311,25 @@ class ControlWindow:
                     log_relpath=log_relpath,
                     pid=panes[0].pid if panes else None,
                 )
-                job.status = self._check_job_status(job)
+                job.status = self._check_job_status(job, panes_by_window)
                 self.jobs.append(job)
             else:
                 # Multiple jobs in window (grouped)
-                for i, pane in enumerate(panes):
-                    # Get info for this specific pane
-                    pane_job_info = pane_info.get(str(i))
+                for pane in panes:
+                    # Get info for this specific pane by its tmux pane index
+                    pane_job_info = pane_info.get(str(pane.index))
                     if not pane_job_info:
                         continue
                     log_relpath = pane_job_info.log_relpath
 
                     if not log_relpath:
                         self.debug_print(
-                            f"WARNING: No log_relpath found for window {window_index} pane {i} ({window_name})"
+                            f"WARNING: No log_relpath found for window {window_index} pane {pane.index} ({window_name})"
                         )
                         # Skip this pane if we don't have a valid path
                         continue
 
-                    display_name = pane_job_info.display_name or f"{window_name}[{i}]"
+                    display_name = pane_job_info.display_name or f"{window_name}[{pane.index}]"
 
                     # Use full name with window prefix for grouped panes
                     full_display_name = f"{window_name}/{display_name}"
@@ -284,7 +341,7 @@ class ControlWindow:
                         pane_index=pane.index,
                         pid=pane.pid,
                     )
-                    job.status = self._check_job_status(job)
+                    job.status = self._check_job_status(job, panes_by_window)
                     self.jobs.append(job)
 
         self.last_refresh = time.time()
@@ -323,6 +380,8 @@ class ControlWindow:
         # Job list (with scrolling)
         list_start = 7
         list_height = height - list_start - 6  # Leave room for footer
+        if list_height <= 0:
+            return
 
         # Calculate scroll position
         if self.selected_index >= list_height:

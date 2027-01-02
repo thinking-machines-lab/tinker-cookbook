@@ -170,12 +170,14 @@ def _merge_metadata(
     if new_metadata.window_groups:
         merged_window_groups.update(new_metadata.window_groups)
 
-    # Merge pane_titles
+    # Merge pane_titles without dropping earlier entries when window names collide
     merged_pane_titles: dict[str, list[str]] = {}
     if existing_metadata.pane_titles:
-        merged_pane_titles.update(existing_metadata.pane_titles)
+        for key, titles in existing_metadata.pane_titles.items():
+            merged_pane_titles[key] = list(titles)
     if new_metadata.pane_titles:
-        merged_pane_titles.update(new_metadata.pane_titles)
+        for key, titles in new_metadata.pane_titles.items():
+            merged_pane_titles.setdefault(key, []).extend(titles)
 
     # Calculate new totals
     existing_total = existing_metadata.total_jobs
@@ -277,6 +279,10 @@ def _configure_status_bar(session_name: str, sweep_name: str, verbose: bool = Fa
 
 def launch_swarm(job_specs: list[JobSpec], config: SwarmConfig) -> None:
     """Launch a swarm of experiments with a control window"""
+    if config.max_panes_per_window < 1:
+        raise ValueError(
+            f"max_panes_per_window must be at least 1, got {config.max_panes_per_window}"
+        )
     session_name = config.get_session_name()
 
     # Check if session already exists
@@ -487,16 +493,14 @@ def launch_swarm(job_specs: list[JobSpec], config: SwarmConfig) -> None:
 
         window_index += 1
 
-    # Generate smart abbreviated names for all jobs
-    all_log_relpaths = [job.log_relpath for job in job_specs]
-    abbreviated_names = generate_unique_names(all_log_relpaths, max_length=20)
-    name_map = dict(zip(all_log_relpaths, abbreviated_names, strict=True))
+    # Generate unique abbreviated names for ungrouped jobs (keyed by job index
+    # so duplicate log_relpaths retain their disambiguated names).
+    ungrouped_names = generate_unique_names(
+        [job.log_relpath for job in ungrouped_jobs], max_length=20
+    )
 
     # Launch ungrouped jobs (each in its own window)
-    for job_spec in ungrouped_jobs:
-        # Use smart abbreviated name
-        window_name = name_map[job_spec.log_relpath]
-
+    for job_spec, window_name in zip(ungrouped_jobs, ungrouped_names, strict=True):
         if config.verbose:
             print(colored(f"Creating window '{window_name}' for individual job", "blue"))
 
@@ -571,8 +575,7 @@ def launch_swarm(job_specs: list[JobSpec], config: SwarmConfig) -> None:
         window_idx += 1
 
     # Add ungrouped jobs
-    for job_spec in ungrouped_jobs:
-        window_name = name_map[job_spec.log_relpath]
+    for job_spec, window_name in zip(ungrouped_jobs, ungrouped_names, strict=True):
         job_mapping[str(window_idx)] = WindowJobInfo(
             window_name=window_name,
             panes={"0": PaneJobInfo(log_relpath=job_spec.log_relpath, display_name=window_name)},
@@ -595,8 +598,10 @@ def launch_swarm(job_specs: list[JobSpec], config: SwarmConfig) -> None:
     else:
         final_metadata = new_metadata
 
-    with open(metadata_path, "w") as f:
+    tmp_metadata_path = f"{metadata_path}.{os.getpid()}.tmp"
+    with open(tmp_metadata_path, "w") as f:
         _ = f.write(final_metadata.model_dump_json(exclude_none=True, indent=2))
+    os.replace(tmp_metadata_path, metadata_path)
 
     # Create the control window only for new sessions
     if not session_exists:
