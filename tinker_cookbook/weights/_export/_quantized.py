@@ -55,6 +55,53 @@ def _get_fp8_max() -> float:
 _FP8_MAX = _get_fp8_max()
 
 
+def _quantize_blockwise_2d(
+    tensor: torch.Tensor,
+    block_size: tuple[int, int],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize a 2D tensor to FP8 without non-contiguous permutes."""
+    rows, cols = tensor.shape
+    rb, cb = block_size
+    pad_rows = (rb - rows % rb) % rb
+    pad_cols = (cb - cols % cb) % cb
+    has_pad = pad_rows > 0 or pad_cols > 0
+
+    if has_pad:
+        padded = torch.zeros(
+            (rows + pad_rows, cols + pad_cols),
+            dtype=tensor.dtype,
+            device=tensor.device,
+        )
+        padded[:rows, :cols] = tensor
+    else:
+        padded = tensor
+
+    pr, pc = padded.shape
+    nr, nc = pr // rb, pc // cb
+    blocks = padded.reshape(nr, rb, nc, cb)
+
+    # Compute per-block max(|x|) via amax/amin without allocating a full abs() copy,
+    # then promote the tiny (nr, nc) summary to float32 before clamping so 1e-12 is exact.
+    bmax = blocks.amax(dim=(1, 3))
+    bmin = blocks.amin(dim=(1, 3))
+    block_max = torch.maximum(bmax, bmin.neg_()).float().clamp_min_(1e-12)
+
+    scale_inv = block_max / _FP8_MAX
+    inv_scale = (1.0 / scale_inv).unsqueeze(1).unsqueeze(3)
+
+    # Reuse freshly allocated padded float32 buffer in-place; otherwise promote once
+    # via fused mul (bf16/fp16 * fp32 -> fp32) and clamp in-place before casting to FP8.
+    if has_pad and padded.dtype == torch.float32:
+        blocks.mul_(inv_scale).clamp_(-_FP8_MAX, _FP8_MAX)
+        quantized = padded[:rows, :cols].to(torch.float8_e4m3fn)
+    else:
+        work = blocks * inv_scale
+        work.clamp_(-_FP8_MAX, _FP8_MAX)
+        quantized = work.view(pr, pc)[:rows, :cols].to(torch.float8_e4m3fn)
+
+    return quantized, scale_inv
+
+
 def quantize_blockwise(
     tensor: torch.Tensor,
     block_size: tuple[int, int] = (_FP8_BLOCK_SIZE, _FP8_BLOCK_SIZE),
@@ -75,44 +122,7 @@ def quantize_blockwise(
         - scale_inv: float32 tensor of shape (ceil(rows/row_block), ceil(cols/col_block))
     """
     assert tensor.ndim == 2, f"Expected 2D tensor, got {tensor.ndim}D"
-    rows, cols = tensor.shape
-    rb, cb = block_size
-
-    # Pad to block boundaries
-    pad_rows = (rb - rows % rb) % rb
-    pad_cols = (cb - cols % cb) % cb
-    if pad_rows > 0 or pad_cols > 0:
-        padded = torch.zeros(
-            rows + pad_rows, cols + pad_cols, dtype=tensor.dtype, device=tensor.device
-        )
-        padded[:rows, :cols] = tensor
-    else:
-        padded = tensor
-
-    # Reshape into blocks
-    pr, pc = padded.shape
-    blocks = padded.reshape(pr // rb, rb, pc // cb, cb).permute(0, 2, 1, 3)
-
-    # Per-block max for scale computation
-    block_max = blocks.abs().reshape(blocks.shape[0], blocks.shape[1], -1).max(dim=-1).values
-    # Avoid division by zero
-    block_max = block_max.clamp(min=1e-12)
-
-    scale = block_max / _FP8_MAX
-    scale_inv = scale  # scale_inv[i,j] = max_val / FP8_MAX
-
-    # Quantize: scale each block, clamp, cast
-    inv_scale = 1.0 / scale.unsqueeze(-1).unsqueeze(-1)  # broadcast over block dims
-    scaled_blocks = blocks.float() * inv_scale
-    clamped = scaled_blocks.clamp(-_FP8_MAX, _FP8_MAX)
-
-    # Reshape back to padded shape
-    quantized_padded = clamped.permute(0, 2, 1, 3).reshape(pr, pc)
-
-    # Trim padding
-    quantized = quantized_padded[:rows, :cols].to(torch.float8_e4m3fn)
-
-    return quantized, scale_inv.float()
+    return _quantize_blockwise_2d(tensor, block_size)
 
 
 def dequantize_blockwise(
@@ -136,7 +146,7 @@ def dequantize_blockwise(
     rows, cols = quantized.shape
     rb, cb = block_size
 
-    # Pad to block boundaries
+    # Pad to block boundaries in float32
     pad_rows = (rb - rows % rb) % rb
     pad_cols = (cb - cols % cb) % cb
     if pad_rows > 0 or pad_cols > 0:
@@ -145,18 +155,13 @@ def dequantize_blockwise(
         )
         padded[:rows, :cols] = quantized.float()
     else:
-        padded = quantized.float()
+        padded = quantized.to(dtype=torch.float32, copy=True)
 
-    # Reshape into blocks
+    # Reshape into contiguous 4D block view and scale in-place (avoids permute copies)
     pr, pc = padded.shape
-    blocks = padded.reshape(pr // rb, rb, pc // cb, cb).permute(0, 2, 1, 3)
+    padded.reshape(pr // rb, rb, pc // cb, cb).mul_(scale_inv.unsqueeze(1).unsqueeze(3))
 
-    # Multiply by scale
-    blocks = blocks * scale_inv.unsqueeze(-1).unsqueeze(-1)
-
-    # Reshape back
-    result = blocks.permute(0, 2, 1, 3).reshape(pr, pc)
-    return result[:rows, :cols].to(dtype)
+    return padded[:rows, :cols].to(dtype)
 
 
 # ---------------------------------------------------------------------------
@@ -549,21 +554,73 @@ class FP8BlockFormat:
     def _quantize_fused_experts(self, key: str, tensor: torch.Tensor) -> dict[str, torch.Tensor]:
         """Quantize a fused 3D expert tensor [num_experts, out, in] to FP8.
 
-        Moves the entire tensor to the compute device once, quantizes each
-        expert slice independently, then moves results back.
+        Moves the entire tensor to the compute device once, writes each expert
+        directly into preallocated output tensors while reusing a single-expert
+        float32 working buffer (eliminating ``torch.stack`` copies and keeping
+        the working set cache-resident), then moves results back.
         """
         tensor = self._to_device(tensor)
+        block_size = (_FP8_BLOCK_SIZE, _FP8_BLOCK_SIZE)
+        rows, cols = tensor.shape[-2], tensor.shape[-1]
+        rb, cb = block_size
+        pad_rows = (rb - rows % rb) % rb
+        pad_cols = (cb - cols % cb) % cb
+        has_pad = pad_rows > 0 or pad_cols > 0
+        batch_shape = tensor.shape[:-2]
+        nr, nc = (rows + pad_rows) // rb, (cols + pad_cols) // cb
 
-        fp8_slices = []
-        scale_slices = []
-        for i in range(tensor.shape[0]):
-            fp8_slice, scale_slice = quantize_blockwise(tensor[i])
-            fp8_slices.append(fp8_slice)
-            scale_slices.append(scale_slice)
+        num_experts = 1
+        for dim in batch_shape:
+            num_experts *= dim
+
+        if num_experts == 0:
+            empty_out = torch.empty(
+                (*batch_shape, rows, cols), dtype=torch.float8_e4m3fn, device=tensor.device
+            )
+            empty_scale = torch.empty(
+                (*batch_shape, nr, nc), dtype=torch.float32, device=tensor.device
+            )
+            return {key: self._to_cpu(empty_out), _weight_scale_key(key): self._to_cpu(empty_scale)}
+
+        flat_in = tensor.reshape(num_experts, rows, cols)
+        flat_out = torch.empty(
+            (num_experts, rows, cols), dtype=torch.float8_e4m3fn, device=tensor.device
+        )
+        flat_scale = torch.empty((num_experts, nr, nc), dtype=torch.float32, device=tensor.device)
+
+        if not has_pad:
+            # Reuse a single expert-sized float32 working buffer across all experts so
+            # intermediate buffers stay L3-resident and avoid repeated large allocations.
+            work = torch.empty((rows, cols), dtype=torch.float32, device=tensor.device)
+            work4 = work.reshape(nr, rb, nc, cb)
+            for i in range(num_experts):
+                b = flat_in[i].reshape(nr, rb, nc, cb)
+                bmax = b.abs().amax(dim=(1, 3)).float().clamp_min_(1e-12)
+                sc = bmax / _FP8_MAX
+                flat_scale[i] = sc
+                inv = (1.0 / sc).unsqueeze(1).unsqueeze(3)
+                work4.copy_(b)
+                work4.mul_(inv).clamp_(-_FP8_MAX, _FP8_MAX)
+                flat_out[i].copy_(work)
+        else:
+            pr, pc = rows + pad_rows, cols + pad_cols
+            work = torch.empty((pr, pc), dtype=torch.float32, device=tensor.device)
+            work4 = work.reshape(nr, rb, nc, cb)
+            for i in range(num_experts):
+                if pad_rows > 0:
+                    work[rows:, :].zero_()
+                work[:rows, cols:] = 0.0
+                work[:rows, :cols] = flat_in[i]
+                bmax = work4.abs().amax(dim=(1, 3)).float().clamp_min_(1e-12)
+                sc = bmax / _FP8_MAX
+                flat_scale[i] = sc
+                inv = (1.0 / sc).unsqueeze(1).unsqueeze(3)
+                work4.mul_(inv).clamp_(-_FP8_MAX, _FP8_MAX)
+                flat_out[i].copy_(work[:rows, :cols])
 
         return {
-            key: self._to_cpu(torch.stack(fp8_slices)),
-            _weight_scale_key(key): self._to_cpu(torch.stack(scale_slices)),
+            key: self._to_cpu(flat_out.reshape(*batch_shape, rows, cols)),
+            _weight_scale_key(key): self._to_cpu(flat_scale.reshape(*batch_shape, nr, nc)),
         }
 
     def finalize_config(
