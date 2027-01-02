@@ -162,6 +162,11 @@ class EkacareASRDatasetBuilder(SupervisedDatasetBuilder):
 
 
 _ENTITY_HIT_TOLERANCE = 0.15  # CER at/below this counts the entity as correctly transcribed
+_DOSE_UNIT_RE = re.compile(r"(\d)\s+(mg|mcg|ml|g|%|iu|units?)\b")
+_POSSESSIVE_RE = re.compile(r"\b(\w+?)'s\b")
+_ASCII_ORD = 128
+_SPACE_BIT = 1 << 32
+_MYERS_MAX_LEN = 64
 
 
 def _norm_medical(text: str) -> str:
@@ -171,10 +176,106 @@ def _norm_medical(text: str) -> str:
     (``disease's`` -> ``disease``) so pure-formatting differences don't count as
     entity errors, then applies the shared lower/punctuation/whitespace pass.
     """
-    text = text.lower()
-    text = re.sub(r"(\d)\s+(mg|mcg|ml|g|%|iu|units?)\b", r"\1\2", text)
-    text = re.sub(r"\b(\w+?)'s\b", r"\1", text)
+    text = _DOSE_UNIT_RE.sub(r"\1\2", text.lower())
+    text = _POSSESSIVE_RE.sub(r"\1", text)
     return normalize_text(text)
+
+
+def _build_myers_peq(pattern: str) -> tuple[dict[str, int], int, int, int]:
+    """Precompute Myers pattern-equality bitmasks and ASCII presence mask."""
+    peq: dict[str, int] = {}
+    char_mask = 0
+    for idx, ch in enumerate(pattern):
+        bit = 1 << idx
+        peq[ch] = peq.get(ch, 0) | bit
+        code = ord(ch)
+        if code < _ASCII_ORD:
+            char_mask |= 1 << code
+    mask = (1 << len(pattern)) - 1
+    high_bit = 1 << (len(pattern) - 1)
+    return peq, mask, high_bit, char_mask
+
+
+def _myers_distance(
+    peq: dict[str, int],
+    mask: int,
+    high_bit: int,
+    pattern_len: int,
+    text: str,
+    best_dist: int,
+) -> int:
+    """Exact Myers bit-parallel Levenshtein distance if ``< best_dist``, else ``best_dist``.
+
+    After processing ``t`` characters of ``text`` (leaving ``rem`` characters),
+    the running ``score`` equals ``dist(pattern, text[:t])``. By triangle
+    inequality against deleting the ``rem`` trailing characters,
+    ``dist(pattern, text) >= score - rem``, so the loop can abort as soon as
+    ``score - rem >= best_dist``.
+    """
+    pv = mask
+    mv = 0
+    score = pattern_len
+    abort = best_dist - 1
+    rem = len(text)
+    for ch in text:
+        eq = peq.get(ch, 0)
+        xv = eq | mv
+        xh = (((eq & pv) + pv) ^ pv) | eq
+        ph = mv | ~(xh | pv)
+        mh = pv & xh
+        if ph & high_bit:
+            score += 1
+        elif mh & high_bit:
+            score -= 1
+        rem -= 1
+        if score - rem > abort:
+            return best_dist
+        ph = ((ph << 1) | 1) & mask
+        mh = (mh << 1) & mask
+        pv = mh | ~(xv | ph)
+        mv = ph & xv
+    return score if score < best_dist else best_dist
+
+
+def _banded_levenshtein(a: str, b: str, max_dist: int) -> int:
+    """Exact Ukkonen banded Levenshtein distance if ``<= max_dist``, else ``max_dist + 1``."""
+    la, lb = len(a), len(b)
+    if a == b:
+        return 0
+    if abs(la - lb) > max_dist:
+        return max_dist + 1
+    if la == 0:
+        return lb
+    if lb == 0:
+        return la
+    if lb <= _MYERS_MAX_LEN:
+        peq, mask, high_bit, _ = _build_myers_peq(b)
+        return _myers_distance(peq, mask, high_bit, lb, a, max_dist + 1)
+    inf = max_dist + 1
+    prev = [j if j <= max_dist else inf for j in range(lb + 1)]
+    for i in range(1, la + 1):
+        ca = a[i - 1]
+        j_lo = max(1, i - max_dist)
+        j_hi = min(lb, i + max_dist)
+        cur = [inf] * (lb + 1)
+        if j_lo == 1:
+            cur[0] = i if i <= max_dist else inf
+        row_min = cur[0] if j_lo == 1 else inf
+        for j in range(j_lo, j_hi + 1):
+            val = prev[j] + 1
+            ins = cur[j - 1] + 1
+            if ins < val:
+                val = ins
+            sub = prev[j - 1] + (0 if ca == b[j - 1] else 1)
+            if sub < val:
+                val = sub
+            cur[j] = val
+            if val < row_min:
+                row_min = val
+        if row_min > max_dist:
+            return inf
+        prev = cur
+    return prev[lb]
 
 
 def _levenshtein(a: str, b: str) -> int:
@@ -182,13 +283,99 @@ def _levenshtein(a: str, b: str) -> int:
         return 0
     if not a or not b:
         return len(a) or len(b)
-    prev = list(range(len(b) + 1))
-    for i, ca in enumerate(a, 1):
-        cur = [i]
-        for j, cb in enumerate(b, 1):
-            cur.append(min(prev[j] + 1, cur[-1] + 1, prev[j - 1] + (ca != cb)))
-        prev = cur
-    return prev[-1]
+    if len(a) < len(b):
+        a, b = b, a
+    if len(b) <= _MYERS_MAX_LEN:
+        peq, mask, high_bit, _ = _build_myers_peq(b)
+        return _myers_distance(peq, mask, high_bit, len(b), a, max(len(a), len(b)) + 1)
+    return _banded_levenshtein(a, b, max(len(a), len(b)))
+
+
+def _index_hypothesis(
+    hyp_norm: str,
+) -> tuple[str, int, list[int], list[int], list[int]]:
+    """Precompute word spans and ASCII character bitmasks for one hypothesis."""
+    if "  " in hyp_norm or "\t" in hyp_norm or "\n" in hyp_norm:
+        hyp_norm = " ".join(hyp_norm.split())
+    words = hyp_norm.split()
+    n_words = len(words)
+    starts = [0] * n_words
+    ends = [0] * n_words
+    word_masks = [0] * n_words
+    pos = 0
+    for k, word in enumerate(words):
+        starts[k] = pos
+        pos += len(word)
+        ends[k] = pos
+        pos += 1
+        wm = 0
+        for ch in word:
+            code = ord(ch)
+            if code < _ASCII_ORD:
+                wm |= 1 << code
+        word_masks[k] = wm
+    return hyp_norm, n_words, starts, ends, word_masks
+
+
+def _best_entity_distance(
+    entity_norm: str,
+    hyp_norm: str,
+    n_words: int,
+    starts: list[int],
+    ends: list[int],
+    word_masks: list[int],
+) -> int:
+    """Minimum Levenshtein distance from ``entity_norm`` to any +/-1-word window."""
+    le = len(entity_norm)
+    n = entity_norm.count(" ") + 1
+    use_myers = le <= _MYERS_MAX_LEN
+    peq: dict[str, int] = {}
+    mask = 0
+    high_bit = 0
+    if use_myers:
+        peq, mask, high_bit, e_mask = _build_myers_peq(entity_norm)
+    else:
+        e_mask = 0
+        for ch in entity_norm:
+            code = ord(ch)
+            if code < _ASCII_ORD:
+                e_mask |= 1 << code
+
+    best_dist = le
+    # Try the exact entity word-count first so exact/near-exact matches drop
+    # best_dist immediately and prune the n-1 / n+1 sweeps.
+    for width in (n, n - 1, n + 1):
+        if width < 1:
+            continue
+        limit_i = max(1, n_words - width + 1)
+        for i in range(limit_i):
+            end_k = i + width - 1
+            if end_k >= n_words:
+                end_k = n_words - 1
+            if end_k == i:
+                win_bits = word_masks[i]
+            elif end_k == i + 1:
+                win_bits = word_masks[i] | word_masks[i + 1] | _SPACE_BIT
+            else:
+                win_bits = _SPACE_BIT
+                for wm in word_masks[i : end_k + 1]:
+                    win_bits |= wm
+            if (e_mask & ~win_bits).bit_count() >= best_dist:
+                continue
+            s_idx = starts[i]
+            e_idx = ends[end_k]
+            if abs(le - (e_idx - s_idx)) >= best_dist:
+                continue
+            window = hyp_norm[s_idx:e_idx]
+            if use_myers:
+                best_dist = _myers_distance(peq, mask, high_bit, le, window, best_dist)
+            else:
+                dist = _banded_levenshtein(entity_norm, window, best_dist - 1)
+                if dist < best_dist:
+                    best_dist = dist
+            if best_dist == 0:
+                return 0
+    return best_dist
 
 
 def _entity_cer(entity_norm: str, hyp_norm: str) -> float:
@@ -200,23 +387,14 @@ def _entity_cer(entity_norm: str, hyp_norm: str) -> float:
     scores ~1.0. Windows of the entity's word-length +/-1 are tried to absorb
     boundary slop; the metric is recall-oriented (it does not penalize
     hypothesis-only inserted entities, which would need NER on the output)."""
-    e = entity_norm
-    hyp_words = hyp_norm.split()
-    if not e:
+    if not entity_norm:
         return 0.0
-    if not hyp_words:
+    hyp_norm, n_words, starts, ends, word_masks = _index_hypothesis(hyp_norm)
+    if n_words == 0:
         return 1.0
-    n = len(e.split())
-    best = 1.0
-    for width in (n - 1, n, n + 1):
-        if width < 1:
-            continue
-        for i in range(max(1, len(hyp_words) - width + 1)):
-            window = " ".join(hyp_words[i : i + width])
-            best = min(best, _levenshtein(e, window) / len(e))
-            if best == 0.0:
-                return 0.0
-    return min(best, 1.0)
+    return _best_entity_distance(entity_norm, hyp_norm, n_words, starts, ends, word_masks) / len(
+        entity_norm
+    )
 
 
 def _entity_scores(entities: list[str], hyp: str) -> tuple[float, int, int, int]:
@@ -226,7 +404,7 @@ def _entity_scores(entities: list[str], hyp: str) -> tuple[float, int, int, int]
     length-weighted mean (weighted_sum / length_sum); ``test/entity_hit_rate``
     is hits / entities.
     """
-    hyp_norm = _norm_medical(hyp)
+    hyp_norm, n_words, starts, ends, word_masks = _index_hypothesis(_norm_medical(hyp))
     weighted = 0.0
     length = hits = count = 0
     for raw in entities:
@@ -234,9 +412,14 @@ def _entity_scores(entities: list[str], hyp: str) -> tuple[float, int, int, int]
         if not e:
             continue
         count += 1
-        cer = _entity_cer(e, hyp_norm)
-        weighted += cer * len(e)
-        length += len(e)
+        le = len(e)
+        length += le
+        if n_words == 0:
+            weighted += float(le)
+            continue
+        dist = _best_entity_distance(e, hyp_norm, n_words, starts, ends, word_masks)
+        cer = dist / le
+        weighted += cer * le
         if cer <= _ENTITY_HIT_TOLERANCE:
             hits += 1
     return weighted, length, hits, count
