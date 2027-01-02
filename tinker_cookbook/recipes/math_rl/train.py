@@ -8,11 +8,9 @@ from tinker.types import LossFnType
 from tml_renderers.renderer import Renderer
 
 from tinker_cookbook import checkpoint_utils, cli_utils
-from tinker_cookbook.recipes.math_rl import (
-    arithmetic_env,
-    math_env,
-)
+from tinker_cookbook.recipes.math_rl import arithmetic_env
 from tinker_cookbook.rl.train import AsyncConfig, Config, StreamMinibatchConfig, main
+from tinker_cookbook.rl.triage import TriageConfig
 from tinker_cookbook.rl.types import RLDatasetBuilder
 
 logger = logging.getLogger(__name__)
@@ -77,6 +75,7 @@ class CLIConfig:
     # See https://tinker-docs.thinkingmachines.ai/losses
     loss_fn: LossFnType = "stable_reinforce"
     loss_fn_config: dict[str, Any] | None = None
+    triage: TriageConfig | None = None
 
     max_steps: int | None = None
 
@@ -97,6 +96,8 @@ def get_dataset_builder(
             group_size=group_size,
         )
     elif env in ["math", "polaris", "deepmath", "gsm8k"]:
+        from tinker_cookbook.recipes.math_rl import math_env
+
         return math_env.get_math_dataset_builder(
             dataset_name=env,
             batch_size=batch_size,
@@ -171,6 +172,7 @@ async def cli_main(cli_config: CLIConfig):
         else None,
         loss_fn=cli_config.loss_fn,
         loss_fn_config=cli_config.loss_fn_config,
+        triage=cli_config.triage,
         max_steps=cli_config.max_steps,
     )
 

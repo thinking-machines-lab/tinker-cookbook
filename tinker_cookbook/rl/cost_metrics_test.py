@@ -329,6 +329,7 @@ def test_streaming_step_sums_the_usage_of_its_minibatches(monkeypatch):
         kl_discount_factor=0.0,
         compute_post_kl=False,
         loss_fn_config=None,
+        triage=None,
         training_loss_fn=lambda: "importance_sampling",
         records_stability_info=lambda: False,
         sampling_client_kind=lambda: "snapshot",

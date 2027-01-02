@@ -11,6 +11,16 @@ from tinker_cookbook.rl.rollout_settings import (
     with_rollout_settings,
 )
 from tinker_cookbook.rl.rollout_strategy import FailFast, RetryOnFailure, RolloutStrategy
+from tinker_cookbook.rl.triage import (
+    TriageConfig,
+    aggregate_triage_metrics,
+    compute_triage_gate_weights,
+    compute_triage_loss,
+    compute_triage_repair_penalty,
+    count_triage_segments,
+    make_triage_loss_fn,
+    validate_triage_loss_config,
+)
 from tinker_cookbook.rl.types import (
     Action,
     ActionExtra,
@@ -59,4 +69,13 @@ __all__ = [
     # Rollout settings on env group builders (rollout_settings.py)
     "with_default_rollout_settings",
     "with_rollout_settings",
+    # Direction-aware training-inference mismatch stabilization (triage.py)
+    "TriageConfig",
+    "aggregate_triage_metrics",
+    "compute_triage_gate_weights",
+    "compute_triage_loss",
+    "compute_triage_repair_penalty",
+    "count_triage_segments",
+    "make_triage_loss_fn",
+    "validate_triage_loss_config",
 ]
