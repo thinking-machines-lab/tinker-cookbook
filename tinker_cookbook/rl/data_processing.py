@@ -7,15 +7,16 @@ and assembling training batches.
 
 import dataclasses
 import logging
+from collections.abc import Sequence
+from typing import cast
 
+import numpy as np
 import tinker
 import torch
 from tinker import TensorData
 
+from tinker_cookbook.exceptions import DataValidationError
 from tinker_cookbook.rl.types import PARSE_ERROR_MASKED_METRIC_KEY, Trajectory, TrajectoryGroup
-from tinker_cookbook.supervised.common import (
-    create_rightshifted_model_input_and_leftshifted_targets,
-)
 from tinker_cookbook.utils.misc_utils import all_same, safezip
 
 logger = logging.getLogger(__name__)
@@ -114,6 +115,268 @@ def _drop_last_position(spans: list[ProvenanceSpan]) -> list[ProvenanceSpan]:
     return [*rest, dataclasses.replace(last, length=last.length - 1)]
 
 
+_SequencePart = Sequence[int] | tinker.ModelInputChunk
+_ENCODED_TEXT_CHUNK_CLS = tinker.EncodedTextChunk
+_PROMPT_SPAN_CLS = tinker.PromptProvenanceSpan
+_SAMPLED_SPAN_CLS = tinker.SampledProvenanceSpan
+
+
+def _empty_chunk_refs(n: int) -> list[tinker.ModelInputChunk | None]:
+    return [None] * n
+
+
+def _extract_tail_parts(
+    ob_chunks: list[tinker.ModelInputChunk], start: int
+) -> tuple[list[_SequencePart], int]:
+    """Extract non-empty text token sequences and non-text chunks from ``ob_chunks[start:]``."""
+    delta_parts: list[_SequencePart] = []
+    delta_len = 0
+    for chunk in ob_chunks[start:]:
+        if type(chunk) is _ENCODED_TEXT_CHUNK_CLS or isinstance(chunk, _ENCODED_TEXT_CHUNK_CLS):
+            toks = chunk.tokens
+            if toks:
+                delta_parts.append(toks)
+                delta_len += len(toks)
+        else:
+            delta_parts.append(chunk)
+            delta_len += chunk.length
+    return delta_parts, delta_len
+
+
+def _match_prefix_parts(
+    acc_parts: list[_SequencePart],
+    acc_refs: list[tinker.ModelInputChunk | None] | None,
+    ob_chunks: list[tinker.ModelInputChunk],
+) -> tuple[bool, list[_SequencePart], int]:
+    """Verify that ``acc_parts`` is a prefix of flattened ``ob_chunks`` without flattening.
+
+    Returns ``(is_prefix, delta_parts, delta_token_len)``. When ``acc_refs`` is
+    populated (multi-chunk trajectories), fully matched entries are promoted to
+    the chunk objects from ``ob_chunks`` so subsequent turns verify shared
+    prefix chunks in O(1) by object identity.
+    """
+    n_acc = len(acc_parts)
+    n_ob = len(ob_chunks)
+
+    # Fast path: single accumulated text run vs single observation EncodedTextChunk.
+    if n_acc == 1 and n_ob == 1:
+        a0 = acc_parts[0]
+        o0 = ob_chunks[0]
+        if type(a0) is list and (
+            type(o0) is _ENCODED_TEXT_CHUNK_CLS or isinstance(o0, _ENCODED_TEXT_CHUNK_CLS)
+        ):
+            o_toks = o0.tokens
+            n = len(a0)
+            o_len = len(o_toks)
+            if o_len >= n and (
+                a0 is o_toks or (o_len == n and a0 == o_toks) or (o_len > n and o_toks[:n] == a0)
+            ):
+                if o_len > n:
+                    return True, [o_toks[n:]], o_len - n
+                return True, [], 0
+            return False, [], 0
+
+    i_acc = 0
+    acc_off = 0
+    j_ob = 0
+
+    # Fast path: skip previously verified prefix chunks by object identity.
+    if acc_refs is not None and acc_off == 0:
+        while i_acc < n_acc and j_ob < n_ob and ob_chunks[j_ob] is acc_refs[i_acc]:
+            i_acc += 1
+            j_ob += 1
+        if i_acc == n_acc:
+            delta_parts, delta_len = _extract_tail_parts(ob_chunks, j_ob)
+            return True, delta_parts, delta_len
+
+    while j_ob < n_ob:
+        ob_chunk = ob_chunks[j_ob]
+        if type(ob_chunk) is _ENCODED_TEXT_CHUNK_CLS or isinstance(
+            ob_chunk, _ENCODED_TEXT_CHUNK_CLS
+        ):
+            ob_toks = ob_chunk.tokens
+            ob_len = len(ob_toks)
+            if ob_len == 0:
+                j_ob += 1
+                continue
+            ob_pos = 0
+
+            # Tight identity / full-match loop when aligned on chunk boundaries.
+            if acc_off == 0:
+                while i_acc < n_acc:
+                    a = acc_parts[i_acc]
+                    if type(a) is not list:
+                        break
+                    if a is ob_toks:
+                        if acc_refs is not None:
+                            acc_refs[i_acc] = ob_chunk
+                        i_acc += 1
+                        ob_pos = ob_len
+                        break
+                    if len(a) == ob_len:
+                        if a != ob_toks:
+                            return False, [], 0
+                        if acc_refs is not None:
+                            acc_refs[i_acc] = ob_chunk
+                        i_acc += 1
+                        ob_pos = ob_len
+                        break
+                    break
+
+            while ob_pos < ob_len and i_acc < n_acc:
+                a = acc_parts[i_acc]
+                if type(a) is not list:
+                    return False, [], 0
+                a_rem = len(a) - acc_off
+                ob_rem = ob_len - ob_pos
+                cmp_len = a_rem if a_rem < ob_rem else ob_rem
+                if acc_off == 0 and ob_pos == 0:
+                    if a_rem == ob_len:
+                        if a != ob_toks:
+                            return False, [], 0
+                        if acc_refs is not None:
+                            acc_refs[i_acc] = ob_chunk
+                    elif a_rem == cmp_len:
+                        if a != ob_toks[:cmp_len]:
+                            return False, [], 0
+                    else:
+                        if a[:cmp_len] != ob_toks:
+                            return False, [], 0
+                elif a[acc_off : acc_off + cmp_len] != ob_toks[ob_pos : ob_pos + cmp_len]:
+                    return False, [], 0
+                if a_rem == cmp_len:
+                    i_acc += 1
+                    acc_off = 0
+                else:
+                    acc_off += cmp_len
+                ob_pos += cmp_len
+
+            if i_acc == n_acc and ob_pos < ob_len:
+                delta_parts: list[_SequencePart] = [ob_toks[ob_pos:]]
+                delta_len = ob_len - ob_pos
+                if j_ob + 1 < n_ob:
+                    tail_parts, tail_len = _extract_tail_parts(ob_chunks, j_ob + 1)
+                    delta_parts.extend(tail_parts)
+                    delta_len += tail_len
+                return True, delta_parts, delta_len
+        else:
+            if acc_off != 0:
+                return False, [], 0
+            if i_acc >= n_acc:
+                delta_parts, delta_len = _extract_tail_parts(ob_chunks, j_ob)
+                return True, delta_parts, delta_len
+            a = acc_parts[i_acc]
+            if type(a) is list or (a is not ob_chunk and a != ob_chunk):
+                return False, [], 0
+            if acc_refs is not None:
+                acc_refs[i_acc] = ob_chunk
+            i_acc += 1
+            if i_acc == n_acc:
+                delta_parts, delta_len = _extract_tail_parts(ob_chunks, j_ob + 1)
+                return True, delta_parts, delta_len
+        j_ob += 1
+
+    return (i_acc == n_acc), [], 0
+
+
+def _build_datum_from_parts(
+    parts: list[_SequencePart],
+    total_len: int,
+    sampled_logprobs: list[float],
+    advantages: list[int | float],
+    mask: list[float],
+    spans: list[ProvenanceSpan] | None,
+) -> tinker.Datum:
+    """Coalesce adjacent text parts and emit a right-shifted/left-shifted Datum."""
+    n = len(parts)
+    if n == 0:
+        raise DataValidationError(
+            "The last chunk must be a text chunk. This is because images are 0-loss anyways, so we should remove them beforehand."
+        )
+    last_part = parts[-1]
+    if type(last_part) is not list and not isinstance(last_part, _ENCODED_TEXT_CHUNK_CLS):
+        raise DataValidationError(
+            "The last chunk must be a text chunk. This is because images are 0-loss anyways, so we should remove them beforehand."
+        )
+    if total_len < 2:
+        raise DataValidationError("need at least 2 tokens for input/target split")
+
+    if n == 1 and type(last_part) is list:
+        input_tokens_T = tinker.ModelInput(
+            chunks=[_ENCODED_TEXT_CHUNK_CLS(tokens=list(last_part[:-1]))]
+        )
+        target_tokens_T = last_part[1:]
+    else:
+        input_chunks: list[tinker.ModelInputChunk] = []
+        target_tokens_T = []
+        cur_run: list[int] = []
+        first = True
+
+        for part in parts:
+            if type(part) is list:
+                if first:
+                    first = False
+                    if len(part) > 1:
+                        target_tokens_T.extend(part[1:])
+                else:
+                    target_tokens_T.extend(part)
+                cur_run.extend(part)
+            else:
+                non_text_chunk = cast(tinker.ModelInputChunk, part)
+                clen = non_text_chunk.length
+                if first:
+                    first = False
+                    if clen > 1:
+                        target_tokens_T.extend([0] * (clen - 1))
+                else:
+                    target_tokens_T.extend([0] * clen)
+                if cur_run:
+                    input_chunks.append(_ENCODED_TEXT_CHUNK_CLS(tokens=cur_run))
+                    cur_run = []
+                input_chunks.append(non_text_chunk)
+
+        if cur_run:
+            cur_run.pop()
+            if cur_run:
+                input_chunks.append(_ENCODED_TEXT_CHUNK_CLS(tokens=cur_run))
+        input_tokens_T = tinker.ModelInput(chunks=input_chunks)
+
+    # Preserve exact dtype semantics of torch.tensor(advantages) (float32 if any float
+    # entry survives the [1:] shift, otherwise int64 for observation-only datums).
+    adv_dtype = (
+        np.float32
+        if (type(advantages[-1]) is float or any(type(x) is float for x in advantages))
+        else np.int64
+    )
+    target_td = TensorData.from_numpy(np.array(target_tokens_T, dtype=np.int64))
+    del target_tokens_T
+    logprobs_td = TensorData.from_numpy(np.array(sampled_logprobs, dtype=np.float32))
+    sampled_logprobs.clear()
+    advantages_td = TensorData.from_numpy(np.array(advantages, dtype=adv_dtype))
+    advantages.clear()
+    mask_td = TensorData.from_numpy(np.array(mask, dtype=np.float32))
+    mask.clear()
+
+    datum = tinker.Datum(
+        model_input=input_tokens_T,
+        loss_fn_inputs={
+            "target_tokens": target_td,
+            "logprobs": logprobs_td,
+            "advantages": advantages_td,
+            "mask": mask_td,
+        },
+    )
+    if not spans:
+        return datum
+    # The input drops the last token of the sequence and the targets drop the first.
+    target_spans = _drop_first_position(spans)
+    if not any(isinstance(span, _SAMPLED_SPAN_CLS) for span in target_spans):
+        return datum
+    return datum.with_provenance(
+        model_input=_drop_last_position(spans), loss_fn_inputs=target_spans
+    )
+
+
 def trajectory_to_data(
     traj: Trajectory, traj_advantage: float, include_provenance: bool = True
 ) -> list[tinker.Datum]:
@@ -151,114 +414,152 @@ def trajectory_to_data(
         list[tinker.Datum]: One or more training datums, each containing
             model input, targets, sampled log-probs, advantages, and masks.
     """
+    acc_parts: list[_SequencePart] = []
+    acc_refs: list[tinker.ModelInputChunk | None] | None = None
+    acc_token_len = 0
+    acc_is_single_text = False
+    sampled_logprobs: list[float] = []
+    advantages: list[int | float] = []
+    mask: list[float] = []
+    # Where each token of the current datum came from, while every action so far
+    # has a sequence_id; None once one doesn't (or if not include_provenance).
+    spans: list[ProvenanceSpan] | None = [] if include_provenance else None
 
-    class SequenceAccumulator:
-        full_sequence: list[FlatObElem] = []
-        sampled_logprobs: list[float] = []
-        advantages: list[float] = []
-        mask: list[float] = []
-        # Where each token of full_sequence came from, while every action so far
-        # has a sequence_id; None once one doesn't (or if not include_provenance).
-        spans: list[ProvenanceSpan] | None = None
-
-        @classmethod
-        def clear(cls):
-            cls.full_sequence = []
-            cls.sampled_logprobs = []
-            cls.advantages = []
-            cls.mask = []
-            cls.spans = [] if include_provenance else None
-
-    def make_datum_from_state():
-        all_tokens_T = _flat_ob_to_model_input(SequenceAccumulator.full_sequence)
-        input_tokens_T, target_tokens_T = create_rightshifted_model_input_and_leftshifted_targets(
-            list(all_tokens_T.chunks)
-        )
-        sampled_logprobs_T = SequenceAccumulator.sampled_logprobs[1:]
-        advantages_T = SequenceAccumulator.advantages[1:]
-        mask_T = SequenceAccumulator.mask[1:]
-        assert (
-            input_tokens_T.length
-            == len(target_tokens_T)
-            == len(sampled_logprobs_T)
-            == len(advantages_T)
-            == len(mask_T)
-        )
-        datum = tinker.Datum(
-            model_input=input_tokens_T,
-            loss_fn_inputs={
-                "target_tokens": TensorData.from_torch(torch.tensor(target_tokens_T)),
-                "logprobs": TensorData.from_torch(torch.tensor(sampled_logprobs_T)),
-                "advantages": TensorData.from_torch(torch.tensor(advantages_T)),
-                "mask": TensorData.from_torch(torch.tensor(mask_T)),
-            },
-        )
-        spans = SequenceAccumulator.spans
-        if not spans:
-            return datum
-        # The input drops the last token of the sequence and the targets drop the first.
-        target_spans = _drop_first_position(spans)
-        if not any(isinstance(span, tinker.SampledProvenanceSpan) for span in target_spans):
-            return datum
-        return datum.with_provenance(
-            model_input=_drop_last_position(spans), loss_fn_inputs=target_spans
-        )
-
-    SequenceAccumulator.clear()
     data: list[tinker.Datum] = []
     for transition in traj.transitions:
-        ob = transition.ob
-        ob_flat = _flatten_chunks(ob.chunks)
+        ob_chunks = transition.ob.chunks
         ac_with_logprobs = transition.ac
-        if len(SequenceAccumulator.full_sequence) == 0:
-            delta_ob_flat = ob_flat
-        elif _is_prefix(SequenceAccumulator.full_sequence, ob_flat):
-            delta_ob_flat = ob_flat[len(SequenceAccumulator.full_sequence) :]
+        ac_tokens = ac_with_logprobs.tokens
+        n_ac = len(ac_tokens)
+
+        if acc_token_len == 0:
+            delta_parts, delta_ob_len = _extract_tail_parts(ob_chunks, 0)
         else:
-            data.append(make_datum_from_state())
-            SequenceAccumulator.clear()
-            delta_ob_flat = ob_flat
-        delta_ob_len = _flat_ob_token_len(delta_ob_flat)
+            is_prefix, delta_parts, delta_ob_len = _match_prefix_parts(
+                acc_parts, acc_refs, ob_chunks
+            )
+            if not is_prefix:
+                data.append(
+                    _build_datum_from_parts(
+                        acc_parts,
+                        acc_token_len,
+                        sampled_logprobs,
+                        advantages,
+                        mask,
+                        spans,
+                    )
+                )
+                acc_parts = []
+                acc_refs = None
+                acc_token_len = 0
+                acc_is_single_text = False
+                sampled_logprobs = []
+                advantages = []
+                mask = []
+                spans = [] if include_provenance else None
+                delta_parts, delta_ob_len = _extract_tail_parts(ob_chunks, 0)
+
         # A transition with no tokens (e.g. a rollout that ended before its first
         # turn) contributes nothing to the datum, so it needs no provenance.
         sequence_id = ac_with_logprobs.sequence_id
-        if sequence_id is None and (delta_ob_len > 0 or ac_with_logprobs.tokens):
-            SequenceAccumulator.spans = None
-        if SequenceAccumulator.spans is not None and sequence_id is not None:
+        if sequence_id is None and (delta_ob_len > 0 or n_ac):
+            spans = None
+        if spans is not None and sequence_id is not None:
             # The new observation tokens are the end of this request's prompt.
-            prompt_offset = _flat_ob_token_len(SequenceAccumulator.full_sequence)
             if delta_ob_len > 0:
-                SequenceAccumulator.spans.append(
-                    tinker.PromptProvenanceSpan(
-                        sequence_id=sequence_id, offset=prompt_offset, length=delta_ob_len
+                spans.append(
+                    _PROMPT_SPAN_CLS(
+                        sequence_id=sequence_id, offset=acc_token_len, length=delta_ob_len
                     )
                 )
-            if ac_with_logprobs.tokens:
-                SequenceAccumulator.spans.append(
-                    tinker.SampledProvenanceSpan(
-                        sequence_id=sequence_id, length=len(ac_with_logprobs.tokens)
-                    )
-                )
+            if n_ac:
+                spans.append(_SAMPLED_SPAN_CLS(sequence_id=sequence_id, length=n_ac))
+
         # Parse-error turns flagged for masking (ParseErrorPolicy.mask_error_turns)
         # contribute no training signal: their action tokens get mask=0 and
         # advantage=0, while surrounding turns train normally.
         masked = float(transition.metrics.get(PARSE_ERROR_MASKED_METRIC_KEY, 0.0)) >= 1.0
         action_mask = 0.0 if masked else 1.0
         action_advantage = 0.0 if masked else traj_advantage
-        SequenceAccumulator.full_sequence.extend(delta_ob_flat)
-        SequenceAccumulator.full_sequence.extend(ac_with_logprobs.tokens)
-        SequenceAccumulator.sampled_logprobs.extend(
-            [0.0] * delta_ob_len + ac_with_logprobs.logprobs
-        )
-        SequenceAccumulator.advantages.extend(
-            [0] * delta_ob_len + [action_advantage] * len(ac_with_logprobs.tokens)
-        )
-        SequenceAccumulator.mask.extend(
-            [0.0] * delta_ob_len + [action_mask] * len(ac_with_logprobs.tokens)
-        )
 
-    if SequenceAccumulator.full_sequence:
-        data.append(make_datum_from_state())
+        # Update accumulated sequence parts. For pure-text single-chunk observations,
+        # coalesce into one flat text list so subsequent single-chunk turns compare
+        # with a single slice; for multi-chunk observations, keep chunk boundaries
+        # intact so shared prefix chunks match in O(1) by object identity.
+        if (
+            (acc_parts or delta_parts or n_ac)
+            and len(ob_chunks) == 1
+            and (
+                type(ob_chunks[0]) is _ENCODED_TEXT_CHUNK_CLS
+                or isinstance(ob_chunks[0], _ENCODED_TEXT_CHUNK_CLS)
+            )
+            and (not delta_parts or (len(delta_parts) == 1 and type(delta_parts[0]) is list))
+            and (acc_is_single_text or all(type(p) is list for p in acc_parts))
+        ):
+            if acc_is_single_text and not delta_parts:
+                if n_ac:
+                    cast(list[int], acc_parts[0]).extend(ac_tokens)
+            elif acc_is_single_text and len(delta_parts) == 1:
+                acc_flat = cast(list[int], acc_parts[0])
+                acc_flat.extend(cast(list[int], delta_parts[0]))
+                if n_ac:
+                    acc_flat.extend(ac_tokens)
+            else:
+                flat: list[int] = []
+                for p in acc_parts:
+                    flat.extend(cast(list[int], p))
+                for p in delta_parts:
+                    flat.extend(cast(list[int], p))
+                if n_ac:
+                    flat.extend(ac_tokens)
+                if flat:
+                    acc_parts = [flat]
+                    acc_refs = None
+                    acc_is_single_text = True
+        else:
+            extra = len(delta_parts) + (1 if n_ac else 0)
+            if acc_refs is None and len(acc_parts) + extra > 1:
+                acc_refs = _empty_chunk_refs(len(acc_parts) + extra)
+            elif acc_refs is not None and extra:
+                acc_refs.extend(_empty_chunk_refs(extra))
+            if delta_parts:
+                acc_parts.extend(delta_parts)
+            if n_ac:
+                acc_parts.append(ac_tokens)
+            acc_is_single_text = False
+
+        prev_acc_len = acc_token_len
+        acc_token_len += delta_ob_len + n_ac
+
+        # Append shifted (drop position 0 of each datum directly to avoid [1:] list copies).
+        skip = 1 if (prev_acc_len == 0 and (delta_ob_len > 0 or n_ac > 0)) else 0
+        if delta_ob_len > skip:
+            n_pad = delta_ob_len - skip
+            skip = 0
+            sampled_logprobs.extend([0.0] * n_pad)
+            advantages.extend([0] * n_pad)
+            mask.extend([0.0] * n_pad)
+        else:
+            skip -= delta_ob_len
+        if n_ac > skip:
+            sampled_logprobs.extend(
+                ac_with_logprobs.logprobs[skip:] if skip else ac_with_logprobs.logprobs
+            )
+            n_keep = n_ac - skip
+            advantages.extend([action_advantage] * n_keep)
+            mask.extend([action_mask] * n_keep)
+
+    if acc_token_len > 0:
+        data.append(
+            _build_datum_from_parts(
+                acc_parts,
+                acc_token_len,
+                sampled_logprobs,
+                advantages,
+                mask,
+                spans,
+            )
+        )
 
     return data
 
